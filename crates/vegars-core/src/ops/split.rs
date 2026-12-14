@@ -27,7 +27,13 @@ pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<E
     right.id = new_id;
     right.start = at;
     right.length = left.end() - at;
-    right.source_offset = left.source_time_at(at);
+    // The part that plays the later source material restarts from the cut.
+    let source_at_cut = left.source_time_at(at);
+    if left.reversed {
+        left.source_offset = source_at_cut;
+    } else {
+        right.source_offset = source_at_cut;
+    }
     right.fade_in.length = Time::ZERO;
     right.clamp_fades();
 
@@ -114,6 +120,26 @@ mod tests {
         assert_eq!(right.source_offset, secs(7.0));
         assert_eq!(right.rate, 2.0);
         assert_eq!(project.event(left).unwrap().source_offset, secs(3.0));
+    }
+
+    #[test]
+    fn splitting_a_reversed_event_keeps_playback_continuous() {
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 0.0, 10.0);
+        project.event_mut(left).unwrap().reversed = true;
+        let before: Vec<Time> =
+            [0.0, 3.9, 4.0, 9.0].map(|t| project.event(left).unwrap().source_time_at(secs(t))).to_vec();
+
+        let right = split_event(&mut project, left, secs(4.0)).unwrap();
+
+        let (l, r) = (project.event(left).unwrap(), project.event(right).unwrap());
+        let after = vec![
+            l.source_time_at(secs(0.0)),
+            l.source_time_at(secs(3.9)),
+            r.source_time_at(secs(4.0)),
+            r.source_time_at(secs(9.0)),
+        ];
+        assert_eq!(after, before);
     }
 
     #[test]

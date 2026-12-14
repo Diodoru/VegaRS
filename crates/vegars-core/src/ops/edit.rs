@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
-use crate::event::{MAX_RATE, MIN_RATE};
+use crate::event::{Event, MAX_RATE, MIN_RATE};
 use crate::fade::FadeCurve;
 use crate::ids::{EventId, TrackId};
 use crate::ops::ripple;
@@ -67,7 +67,9 @@ pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> 
         return Err(EditError::InvalidLength);
     }
     let delta = new_start - event.start;
-    event.source_offset += delta.scale(event.rate);
+    if !event.reversed {
+        event.source_offset += delta.scale(event.rate);
+    }
     event.length -= delta;
     event.start = new_start;
     event.clamp_fades();
@@ -123,6 +125,10 @@ fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) 
     }
 
     let event = project.event_mut(id)?;
+    if event.reversed && !stretch {
+        // The right edge of a reversed event shows the start of its source range.
+        event.source_offset += (old_length - new_length).scale(rate);
+    }
     event.length = new_length;
     event.rate = rate;
     event.clamp_fades();
@@ -162,6 +168,56 @@ pub fn set_fade_curves(project: &mut Project, ids: &[EventId], curve: FadeCurve)
         let event = project.event_mut(*id)?;
         event.fade_in.curve = curve;
         event.fade_out.curve = curve;
+    }
+    Ok(())
+}
+
+/// Toggle reverse playback of the given events.
+pub fn reverse_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    for_each_event(project, ids, |event| event.reversed = !event.reversed)
+}
+
+/// Bring the given events back to normal speed. Their length is kept, so
+/// they show more or less of their source.
+pub fn reset_rate(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    for_each_event(project, ids, |event| event.rate = 1.0)
+}
+
+/// Slip: move the content of the events (and of their group members) by
+/// `delta` on the timeline without moving or resizing the events. The source
+/// never slips before its beginning or, when the media is known, past its end.
+pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditResult<()> {
+    let ids = project.expand_groups(ids);
+    if delta == Time::ZERO {
+        return Err(EditError::NothingToDo("no slip"));
+    }
+    let durations: Vec<Option<Time>> =
+        ids.iter().map(|id| project.media(project.event(*id)?.media?).map(|media| media.duration)).collect();
+    let mut durations = durations.into_iter();
+    for_each_event(project, &ids, |event| {
+        let shift = delta.scale(event.rate);
+        let wanted = if event.reversed { event.source_offset + shift } else { event.source_offset - shift };
+        let latest = match durations.next().flatten() {
+            Some(duration) => (duration - event.source_span()).max(Time::ZERO),
+            None => Time::MAX,
+        };
+        event.source_offset = wanted.clamp(Time::ZERO, latest);
+    })
+}
+
+pub(crate) fn for_each_event(
+    project: &mut Project,
+    ids: &[EventId],
+    mut change: impl FnMut(&mut Event),
+) -> EditResult<()> {
+    if ids.is_empty() {
+        return Err(EditError::NothingToDo("no event selected"));
+    }
+    if let Some(missing) = ids.iter().find(|id| project.event(**id).is_none()) {
+        return Err(EditError::EventNotFound(*missing));
+    }
+    for id in ids {
+        change(project.event_mut(*id)?);
     }
     Ok(())
 }
@@ -355,6 +411,64 @@ mod tests {
 
         set_fade_in(&mut project, event, secs(-1.0)).unwrap();
         assert_eq!(project.event(event).unwrap().fade_in.length, Time::ZERO);
+    }
+
+    #[test]
+    fn reverse_toggles_and_rate_resets() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        stretch_event_end(&mut project, event, secs(5.0)).unwrap();
+
+        reverse_events(&mut project, &[event]).unwrap();
+        reset_rate(&mut project, &[event]).unwrap();
+        let changed = project.event(event).unwrap();
+        assert!(changed.reversed);
+        assert_eq!((changed.rate, changed.length), (1.0, secs(5.0)));
+
+        reverse_events(&mut project, &[event]).unwrap();
+        assert!(!project.event(event).unwrap().reversed);
+        assert!(matches!(reverse_events(&mut project, &[]), Err(EditError::NothingToDo(_))));
+    }
+
+    #[test]
+    fn trimming_a_reversed_event_keeps_its_content_in_place() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        reverse_events(&mut project, &[event]).unwrap();
+        let shown_at_five = project.event(event).unwrap().source_time_at(secs(5.0));
+
+        trim_event_start(&mut project, event, secs(2.0)).unwrap();
+        assert_eq!(project.event(event).unwrap().source_time_at(secs(5.0)), shown_at_five);
+        trim_event_end(&mut project, event, secs(8.0)).unwrap();
+        assert_eq!(project.event(event).unwrap().source_time_at(secs(5.0)), shown_at_five);
+    }
+
+    #[test]
+    fn slip_moves_content_but_not_the_event() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 10.0, 5.0);
+        project.event_mut(event).unwrap().source_offset = secs(8.0);
+
+        // Dragging the content 2 s to the right shows earlier source material.
+        slip_events(&mut project, &[event], secs(2.0)).unwrap();
+        assert_eq!(project.event(event).unwrap().source_offset, secs(6.0));
+        assert_eq!(span(&project, event), (10.0, 15.0));
+
+        // The source cannot slip before its beginning.
+        slip_events(&mut project, &[event], secs(60.0)).unwrap();
+        assert_eq!(project.event(event).unwrap().source_offset, Time::ZERO);
+    }
+
+    #[test]
+    fn slip_stops_at_the_end_of_known_media() {
+        let (mut project, track) = project_with_track();
+        let media = project.add_media("clip.mp4", secs(12.0), None, None);
+        let event = add(&mut project, track, 0.0, 5.0);
+        project.event_mut(event).unwrap().media = Some(media);
+
+        slip_events(&mut project, &[event], secs(-60.0)).unwrap();
+
+        assert_eq!(project.event(event).unwrap().source_offset, secs(7.0));
     }
 
     #[test]
