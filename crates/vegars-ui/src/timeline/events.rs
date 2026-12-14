@@ -110,11 +110,7 @@ fn paint_event(
 
     let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
     painter.rect_filled(title, 3.0, base);
-    let name = if (event.rate - 1.0).abs() > 1e-9 {
-        format!("{}  ({:.2}x)", event.name, event.rate)
-    } else {
-        event.name.clone()
-    };
+    let name = event_title(event);
     painter.text(
         pos2(rect.left().max(visible.left()) + 5.0, title.center().y),
         Align2::LEFT_CENTER,
@@ -138,6 +134,19 @@ fn paint_event(
         Some(Zone::FadeOut) => paint_handle(&painter, layout, view, rect, event.end() - event.fade_out.length, false),
         _ => {}
     }
+}
+
+/// Title of an event: its name, followed by its speed and direction when
+/// they are not the normal ones.
+pub fn event_title(event: &Event) -> String {
+    let mut title = event.name.clone();
+    if (event.rate - 1.0).abs() > 1e-9 {
+        title.push_str(&format!("  ({:.2}x)", event.rate));
+    }
+    if event.reversed {
+        title.push_str("  (inversé)");
+    }
+    title
 }
 
 /// Diagonal hatching that sets adjustment events apart from media.
@@ -326,6 +335,23 @@ mod tests {
     use egui::vec2;
 
     use super::*;
+
+    #[test]
+    fn titles_mention_speed_and_direction() {
+        use vegars_core::EventSpec;
+        let spec = EventSpec {
+            name: "Clip".into(),
+            media: None,
+            start: Time::ZERO,
+            length: Time::from_secs(1),
+            source_offset: Time::ZERO,
+        };
+        let mut event = Event::new(EventId(1), spec);
+        assert_eq!(event_title(&event), "Clip");
+        event.rate = 2.0;
+        event.reversed = true;
+        assert_eq!(event_title(&event), "Clip  (2.00x)  (inversé)");
+    }
 
     #[test]
     fn curve_points_span_the_zone() {
