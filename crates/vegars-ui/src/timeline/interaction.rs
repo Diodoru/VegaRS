@@ -128,10 +128,8 @@ impl Interaction {
                     }
                     None => editor.quantize(desired),
                 };
-                let track_count = editor.project.tracks.len();
-                let track_delta = layout
-                    .track_at(&editor.view, pos.y, track_count)
-                    .map_or(0, |index| index as i32 - origin_track as i32);
+                let track_delta =
+                    layout.track_at(&editor.view, pos.y).map_or(0, |index| index as i32 - origin_track as i32);
                 let moved =
                     |track_delta| Edit::MoveEvents { ids: ids.clone(), delta: start - origin_start, track_delta };
                 // A move to an incompatible track falls back to a move along the same track.
@@ -220,7 +218,7 @@ mod tests {
         let mut editor = Editor::default();
         editor.project.add_track(TrackKind::Video, "Vidéo 2");
         editor.view.pixels_per_second = 10.0;
-        let layout = Layout::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(1214.0, 600.0)));
+        let layout = Layout::for_project(Rect::from_min_size(pos2(0.0, 0.0), vec2(1214.0, 600.0)), &editor.project);
         (editor, layout)
     }
 

@@ -33,13 +33,13 @@ impl TimelinePanel {
     pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, now: Instant) {
         let rect = ui.available_rect_before_wrap();
         ui.allocate_rect(rect, Sense::hover());
-        let layout = Layout::new(rect);
+        let layout = Layout::for_project(rect, &editor.project);
 
         if editor.is_playing() && !self.interaction.is_dragging() {
             editor.view.follow(editor.playhead(now), layout.tracks.width());
         }
-        let content_height = Layout::content_height(&editor.view, editor.project.tracks.len());
-        editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, (content_height - layout.tracks.height()).max(0.0));
+        let overflow = (layout.content_height() - layout.tracks.height()).max(0.0);
+        editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, overflow);
 
         let hover = self.handle_pointer(ui, editor, &layout, now);
         self.paint(ui, editor, &layout, now, hover);

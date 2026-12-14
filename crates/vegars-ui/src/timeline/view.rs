@@ -14,12 +14,11 @@ pub struct TimelineView {
     pub scroll: f64,
     /// Vertical scroll of the track list, in pixels.
     pub scroll_y: f32,
-    pub track_height: f32,
 }
 
 impl Default for TimelineView {
     fn default() -> Self {
-        Self { pixels_per_second: 40.0, scroll: 0.0, scroll_y: 0.0, track_height: 76.0 }
+        Self { pixels_per_second: 40.0, scroll: 0.0, scroll_y: 0.0 }
     }
 }
 
