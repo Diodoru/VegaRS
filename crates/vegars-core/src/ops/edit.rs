@@ -1,0 +1,337 @@
+//! Mouse-driven event edits: move, trim, time-stretch and fade handles.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::error::{EditError, EditResult};
+use crate::event::{MAX_RATE, MIN_RATE};
+use crate::ids::{EventId, TrackId};
+use crate::ops::ripple;
+use crate::project::Project;
+use crate::time::Time;
+
+/// Move events by `delta` on the timeline and by `track_delta` tracks
+/// (positive = down). Group members move together. The move is clamped so
+/// that no event starts before zero.
+///
+/// Dropping an event over a neighbour needs no extra step: the overlap is
+/// reported as an automatic crossfade by [`crate::crossfade`]. With
+/// auto-ripple on, events downstream of the moved ones follow by `delta`.
+pub fn move_events(
+    project: &mut Project,
+    ids: &[EventId],
+    delta: Time,
+    track_delta: i32,
+) -> EditResult<()> {
+    let ids = project.expand_groups(ids);
+    if ids.is_empty() {
+        return Err(EditError::NothingToDo("no event to move"));
+    }
+    // (event, source track index, target track index, original start)
+    let mut moves = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let source = project.track_index_of_event(*id).ok_or(EditError::EventNotFound(*id))?;
+        let target = usize::try_from(source as i64 + i64::from(track_delta))
+            .ok()
+            .filter(|index| *index < project.tracks.len())
+            .ok_or(EditError::TrackOutOfRange)?;
+        if project.tracks[source].kind != project.tracks[target].kind {
+            return Err(EditError::TrackKindMismatch);
+        }
+        let start = project.tracks[source].event(*id).map(|e| e.start).unwrap_or_default();
+        moves.push((*id, source, target, start));
+    }
+    let pivot = moves.iter().map(|m| m.3).min().unwrap_or_default();
+    let delta = delta.max(-pivot);
+    if delta == Time::ZERO && track_delta == 0 {
+        return Err(EditError::NothingToDo("the events are already there"));
+    }
+
+    let affected: Vec<TrackId> = moves.iter().map(|m| project.tracks[m.1].id).collect();
+    if let Some(targets) = ripple::targets(project, &affected) {
+        let moved: HashSet<EventId> = ids.iter().copied().collect();
+        ripple::shift_after(project, &targets, pivot, delta, &moved);
+    }
+
+    for (id, source, target, start) in moves {
+        let source_track = Arc::make_mut(&mut project.tracks[source]);
+        let Some(mut event) = source_track.remove_event(id) else { continue };
+        event.start = start + delta;
+        Arc::make_mut(&mut project.tracks[target]).insert_event(event);
+    }
+    Ok(())
+}
+
+/// Drag the left edge of an event to `new_start`. The content stays in
+/// place on the timeline: the source offset advances with the edge.
+pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> EditResult<()> {
+    let track = project.track_of_event_mut(id)?;
+    let event = track.event_mut(id).ok_or(EditError::EventNotFound(id))?;
+    if new_start < Time::ZERO || new_start >= event.end() {
+        return Err(EditError::InvalidLength);
+    }
+    let delta = new_start - event.start;
+    event.source_offset += delta.scale(event.rate);
+    event.length -= delta;
+    event.start = new_start;
+    event.clamp_fades();
+    track.sort_events();
+    Ok(())
+}
+
+/// Drag the right edge of an event to `new_end`. With auto-ripple on,
+/// downstream events follow the edge.
+pub fn trim_event_end(project: &mut Project, id: EventId, new_end: Time) -> EditResult<()> {
+    resize_end(project, id, new_end, false)
+}
+
+/// `Ctrl` + drag the right edge: the event keeps the same source material
+/// and plays it faster or slower to fit its new length. The resulting rate
+/// must stay within 0.25x-4x.
+pub fn stretch_event_end(project: &mut Project, id: EventId, new_end: Time) -> EditResult<()> {
+    resize_end(project, id, new_end, true)
+}
+
+fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
+    let (track_id, event) = project
+        .find_event(id)
+        .map(|(track, event)| (track.id, event))
+        .ok_or(EditError::EventNotFound(id))?;
+    let (old_end, old_length) = (event.end(), event.length);
+    let new_length = new_end - event.start;
+    if new_length <= Time::ZERO {
+        return Err(EditError::InvalidLength);
+    }
+    let rate = if stretch { event.rate * old_length.ratio(new_length) } else { event.rate };
+    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        return Err(EditError::InvalidRate(rate));
+    }
+
+    let event = project.event_mut(id)?;
+    event.length = new_length;
+    event.rate = rate;
+    event.clamp_fades();
+
+    if let Some(targets) = ripple::targets(project, &[track_id]) {
+        ripple::shift_after(project, &targets, old_end, new_end - old_end, &HashSet::from([id]));
+    }
+    Ok(())
+}
+
+/// Drag the fade-in handle (top-left corner). The length is clamped so the
+/// two fades of an event never cross.
+pub fn set_fade_in(project: &mut Project, id: EventId, length: Time) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    event.fade_in.length = length.clamp(Time::ZERO, event.length - event.fade_out.length);
+    Ok(())
+}
+
+/// Drag the fade-out handle (top-right corner). The length is clamped so
+/// the two fades of an event never cross.
+pub fn set_fade_out(project: &mut Project, id: EventId, length: Time) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    event.fade_out.length = length.clamp(Time::ZERO, event.length - event.fade_in.length);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::crossfade::OverlapKind;
+    use crate::ops::group::group_events;
+    use crate::project::testutil::*;
+    use crate::track::TrackKind;
+
+    #[test]
+    fn moving_onto_a_neighbour_creates_a_crossfade() {
+        let (mut project, track) = project_with_track();
+        let a = add(&mut project, track, 0.0, 10.0);
+        let b = add(&mut project, track, 12.0, 10.0);
+        assert!(project.track(track).unwrap().overlaps().is_empty());
+
+        move_events(&mut project, &[b], secs(-4.0), 0).unwrap();
+
+        let overlaps = project.track(track).unwrap().overlaps();
+        assert_eq!(overlaps.len(), 1);
+        assert_eq!(overlaps[0].kind, OverlapKind::Crossfade);
+        assert_eq!((overlaps[0].outgoing, overlaps[0].incoming), (a, b));
+        assert_eq!((overlaps[0].start, overlaps[0].end), (secs(8.0), secs(10.0)));
+
+        // Moving it away again removes the crossfade.
+        move_events(&mut project, &[b], secs(6.0), 0).unwrap();
+        assert!(project.track(track).unwrap().overlaps().is_empty());
+    }
+
+    #[test]
+    fn moving_past_a_neighbour_keeps_the_track_sorted() {
+        let (mut project, track) = project_with_track();
+        let a = add(&mut project, track, 0.0, 2.0);
+        let b = add(&mut project, track, 5.0, 2.0);
+
+        move_events(&mut project, &[a], secs(10.0), 0).unwrap();
+
+        let order: Vec<EventId> = project.track(track).unwrap().events.iter().map(|e| e.id).collect();
+        assert_eq!(order, vec![b, a]);
+    }
+
+    #[test]
+    fn move_is_clamped_at_the_timeline_start() {
+        let (mut project, track) = project_with_track();
+        let a = add(&mut project, track, 2.0, 2.0);
+        let b = add(&mut project, track, 6.0, 2.0);
+
+        move_events(&mut project, &[a, b], secs(-5.0), 0).unwrap();
+
+        // Both moved by the same clamped amount, keeping their spacing.
+        assert_eq!(span(&project, a), (0.0, 2.0));
+        assert_eq!(span(&project, b), (4.0, 6.0));
+        assert!(matches!(
+            move_events(&mut project, &[a], secs(-1.0), 0),
+            Err(EditError::NothingToDo(_))
+        ));
+    }
+
+    #[test]
+    fn grouped_events_move_together() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let v = add(&mut project, video, 0.0, 5.0);
+        let a = add(&mut project, audio, 0.0, 5.0);
+        group_events(&mut project, &[v, a]).unwrap();
+
+        move_events(&mut project, &[v], secs(3.0), 0).unwrap();
+
+        assert_eq!(span(&project, a), (3.0, 8.0));
+    }
+
+    #[test]
+    fn events_change_track_within_the_same_kind() {
+        let (mut project, video_1) = project_with_track();
+        let video_2 = project.add_track(TrackKind::Video, "Video 2");
+        project.add_track(TrackKind::Audio, "Audio 1");
+        let event = add(&mut project, video_1, 0.0, 5.0);
+
+        move_events(&mut project, &[event], Time::ZERO, 1).unwrap();
+        assert_eq!(project.find_event(event).unwrap().0.id, video_2);
+
+        assert_eq!(move_events(&mut project, &[event], Time::ZERO, 1), Err(EditError::TrackKindMismatch));
+        assert_eq!(move_events(&mut project, &[event], Time::ZERO, -5), Err(EditError::TrackOutOfRange));
+        assert_eq!(project.find_event(event).unwrap().0.id, video_2);
+    }
+
+    #[test]
+    fn ripple_move_drags_downstream_events() {
+        let (mut project, track) = project_with_track();
+        let a = add(&mut project, track, 0.0, 2.0);
+        let b = add(&mut project, track, 4.0, 2.0);
+        let c = add(&mut project, track, 8.0, 2.0);
+        project.auto_ripple = true;
+
+        move_events(&mut project, &[b], secs(1.0), 0).unwrap();
+
+        assert_eq!(span(&project, a), (0.0, 2.0));
+        assert_eq!(span(&project, b), (5.0, 7.0));
+        assert_eq!(span(&project, c), (9.0, 11.0));
+    }
+
+    #[test]
+    fn trim_start_keeps_content_in_place() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 10.0, 6.0);
+
+        trim_event_start(&mut project, event, secs(12.0)).unwrap();
+
+        let trimmed = project.event(event).unwrap();
+        assert_eq!(span(&project, event), (12.0, 16.0));
+        assert_eq!(trimmed.source_offset, secs(2.0));
+        assert_eq!(
+            trim_event_start(&mut project, event, secs(16.0)),
+            Err(EditError::InvalidLength)
+        );
+    }
+
+    #[test]
+    fn trim_end_changes_length_only() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 10.0, 6.0);
+        let next = add(&mut project, track, 20.0, 2.0);
+
+        trim_event_end(&mut project, event, secs(13.0)).unwrap();
+
+        assert_eq!(span(&project, event), (10.0, 13.0));
+        assert_eq!(project.event(event).unwrap().rate, 1.0);
+        assert_eq!(span(&project, next), (20.0, 22.0));
+        assert_eq!(trim_event_end(&mut project, event, secs(10.0)), Err(EditError::InvalidLength));
+    }
+
+    #[test]
+    fn ripple_trim_end_drags_downstream_events() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 6.0);
+        let next = add(&mut project, track, 6.0, 2.0);
+        project.auto_ripple = true;
+
+        trim_event_end(&mut project, event, secs(4.0)).unwrap();
+
+        assert_eq!(span(&project, next), (4.0, 6.0));
+    }
+
+    #[test]
+    fn stretch_changes_rate_and_keeps_source_span() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+
+        stretch_event_end(&mut project, event, secs(5.0)).unwrap();
+        let stretched = project.event(event).unwrap();
+        assert_eq!(stretched.rate, 2.0);
+        assert_eq!(stretched.source_span(), secs(10.0));
+
+        stretch_event_end(&mut project, event, secs(20.0)).unwrap();
+        let stretched = project.event(event).unwrap();
+        assert_eq!(stretched.rate, 0.5);
+        assert_eq!(stretched.source_span(), secs(10.0));
+    }
+
+    #[test]
+    fn stretch_is_limited_to_the_supported_rates() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+
+        assert!(matches!(
+            stretch_event_end(&mut project, event, secs(1.0)),
+            Err(EditError::InvalidRate(_))
+        ));
+        assert!(matches!(
+            stretch_event_end(&mut project, event, secs(100.0)),
+            Err(EditError::InvalidRate(_))
+        ));
+        assert_eq!(span(&project, event), (0.0, 10.0));
+    }
+
+    #[test]
+    fn fades_cannot_cross_each_other() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+
+        set_fade_in(&mut project, event, secs(4.0)).unwrap();
+        set_fade_out(&mut project, event, secs(9.0)).unwrap();
+        let faded = project.event(event).unwrap();
+        assert_eq!((faded.fade_in.length, faded.fade_out.length), (secs(4.0), secs(6.0)));
+
+        set_fade_in(&mut project, event, secs(-1.0)).unwrap();
+        assert_eq!(project.event(event).unwrap().fade_in.length, Time::ZERO);
+    }
+
+    #[test]
+    fn trimming_shrinks_fades_to_fit() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        set_fade_in(&mut project, event, secs(3.0)).unwrap();
+        set_fade_out(&mut project, event, secs(3.0)).unwrap();
+
+        trim_event_end(&mut project, event, secs(4.0)).unwrap();
+
+        let trimmed = project.event(event).unwrap();
+        assert_eq!((trimmed.fade_in.length, trimmed.fade_out.length), (secs(3.0), secs(1.0)));
+    }
+}

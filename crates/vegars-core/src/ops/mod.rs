@@ -1,6 +1,17 @@
-//! Editing operations.
+//! Editing operations. Each function mutates a [`crate::Project`] directly
+//! and validates its input; wrap them in [`crate::history`] commands to make
+//! them undoable.
 
+pub mod edit;
 pub mod group;
 pub mod marker;
 pub mod ripple;
 pub mod split;
+
+pub use edit::{
+    move_events, set_fade_in, set_fade_out, stretch_event_end, trim_event_end, trim_event_start,
+};
+pub use group::{group_events, ungroup_events};
+pub use marker::{add_marker, add_region, remove_marker, remove_region};
+pub use ripple::{delete_events, insert_event};
+pub use split::{split_at, split_event};
