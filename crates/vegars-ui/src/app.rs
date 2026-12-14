@@ -102,6 +102,14 @@ impl VegarsApp {
                 if ui.add(egui::Checkbox::new(&mut snapping, "Aimantation (F8)")).changed() {
                     editor.toggle_snapping();
                 }
+                let mut envelopes = editor.show_envelopes;
+                if ui.add(egui::Checkbox::new(&mut envelopes, "Enveloppes de niveau (V)")).changed() {
+                    editor.toggle_envelopes();
+                }
+                let mut looping = editor.loop_playback;
+                if ui.add(egui::Checkbox::new(&mut looping, "Lecture en boucle (Q)")).changed() {
+                    editor.toggle_loop();
+                }
                 let mut ripple = editor.project.auto_ripple;
                 if ui.add(egui::Checkbox::new(&mut ripple, "Auto-Ripple (Ctrl+L)")).changed() {
                     editor.toggle_auto_ripple();

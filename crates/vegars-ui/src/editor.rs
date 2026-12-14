@@ -84,6 +84,20 @@ impl Editor {
         self.finish(label, result)
     }
 
+    /// Apply an edit that is part of a continuous gesture (dragging a
+    /// slider): edits sharing the same `key` are undone together. Call
+    /// [`Editor::end_live`] when the gesture ends.
+    pub fn apply_live(&mut self, edit: Edit, key: u64) -> bool {
+        let label = label_fr(edit.label());
+        let result = self.history.apply_merged(&mut self.project, edit, key);
+        self.finish(label, result)
+    }
+
+    /// End the current continuous gesture.
+    pub fn end_live(&mut self) {
+        self.history.end_merge();
+    }
+
     fn finish(&mut self, label: &str, result: EditResult<()>) -> bool {
         match result {
             Ok(()) => {
