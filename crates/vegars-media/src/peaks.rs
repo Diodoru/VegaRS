@@ -1,0 +1,191 @@
+//! Multi-resolution waveform peaks.
+//!
+//! Level 0 stores the minimum and maximum of every [`BASE_FRAMES_PER_PEAK`]
+//! frames; each following level summarises [`LEVEL_FACTOR`] peaks of the
+//! previous one. Drawing a waveform at any zoom then only needs a handful of
+//! peaks per pixel. Peaks are built incrementally while the audio is decoded,
+//! so the waveform grows on screen as decoding progresses.
+
+/// Frames summarised by one peak of the finest level.
+pub const BASE_FRAMES_PER_PEAK: usize = 256;
+/// Peaks of one level summarised by one peak of the next.
+pub const LEVEL_FACTOR: usize = 4;
+const LEVEL_COUNT: usize = 6;
+
+type Peak = [i16; 2];
+
+fn merge(a: Peak, b: Peak) -> Peak {
+    [a[0].min(b[0]), a[1].max(b[1])]
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Peaks {
+    /// `levels[n]` holds one `[min, max]` per `BASE_FRAMES_PER_PEAK * LEVEL_FACTOR^n` frames.
+    levels: [Vec<Peak>; LEVEL_COUNT],
+    /// Peak of the frames not yet forming a complete level 0 entry.
+    partial: Option<Peak>,
+    partial_frames: usize,
+    frames: u64,
+}
+
+impl Peaks {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Peaks of a complete block of interleaved stereo samples.
+    pub fn from_samples(interleaved: &[i16]) -> Self {
+        let mut peaks = Self::new();
+        peaks.push(interleaved);
+        peaks.finish();
+        peaks
+    }
+
+    /// Frames covered so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    /// Frames summarised by one peak of `level`.
+    fn frames_per_peak(level: usize) -> usize {
+        BASE_FRAMES_PER_PEAK * LEVEL_FACTOR.pow(level as u32)
+    }
+
+    /// Add interleaved stereo samples. Both channels feed the same peak.
+    pub fn push(&mut self, interleaved: &[i16]) {
+        for frame in interleaved.chunks_exact(2) {
+            let peak = [frame[0].min(frame[1]), frame[0].max(frame[1])];
+            self.partial = Some(self.partial.map_or(peak, |partial| merge(partial, peak)));
+            self.partial_frames += 1;
+            self.frames += 1;
+            if self.partial_frames == BASE_FRAMES_PER_PEAK {
+                self.flush_partial();
+            }
+        }
+    }
+
+    /// Account for a trailing incomplete peak once decoding is over.
+    pub fn finish(&mut self) {
+        self.flush_partial();
+    }
+
+    fn flush_partial(&mut self) {
+        let Some(peak) = self.partial.take() else { return };
+        self.partial_frames = 0;
+        self.levels[0].push(peak);
+        // Each time a level completes a group, summarise it one level up.
+        for level in 1..LEVEL_COUNT {
+            let below = &self.levels[level - 1];
+            if below.len() % LEVEL_FACTOR != 0 {
+                break;
+            }
+            let group = below[below.len() - LEVEL_FACTOR..].iter().copied().reduce(merge).unwrap_or(peak);
+            self.levels[level].push(group);
+        }
+    }
+
+    /// Minimum and maximum (in `-1.0..=1.0`) of the frames in `from..to`.
+    /// `None` when that range has not been decoded yet or is empty.
+    pub fn range(&self, from: f64, to: f64) -> Option<(f32, f32)> {
+        let (from, to) = (from.max(0.0), to.min(self.frames as f64));
+        if to <= from {
+            return None;
+        }
+        // The coarsest level that still has at least one peak for the span.
+        let span = to - from;
+        let level = (0..LEVEL_COUNT)
+            .rev()
+            .find(|level| Self::frames_per_peak(*level) as f64 <= span && !self.levels[*level].is_empty())
+            .unwrap_or(0);
+        let [min, max] = self.collect(level, from, to)?;
+        Some((f32::from(min) / 32_768.0, f32::from(max) / 32_768.0))
+    }
+
+    /// Peak of the frames in `from..to`, read from `level` where it is
+    /// complete and from the finer levels for the tail it does not cover yet.
+    fn collect(&self, level: usize, from: f64, to: f64) -> Option<Peak> {
+        let width = Self::frames_per_peak(level) as f64;
+        let peaks = &self.levels[level];
+        let covered = peaks.len() as f64 * width;
+        let head = (from < covered)
+            .then(|| {
+                let first = (from / width).floor() as usize;
+                let last = ((to.min(covered) / width).ceil() as usize).clamp(first + 1, peaks.len());
+                peaks[first..last].iter().copied().reduce(merge)
+            })
+            .flatten();
+        let tail = match (to > covered, level) {
+            (false, _) => None,
+            (true, 0) => self.partial,
+            (true, _) => self.collect(level - 1, from.max(covered), to),
+        };
+        [head, tail].into_iter().flatten().reduce(merge)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Stereo samples where frame `n` holds `value(n)` on both channels.
+    fn signal(frames: usize, value: impl Fn(usize) -> i16) -> Vec<i16> {
+        (0..frames).flat_map(|n| [value(n); 2]).collect()
+    }
+
+    fn approx(actual: Option<(f32, f32)>, min: f32, max: f32) -> bool {
+        actual.is_some_and(|(a, b)| (a - min).abs() < 1e-4 && (b - max).abs() < 1e-4)
+    }
+
+    #[test]
+    fn peaks_bound_the_signal() {
+        // A burst of +0.5 between frames 1000 and 1100, -0.25 elsewhere.
+        let samples = signal(8192, |n| if (1000..1100).contains(&n) { 16_384 } else { -8192 });
+        let peaks = Peaks::from_samples(&samples);
+
+        assert_eq!(peaks.frames(), 8192);
+        assert!(approx(peaks.range(0.0, 8192.0), -0.25, 0.5));
+        assert!(approx(peaks.range(0.0, 512.0), -0.25, -0.25));
+        assert!(approx(peaks.range(768.0, 1280.0), -0.25, 0.5));
+        assert!(approx(peaks.range(4096.0, 8192.0), -0.25, -0.25));
+    }
+
+    #[test]
+    fn both_channels_contribute() {
+        let samples: Vec<i16> = (0..512).flat_map(|_| [16_384, -16_384]).collect();
+        assert!(approx(Peaks::from_samples(&samples).range(0.0, 512.0), -0.5, 0.5));
+    }
+
+    #[test]
+    fn incremental_and_one_shot_builds_agree() {
+        let samples = signal(70_000, |n| ((n * 37) % 20_000) as i16 - 10_000);
+        let whole = Peaks::from_samples(&samples);
+        let mut incremental = Peaks::new();
+        for piece in samples.chunks(1234 * 2) {
+            incremental.push(piece);
+        }
+        incremental.finish();
+
+        for (from, to) in [(0.0, 70_000.0), (5.0, 300.0), (10_000.0, 30_000.0), (69_000.0, 70_000.0)] {
+            assert_eq!(incremental.range(from, to), whole.range(from, to), "{from}..{to}");
+        }
+    }
+
+    #[test]
+    fn the_undecoded_part_has_no_peaks() {
+        let mut peaks = Peaks::new();
+        peaks.push(&signal(1000, |_| 3277));
+        assert!(peaks.range(2000.0, 3000.0).is_none());
+        assert!(peaks.range(10.0, 10.0).is_none());
+        // What has been pushed is visible even before `finish`.
+        assert!(approx(peaks.range(900.0, 1000.0), 0.1, 0.1));
+        assert!(approx(peaks.range(0.0, 5000.0), 0.1, 0.1));
+    }
+
+    #[test]
+    fn coarse_levels_include_the_incomplete_tail() {
+        // 5 base peaks: level 1 has one entry (4 peaks), the 5th only exists in level 0.
+        let samples = signal(5 * BASE_FRAMES_PER_PEAK, |n| if n >= 4 * BASE_FRAMES_PER_PEAK { 16_384 } else { 0 });
+        let peaks = Peaks::from_samples(&samples);
+        assert!(approx(peaks.range(0.0, (5 * BASE_FRAMES_PER_PEAK) as f64), 0.0, 0.5));
+    }
+}

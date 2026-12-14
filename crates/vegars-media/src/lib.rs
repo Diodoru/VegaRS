@@ -1,9 +1,22 @@
 //! `vegars-media`: everything that touches real media.
+//!
+//! - [`probe`]: duration and stream properties of a file (FFmpeg);
+//! - [`decode`] and [`pcm`]: audio decoded to memory for random access;
+//! - [`peaks`]: multi-resolution waveform peaks;
+//! - [`library`]: background import of media files;
+//! - [`mixer`] and [`engine`]: real-time audio mix and output (cpal), whose
+//!   sample counter is the master clock of playback.
 
 pub mod decode;
 pub mod error;
 pub mod pcm;
+pub mod peaks;
 pub mod probe;
 
 #[cfg(test)]
 pub(crate) mod testutil;
+
+pub use error::MediaError;
+pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
+pub use peaks::Peaks;
+pub use probe::{probe, MediaInfo};
