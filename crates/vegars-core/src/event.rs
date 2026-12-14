@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::envelope::{self, EnvelopePoint};
 use crate::fade::Fade;
 use crate::ids::{EventId, GroupId, MediaId};
 use crate::time::Time;
@@ -37,8 +38,13 @@ pub struct Event {
     pub rate: f64,
     pub fade_in: Fade,
     pub fade_out: Fade,
-    /// Event level: opacity for video, linear gain for audio.
+    /// Event level: opacity for video, linear gain for audio. Used when the
+    /// event has no envelope points.
     pub gain: f32,
+    /// Level keyframes, with times relative to the event start. When not
+    /// empty they define the level instead of `gain`.
+    #[serde(default)]
+    pub envelope: Vec<EnvelopePoint>,
     pub group: Option<GroupId>,
     /// Play the covered source range backwards.
     #[serde(default)]
@@ -58,6 +64,7 @@ impl Event {
             fade_in: Fade::default(),
             fade_out: Fade::default(),
             gain: 1.0,
+            envelope: Vec::new(),
             group: None,
             reversed: false,
         }
@@ -94,6 +101,25 @@ impl Event {
             return 0.0;
         }
         self.fade_in.gain(time - self.start) * self.fade_out.gain(self.end() - time)
+    }
+
+    /// Level of the event at timeline position `time`: its envelope if it has
+    /// one, its flat gain otherwise. Fades and crossfades come on top.
+    pub fn level_at(&self, time: Time) -> f32 {
+        envelope::value_at(&self.envelope, time - self.start).unwrap_or(self.gain)
+    }
+
+    /// Keep the part of the envelope between two offsets from the event
+    /// start, which becomes the new time origin.
+    pub(crate) fn slice_envelope(&mut self, from: Time, to: Time) {
+        self.envelope = envelope::slice(&self.envelope, from, to);
+    }
+
+    /// Stretch the envelope in time along with the event.
+    pub(crate) fn scale_envelope(&mut self, factor: f64) {
+        for point in &mut self.envelope {
+            point.time = point.time.scale(factor);
+        }
     }
 
     /// Keep both fades inside the event after a length change.
@@ -145,6 +171,19 @@ mod tests {
         assert_eq!(e.source_time_at(Time::from_secs(10)), Time::from_secs(8));
         assert_eq!(e.source_time_at(Time::from_secs(14)), Time::from_secs(4));
         assert_eq!(e.source_span(), Time::from_secs(5));
+    }
+
+    #[test]
+    fn level_comes_from_the_envelope_when_there_is_one() {
+        let mut e = event(10, 4);
+        e.gain = 0.5;
+        assert_eq!(e.level_at(Time::from_secs(11)), 0.5);
+
+        let point = |secs, value| EnvelopePoint { time: Time::from_secs(secs), value, curve: Default::default() };
+        e.envelope = vec![point(0, 1.0), point(4, 0.0)];
+        assert_eq!(e.level_at(Time::from_secs(10)), 1.0);
+        assert_eq!(e.level_at(Time::from_secs(12)), 0.5);
+        assert_eq!(e.level_at(Time::from_secs(13)), 0.25);
     }
 
     #[test]
