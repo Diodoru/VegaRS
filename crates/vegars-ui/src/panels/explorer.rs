@@ -8,6 +8,7 @@ use std::thread;
 use egui::{RichText, ScrollArea, Ui};
 
 use crate::icons::{icon_button, Icon};
+use crate::import;
 use crate::theme;
 
 const MEDIA_EXTENSIONS: [&str; 14] =
@@ -29,6 +30,13 @@ impl Entry {
                 .extension()
                 .and_then(|extension| extension.to_str())
                 .is_some_and(|extension| MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+    }
+}
+
+impl Entry {
+    /// Whether the file is a media file that can be imported in a project.
+    pub fn is_importable(&self) -> bool {
+        self.is_media() && !self.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("vrs"))
     }
 }
 
@@ -121,9 +129,17 @@ impl ExplorerState {
     }
 }
 
-pub fn show(ui: &mut Ui, state: &mut ExplorerState) {
+/// What the user asked for in the explorer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplorerAction {
+    /// Double-click on a media file: import it and place it at the cursor.
+    Import(PathBuf),
+}
+
+pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
     state.poll();
     let mut target = None;
+    let mut action = None;
 
     ui.horizontal_wrapped(|ui| {
         if icon_button(ui, Icon::Up, egui::vec2(20.0, 18.0)).on_hover_text("Dossier parent").clicked() {
@@ -159,8 +175,16 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) {
             if response.clicked() {
                 state.selected = Some(entry.path.clone());
             }
-            if entry.is_dir && response.double_clicked() {
-                target = Some(entry.path.clone());
+            if entry.is_dir {
+                if response.double_clicked() {
+                    target = Some(entry.path.clone());
+                }
+            } else if entry.is_importable() {
+                // Media files go to the project by double-click or by drag-and-drop.
+                if response.double_clicked() {
+                    action = Some(ExplorerAction::Import(entry.path.clone()));
+                }
+                import::drag_source(ui, &response, &entry.path);
             }
         }
         if state.entries.is_empty() && state.pending.is_none() {
@@ -171,6 +195,7 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) {
     if let Some(dir) = target {
         state.navigate(dir, Some(ui.ctx()));
     }
+    action
 }
 
 #[cfg(test)]
@@ -194,6 +219,9 @@ mod tests {
         assert_eq!(names, vec!["Alpha", "zeta", "a.txt", "b.MP4"]);
         let media: Vec<bool> = entries.iter().map(Entry::is_media).collect();
         assert_eq!(media, vec![false, false, false, true]);
+        assert!(entries[3].is_importable());
+        let project = Entry { name: "film.vrs".into(), path: dir.join("film.vrs"), is_dir: false };
+        assert!(project.is_media() && !project.is_importable());
     }
 
     #[test]

@@ -65,6 +65,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         editor.import_media(drag.0.clone(), None);
     }
     if zone.dnd_hover_payload::<MediaDrag>().is_some() {
-        ui.painter().rect_stroke(panel.shrink(1.0), 2.0, egui::Stroke::new(2.0, theme::ACCENT), egui::StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            panel.shrink(1.0),
+            2.0,
+            egui::Stroke::new(2.0, theme::ACCENT),
+            egui::StrokeKind::Inside,
+        );
     }
 }
