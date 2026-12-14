@@ -70,6 +70,7 @@ pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> 
     if !event.reversed {
         event.source_offset += delta.scale(event.rate);
     }
+    event.slice_envelope(delta, event.length);
     event.length -= delta;
     event.start = new_start;
     event.clamp_fades();
@@ -103,6 +104,7 @@ pub fn stretch_event_start(project: &mut Project, id: EventId, new_start: Time) 
     if !(MIN_RATE..=MAX_RATE).contains(&rate) {
         return Err(EditError::InvalidRate(rate));
     }
+    event.scale_envelope(new_length.ratio(event.length));
     event.start = new_start;
     event.length = new_length;
     event.rate = rate;
@@ -128,6 +130,11 @@ fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) 
     if event.reversed && !stretch {
         // The right edge of a reversed event shows the start of its source range.
         event.source_offset += (old_length - new_length).scale(rate);
+    }
+    if stretch {
+        event.scale_envelope(new_length.ratio(old_length));
+    } else {
+        event.slice_envelope(Time::ZERO, new_length);
     }
     event.length = new_length;
     event.rate = rate;

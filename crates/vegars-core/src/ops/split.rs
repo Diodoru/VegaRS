@@ -36,6 +36,9 @@ pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<E
     }
     right.fade_in.length = Time::ZERO;
     right.clamp_fades();
+    let (cut, whole) = (at - left.start, left.length);
+    right.slice_envelope(cut, whole);
+    left.slice_envelope(Time::ZERO, cut);
 
     left.length = at - left.start;
     left.fade_out.length = Time::ZERO;
@@ -139,6 +142,30 @@ mod tests {
             r.source_time_at(secs(4.0)),
             r.source_time_at(secs(9.0)),
         ];
+        assert_eq!(after, before);
+    }
+
+    #[test]
+    fn envelopes_are_shared_out_between_both_parts() {
+        use crate::envelope::EnvelopePoint;
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 10.0, 10.0);
+        let point = |at, value| EnvelopePoint { time: secs(at), value, curve: Default::default() };
+        project.event_mut(left).unwrap().envelope = vec![point(0.0, 0.0), point(10.0, 1.0)];
+        let levels = |project: &Project, id| -> Vec<f32> {
+            [10.0, 12.0, 14.0, 16.0, 19.0]
+                .iter()
+                .filter_map(|t| {
+                    let event = project.event(id)?;
+                    event.contains(secs(*t)).then(|| event.level_at(secs(*t)))
+                })
+                .collect()
+        };
+        let before = levels(&project, left);
+
+        let right = split_event(&mut project, left, secs(14.0)).unwrap();
+
+        let after = [levels(&project, left), levels(&project, right)].concat();
         assert_eq!(after, before);
     }
 

@@ -3,6 +3,7 @@
 //! them undoable.
 
 pub mod edit;
+pub mod envelope;
 pub mod group;
 pub mod marker;
 pub mod ripple;
@@ -13,6 +14,7 @@ pub use edit::{
     move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, slip_events,
     stretch_event_end, stretch_event_start, trim_event_end, trim_event_start,
 };
+pub use envelope::{offset_envelope, remove_envelope_point, reset_level, set_envelope_point, set_event_gain};
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use ripple::{delete_events, insert_event};

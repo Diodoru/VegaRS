@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::envelope::EnvelopePoint;
 use crate::error::{EditError, EditResult};
 use crate::event::EventSpec;
 use crate::fade::FadeCurve;
@@ -114,6 +115,28 @@ pub enum Edit {
         ids: Vec<EventId>,
         curve: FadeCurve,
     },
+    /// Flat level of events without keyframes.
+    SetEventGain {
+        ids: Vec<EventId>,
+        gain: f32,
+    },
+    /// Add (`index` is `None`) or move a level keyframe.
+    SetEnvelopePoint {
+        id: EventId,
+        index: Option<usize>,
+        point: EnvelopePoint,
+    },
+    RemoveEnvelopePoint {
+        id: EventId,
+        index: usize,
+    },
+    OffsetEnvelope {
+        id: EventId,
+        delta: f32,
+    },
+    ResetLevel {
+        ids: Vec<EventId>,
+    },
     ReverseEvents {
         ids: Vec<EventId>,
     },
@@ -172,6 +195,10 @@ impl Edit {
             Edit::SetFadeIn { .. } => "Fade In",
             Edit::SetFadeOut { .. } => "Fade Out",
             Edit::SetFadeCurves { .. } => "Fade Curve",
+            Edit::SetEventGain { .. } | Edit::OffsetEnvelope { .. } => "Event Level",
+            Edit::SetEnvelopePoint { .. } => "Envelope Point",
+            Edit::RemoveEnvelopePoint { .. } => "Delete Envelope Point",
+            Edit::ResetLevel { .. } => "Reset Level",
             Edit::ReverseEvents { .. } => "Reverse",
             Edit::ResetRate { .. } => "Reset Rate",
             Edit::Slip { .. } => "Slip",
@@ -222,6 +249,11 @@ impl Edit {
             Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
             Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
             Edit::SetFadeCurves { ids, curve } => ops::set_fade_curves(project, ids, *curve)?,
+            Edit::SetEventGain { ids, gain } => ops::set_event_gain(project, ids, *gain)?,
+            Edit::SetEnvelopePoint { id, index, point } => ops::set_envelope_point(project, *id, *index, *point)?,
+            Edit::RemoveEnvelopePoint { id, index } => ops::remove_envelope_point(project, *id, *index)?,
+            Edit::OffsetEnvelope { id, delta } => ops::offset_envelope(project, *id, *delta)?,
+            Edit::ResetLevel { ids } => ops::reset_level(project, ids)?,
             Edit::ReverseEvents { ids } => ops::reverse_events(project, ids)?,
             Edit::ResetRate { ids } => ops::reset_rate(project, ids)?,
             Edit::Slip { ids, delta } => ops::slip_events(project, ids, *delta)?,
@@ -592,6 +624,15 @@ mod tests {
             Edit::SetFadeIn { id: a, length: secs(1.0) },
             Edit::SetFadeOut { id: a, length: secs(1.0) },
             Edit::SetFadeCurves { ids: vec![a], curve: FadeCurve::Sharp },
+            Edit::SetEventGain { ids: vec![a], gain: 0.5 },
+            Edit::SetEnvelopePoint {
+                id: a,
+                index: None,
+                point: EnvelopePoint { time: secs(1.0), value: 0.3, curve: FadeCurve::Linear },
+            },
+            Edit::OffsetEnvelope { id: a, delta: 0.2 },
+            Edit::RemoveEnvelopePoint { id: a, index: 0 },
+            Edit::ResetLevel { ids: vec![a] },
             Edit::ReverseEvents { ids: vec![a] },
             Edit::Slip { ids: vec![a], delta: secs(1.0) },
             Edit::ResetRate { ids: vec![b] },

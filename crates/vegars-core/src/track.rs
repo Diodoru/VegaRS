@@ -14,6 +14,15 @@ pub enum TrackKind {
 }
 
 impl TrackKind {
+    /// Highest level an event of this kind can reach: full opacity for
+    /// video, +6 dB for audio.
+    pub fn max_level(self) -> f32 {
+        match self {
+            TrackKind::Video => 1.0,
+            TrackKind::Audio => 2.0,
+        }
+    }
+
     /// Default header colour (soft blue for video, soft green for audio).
     pub fn default_color(self) -> [u8; 3] {
         match self {
