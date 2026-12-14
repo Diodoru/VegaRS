@@ -1,0 +1,667 @@
+//! Editor state and commands, independent of egui so that every Vegas
+//! editing gesture can be unit tested without a window.
+
+use std::collections::HashSet;
+use std::time::Instant;
+
+use vegars_core::{
+    event_gain_at, Edit, EditError, EditResult, EventId, FrameRate, History, Project, Time, Track, TrackId, TrackKind,
+};
+
+use crate::demo;
+use crate::placeholder;
+use crate::snap;
+use crate::timeline::view::TimelineView;
+use crate::transport::{Direction, PlaybackClock};
+
+/// Snapping distance, in screen pixels.
+pub const SNAP_PIXELS: f32 = 9.0;
+
+pub struct Editor {
+    pub project: Project,
+    history: History,
+    selection: Vec<EventId>,
+    /// Edit cursor: where playback starts and where `S`, `M`... act when stopped.
+    pub cursor: Time,
+    /// Time selection (loop region), `start < end`.
+    pub time_selection: Option<(Time, Time)>,
+    clock: PlaybackClock,
+    /// Magnetic snapping (`F8`).
+    pub snapping: bool,
+    pub view: TimelineView,
+    /// Last action, shown in the status bar.
+    pub status: String,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        let mut project = Project::new("Sans titre");
+        project.settings.frame_rate = FrameRate::FPS_25;
+        project.add_track(TrackKind::Video, "Vidéo 1");
+        project.add_track(TrackKind::Audio, "Audio 1");
+        Self::with_project(project)
+    }
+}
+
+impl Editor {
+    pub fn with_project(project: Project) -> Self {
+        Self {
+            project,
+            history: History::default(),
+            selection: Vec::new(),
+            cursor: Time::ZERO,
+            time_selection: None,
+            clock: PlaybackClock::default(),
+            snapping: true,
+            view: TimelineView::default(),
+            status: "Prêt".to_owned(),
+        }
+    }
+
+    // --- Edits ------------------------------------------------------------
+
+    /// Apply an undoable edit and report it in the status bar.
+    pub fn apply(&mut self, edit: Edit) -> bool {
+        let label = label_fr(edit.label());
+        let result = self.history.apply(&mut self.project, edit);
+        self.finish(label, result)
+    }
+
+    /// Apply a compound operation as a single undo step.
+    pub fn apply_with(
+        &mut self,
+        label: &'static str,
+        action: impl FnOnce(&mut Project) -> EditResult<()> + Send + 'static,
+    ) -> bool {
+        let result = self.history.apply_with(&mut self.project, label, action);
+        self.finish(label, result)
+    }
+
+    fn finish(&mut self, label: &str, result: EditResult<()>) -> bool {
+        match result {
+            Ok(()) => {
+                self.prune_selection();
+                self.status = label.to_owned();
+                true
+            }
+            Err(error) => {
+                self.status = format!("{label} : {}", describe(&error));
+                false
+            }
+        }
+    }
+
+    pub fn undo(&mut self) {
+        match self.history.undo(&mut self.project) {
+            Ok(label) => self.status = format!("Annulé : {}", label_fr(&label)),
+            Err(_) => self.status = "Rien à annuler".to_owned(),
+        }
+        self.prune_selection();
+    }
+
+    pub fn redo(&mut self) {
+        match self.history.redo(&mut self.project) {
+            Ok(label) => self.status = format!("Rétabli : {}", label_fr(&label)),
+            Err(_) => self.status = "Rien à rétablir".to_owned(),
+        }
+        self.prune_selection();
+    }
+
+    pub fn undo_label(&self) -> Option<String> {
+        self.history.undo_label().map(|label| label_fr(&label).to_owned())
+    }
+
+    pub fn redo_label(&self) -> Option<String> {
+        self.history.redo_label().map(|label| label_fr(&label).to_owned())
+    }
+
+    /// `S`: split the selection, or every event under the cursor.
+    pub fn split(&mut self, now: Instant) {
+        let at = self.quantize(self.playhead(now));
+        self.apply(Edit::Split { at, selection: self.selection.clone() });
+    }
+
+    /// `Delete`.
+    pub fn delete_selection(&mut self) {
+        if self.selection.is_empty() {
+            self.status = "Aucun événement sélectionné".to_owned();
+            return;
+        }
+        self.apply(Edit::DeleteEvents { ids: self.selection.clone() });
+    }
+
+    /// `G`.
+    pub fn group_selection(&mut self) {
+        self.apply(Edit::Group { ids: self.selection.clone() });
+    }
+
+    /// `U`.
+    pub fn ungroup_selection(&mut self) {
+        self.apply(Edit::Ungroup { ids: self.selection.clone() });
+    }
+
+    /// `M`: drop a marker at the cursor (or at the playhead while playing).
+    pub fn add_marker(&mut self, now: Instant) {
+        let time = self.quantize(self.playhead(now));
+        self.apply(Edit::AddMarker { time, label: String::new() });
+    }
+
+    /// `R`: turn the time selection into a region.
+    pub fn add_region(&mut self) {
+        match self.time_selection {
+            Some((start, end)) => {
+                self.apply(Edit::AddRegion { start, end, label: String::new() });
+            }
+            None => self.status = "Région : faites d'abord une sélection temporelle".to_owned(),
+        }
+    }
+
+    /// `1`..`0`: move the cursor to a numbered marker.
+    pub fn go_to_marker(&mut self, now: Instant, number: u32) {
+        match self.project.marker_by_number(number).map(|marker| marker.time) {
+            Some(time) => {
+                self.seek(now, time);
+                self.status = format!("Marqueur {number}");
+            }
+            None => self.status = format!("Pas de marqueur {number}"),
+        }
+    }
+
+    /// `Ctrl+L`. Like in Vegas, this is a mode switch and not an undoable edit.
+    pub fn toggle_auto_ripple(&mut self) {
+        self.project.auto_ripple = !self.project.auto_ripple;
+        self.status = on_off("Auto-Ripple", self.project.auto_ripple);
+    }
+
+    /// `F8`.
+    pub fn toggle_snapping(&mut self) {
+        self.snapping = !self.snapping;
+        self.status = on_off("Aimantation", self.snapping);
+    }
+
+    pub fn add_track(&mut self, kind: TrackKind) {
+        let (prefix, count) = match kind {
+            TrackKind::Video => ("Vidéo", self.project.tracks.iter().filter(|t| t.kind == kind).count()),
+            TrackKind::Audio => ("Audio", self.project.tracks.iter().filter(|t| t.kind == kind).count()),
+        };
+        self.apply(Edit::AddTrack { kind, name: format!("{prefix} {}", count + 1) });
+    }
+
+    pub fn remove_track(&mut self, track: TrackId) {
+        self.apply(Edit::RemoveTrack { track });
+    }
+
+    /// Add a few grouped video/audio placeholder clips after the last event.
+    pub fn generate_test_clips(&mut self) {
+        self.apply_with("Générer des clips de test", demo::generate_test_clips);
+    }
+
+    // --- Selection --------------------------------------------------------
+
+    pub fn selection(&self) -> &[EventId] {
+        &self.selection
+    }
+
+    pub fn is_selected(&self, id: EventId) -> bool {
+        self.selection.contains(&id)
+    }
+
+    pub fn select_only(&mut self, id: EventId) {
+        self.selection = vec![id];
+    }
+
+    pub fn add_to_selection(&mut self, id: EventId) {
+        if !self.is_selected(id) {
+            self.selection.push(id);
+        }
+    }
+
+    pub fn toggle_selected(&mut self, id: EventId) {
+        match self.selection.iter().position(|selected| *selected == id) {
+            Some(index) => {
+                self.selection.remove(index);
+            }
+            None => self.selection.push(id),
+        }
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selection.clear();
+    }
+
+    pub fn select_all(&mut self) {
+        self.selection = self.project.all_events().map(|event| event.id).collect();
+    }
+
+    fn prune_selection(&mut self) {
+        let project = &self.project;
+        self.selection.retain(|id| project.event(*id).is_some());
+    }
+
+    // --- Transport --------------------------------------------------------
+
+    pub fn is_playing(&self) -> bool {
+        self.clock.is_playing()
+    }
+
+    /// Signed playback rate, `0.0` when stopped.
+    pub fn playback_rate(&self) -> f64 {
+        self.clock.rate()
+    }
+
+    /// Position shown by the timecode and the preview: the playhead while
+    /// playing, the edit cursor otherwise.
+    pub fn playhead(&self, now: Instant) -> Time {
+        self.clock.position(now).map_or(self.cursor, |position| position.max(Time::ZERO))
+    }
+
+    /// `Space`: play, or stop and return to where playback started (the
+    /// edit cursor does not move).
+    pub fn toggle_play_return(&mut self, now: Instant) {
+        if self.clock.is_playing() {
+            self.clock.stop(now);
+        } else {
+            self.clock.start(now, self.cursor, 1.0);
+        }
+    }
+
+    /// `Enter`: play, or pause and leave the cursor where playback stopped.
+    pub fn toggle_play_stay(&mut self, now: Instant) {
+        if self.clock.is_playing() {
+            self.pause(now);
+        } else {
+            self.clock.start(now, self.cursor, 1.0);
+        }
+    }
+
+    /// `K`: pause, leaving the cursor at the current position.
+    pub fn pause(&mut self, now: Instant) {
+        if let Some(position) = self.clock.stop(now) {
+            self.cursor = self.quantize(position);
+        }
+    }
+
+    /// `J` / `L`: shuttle at 1x, 2x, 4x.
+    pub fn shuttle(&mut self, now: Instant, direction: Direction) {
+        self.clock.shuttle(now, self.cursor, direction);
+    }
+
+    /// Move the cursor; playback continues from there when playing.
+    pub fn seek(&mut self, now: Instant, time: Time) {
+        self.cursor = time.max(Time::ZERO);
+        if self.clock.is_playing() {
+            self.clock.start(now, self.cursor, self.clock.rate());
+        }
+    }
+
+    /// Move the cursor by a number of frames (arrow keys).
+    pub fn step_frames(&mut self, now: Instant, frames: i64) {
+        let rate = self.project.settings.frame_rate;
+        let frame = self.playhead(now).snap_to_frame(rate).to_frames(rate) + frames;
+        self.clock.stop(now);
+        self.cursor = Time::from_frames(frame.max(0), rate);
+    }
+
+    /// Advance transport state; call once per frame. Playback pauses when it
+    /// reaches the start of the timeline in reverse or the end of the project.
+    pub fn tick(&mut self, now: Instant) {
+        let (Some(position), Some(origin)) = (self.clock.position(now), self.clock.origin()) else {
+            return;
+        };
+        let end = self.project.duration();
+        let rate = self.clock.rate();
+        if rate < 0.0 && position <= Time::ZERO {
+            self.clock.stop(now);
+            self.cursor = Time::ZERO;
+        } else if rate > 0.0 && origin < end && position >= end {
+            self.clock.stop(now);
+            self.cursor = end;
+        }
+    }
+
+    // --- Snapping ---------------------------------------------------------
+
+    pub fn snap_threshold(&self) -> Time {
+        self.view.duration_of(SNAP_PIXELS)
+    }
+
+    /// Round to the nearest project frame ("quantize to frames").
+    pub fn quantize(&self, time: Time) -> Time {
+        time.max(Time::ZERO).snap_to_frame(self.project.settings.frame_rate)
+    }
+
+    /// Snap targets for a drag that moves the events in `exclude`.
+    pub fn snap_targets(&self, exclude: &HashSet<EventId>, with_cursor: bool) -> Vec<Time> {
+        if !self.snapping {
+            return Vec::new();
+        }
+        snap::collect_targets(&self.project, exclude, with_cursor.then_some(self.cursor))
+    }
+
+    /// Snap `time` to `targets`, falling back to the frame grid. Also
+    /// returns the target that attracted it, for the snap indicator.
+    pub fn snap_time(&self, time: Time, targets: &[Time]) -> (Time, Option<Time>) {
+        match snap::snap(time, targets, self.snap_threshold()) {
+            Some(target) => (target, Some(target)),
+            None => (self.quantize(time), None),
+        }
+    }
+
+    // --- Monitoring -------------------------------------------------------
+
+    /// Stereo peak levels of the master bus (0..=1). Until the audio engine
+    /// exists they are derived from the placeholder waveforms.
+    pub fn master_levels(&self, now: Instant) -> [f32; 2] {
+        let Some(time) = self.clock.position(now) else {
+            return [0.0; 2];
+        };
+        let mut levels = [0.0_f32; 2];
+        for track in active_tracks(&self.project, TrackKind::Audio) {
+            for event in track.events_at(time) {
+                let gain = event_gain_at(track, event.id, time).unwrap_or(0.0);
+                let amplitude = placeholder::amplitude(placeholder::content_seed(event), event.source_time_at(time));
+                let level = amplitude * gain * event.gain * track.level;
+                levels[0] += level * (1.0 - track.pan).min(1.0);
+                levels[1] += level * (1.0 + track.pan).min(1.0);
+            }
+        }
+        levels.map(|level| level.clamp(0.0, 1.0))
+    }
+}
+
+/// Tracks of `kind` that are heard/seen once mute and solo are applied,
+/// from top to bottom.
+pub fn active_tracks(project: &Project, kind: TrackKind) -> impl Iterator<Item = &Track> {
+    let any_solo = project.tracks.iter().any(|t| t.kind == kind && t.solo);
+    project
+        .tracks
+        .iter()
+        .map(|track| track.as_ref())
+        .filter(move |t| t.kind == kind && !t.mute && (!any_solo || t.solo))
+}
+
+fn on_off(name: &str, enabled: bool) -> String {
+    format!("{name} {}", if enabled { "activé" } else { "désactivé" })
+}
+
+/// French name of an undo label coming from the core.
+fn label_fr(label: &str) -> &str {
+    match label {
+        "Add Track" => "Ajouter une piste",
+        "Delete Track" => "Supprimer la piste",
+        "Mute Track" => "Muet",
+        "Solo Track" => "Solo",
+        "Track Level" => "Niveau de piste",
+        "Insert Event" => "Insérer un événement",
+        "Delete Events" => "Supprimer",
+        "Split" => "Découper",
+        "Move Events" => "Déplacer",
+        "Trim Event" => "Rogner",
+        "Stretch Event" => "Étirer",
+        "Fade In" => "Fondu d'entrée",
+        "Fade Out" => "Fondu de sortie",
+        "Fade Curve" => "Courbe de fondu",
+        "Group" => "Grouper",
+        "Remove From Group" => "Dégrouper",
+        "Insert Marker" => "Insérer un marqueur",
+        "Delete Marker" => "Supprimer le marqueur",
+        "Insert Region" => "Insérer une région",
+        "Delete Region" => "Supprimer la région",
+        other => other,
+    }
+}
+
+/// French description of an edit error for the status bar.
+fn describe(error: &EditError) -> String {
+    match error {
+        EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
+        EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
+        EditError::InvalidLength => "longueur invalide".to_owned(),
+        EditError::InvalidRange => "plage invalide".to_owned(),
+        EditError::InvalidRate(rate) => format!("vitesse {rate:.2}x hors limites (0,25x à 4x)"),
+        EditError::TrackOutOfRange => "pas de piste à cet endroit".to_owned(),
+        EditError::TrackKindMismatch => "piste de type différent".to_owned(),
+        EditError::EventNotFound(_)
+        | EditError::TrackNotFound(_)
+        | EditError::MarkerNotFound(_)
+        | EditError::RegionNotFound(_) => "élément introuvable".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use vegars_core::EventSpec;
+
+    use super::*;
+
+    fn secs(seconds: f64) -> Time {
+        Time::from_secs_f64(seconds)
+    }
+
+    fn after(start: Instant, seconds: f64) -> Instant {
+        start + Duration::from_secs_f64(seconds)
+    }
+
+    fn editor_with_clip() -> (Editor, EventId) {
+        let mut editor = Editor::default();
+        let track = editor.project.tracks[0].id;
+        let spec = EventSpec {
+            name: "clip".into(),
+            media: None,
+            start: Time::ZERO,
+            length: secs(10.0),
+            source_offset: Time::ZERO,
+        };
+        let id = editor.project.add_event(track, spec).unwrap();
+        (editor, id)
+    }
+
+    #[test]
+    fn default_project_has_one_video_and_one_audio_track() {
+        let editor = Editor::default();
+        let kinds: Vec<TrackKind> = editor.project.tracks.iter().map(|t| t.kind).collect();
+        assert_eq!(kinds, vec![TrackKind::Video, TrackKind::Audio]);
+    }
+
+    #[test]
+    fn split_acts_at_the_cursor_and_is_undoable() {
+        let (mut editor, _) = editor_with_clip();
+        editor.cursor = secs(4.0);
+
+        editor.split(Instant::now());
+        assert_eq!(editor.project.all_events().count(), 2);
+        assert_eq!(editor.status, "Découper");
+
+        editor.undo();
+        assert_eq!(editor.project.all_events().count(), 1);
+        editor.redo();
+        assert_eq!(editor.project.all_events().count(), 2);
+    }
+
+    #[test]
+    fn failed_edits_are_reported_not_recorded() {
+        let (mut editor, _) = editor_with_clip();
+        editor.cursor = secs(50.0);
+
+        editor.split(Instant::now());
+
+        assert!(editor.status.starts_with("Découper : "));
+        assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn deleting_prunes_the_selection() {
+        let (mut editor, id) = editor_with_clip();
+        editor.select_only(id);
+
+        editor.delete_selection();
+
+        assert!(editor.selection().is_empty());
+        assert_eq!(editor.project.all_events().count(), 0);
+    }
+
+    #[test]
+    fn selection_toggles() {
+        let (mut editor, id) = editor_with_clip();
+        editor.toggle_selected(id);
+        assert!(editor.is_selected(id));
+        editor.add_to_selection(id);
+        assert_eq!(editor.selection().len(), 1);
+        editor.toggle_selected(id);
+        assert!(!editor.is_selected(id));
+    }
+
+    #[test]
+    fn space_returns_to_the_cursor() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.cursor = secs(2.0);
+
+        editor.toggle_play_return(t0);
+        assert!(editor.is_playing());
+        assert_eq!(editor.playhead(after(t0, 3.0)), secs(5.0));
+
+        editor.toggle_play_return(after(t0, 3.0));
+        assert!(!editor.is_playing());
+        assert_eq!(editor.playhead(after(t0, 3.0)), secs(2.0));
+    }
+
+    #[test]
+    fn enter_leaves_the_cursor_where_playback_stopped() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.cursor = secs(2.0);
+
+        editor.toggle_play_stay(t0);
+        editor.toggle_play_stay(after(t0, 3.0));
+
+        assert!(!editor.is_playing());
+        assert_eq!(editor.cursor, secs(5.0));
+    }
+
+    #[test]
+    fn jkl_shuttle_and_pause() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.cursor = secs(4.0);
+
+        editor.shuttle(t0, Direction::Forward);
+        editor.shuttle(t0, Direction::Forward);
+        assert_eq!(editor.playback_rate(), 2.0);
+        editor.shuttle(after(t0, 1.0), Direction::Reverse);
+        assert_eq!(editor.playback_rate(), -1.0);
+        editor.pause(after(t0, 2.0));
+
+        // 1 s forward at 2x, then 1 s backward at 1x.
+        assert_eq!(editor.cursor, secs(5.0));
+    }
+
+    #[test]
+    fn playback_pauses_at_both_ends_of_the_project() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+
+        editor.cursor = secs(8.0);
+        editor.toggle_play_return(t0);
+        editor.tick(after(t0, 5.0));
+        assert!(!editor.is_playing());
+        assert_eq!(editor.cursor, secs(10.0));
+
+        editor.cursor = secs(1.0);
+        editor.shuttle(t0, Direction::Reverse);
+        editor.tick(after(t0, 5.0));
+        assert!(!editor.is_playing());
+        assert_eq!(editor.cursor, Time::ZERO);
+    }
+
+    #[test]
+    fn markers_regions_and_navigation() {
+        let (mut editor, _) = editor_with_clip();
+        let now = Instant::now();
+        editor.cursor = secs(3.0);
+        editor.add_marker(now);
+        editor.cursor = Time::ZERO;
+
+        editor.go_to_marker(now, 1);
+        assert_eq!(editor.cursor, secs(3.0));
+        editor.go_to_marker(now, 7);
+        assert_eq!(editor.status, "Pas de marqueur 7");
+
+        editor.add_region();
+        assert!(editor.project.regions.is_empty());
+        editor.time_selection = Some((secs(1.0), secs(2.0)));
+        editor.add_region();
+        assert_eq!(editor.project.regions.len(), 1);
+    }
+
+    #[test]
+    fn mode_toggles_are_not_undoable() {
+        let mut editor = Editor::default();
+        editor.toggle_auto_ripple();
+        editor.toggle_snapping();
+        assert!(editor.project.auto_ripple);
+        assert!(!editor.snapping);
+        assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn snapping_can_be_disabled() {
+        let (mut editor, _) = editor_with_clip();
+        editor.view.pixels_per_second = 10.0;
+        let targets = editor.snap_targets(&HashSet::new(), false);
+        assert_eq!(editor.snap_time(secs(10.4), &targets), (secs(10.0), Some(secs(10.0))));
+
+        editor.toggle_snapping();
+        let targets = editor.snap_targets(&HashSet::new(), false);
+        let (time, target) = editor.snap_time(secs(10.4), &targets);
+        assert_eq!(target, None);
+        // Still quantized to the frame grid.
+        assert_eq!(time, secs(10.4).snap_to_frame(editor.project.settings.frame_rate));
+    }
+
+    #[test]
+    fn tracks_are_named_by_kind() {
+        let mut editor = Editor::default();
+        editor.add_track(TrackKind::Video);
+        editor.add_track(TrackKind::Audio);
+        let names: Vec<&str> = editor.project.tracks.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, vec!["Vidéo 1", "Vidéo 2", "Audio 1", "Audio 2"]);
+
+        let removed = editor.project.tracks[1].id;
+        editor.remove_track(removed);
+        assert_eq!(editor.project.tracks.len(), 3);
+        editor.undo();
+        assert_eq!(editor.project.tracks.len(), 4);
+    }
+
+    #[test]
+    fn muted_and_non_solo_tracks_are_inactive() {
+        let mut editor = Editor::default();
+        editor.add_track(TrackKind::Audio);
+        let (first, second) = (editor.project.tracks[1].id, editor.project.tracks[2].id);
+
+        editor.apply(Edit::SetTrackMute { track: first, mute: true });
+        let active: Vec<TrackId> = active_tracks(&editor.project, TrackKind::Audio).map(|t| t.id).collect();
+        assert_eq!(active, vec![second]);
+
+        editor.apply(Edit::SetTrackMute { track: first, mute: false });
+        editor.apply(Edit::SetTrackSolo { track: first, solo: true });
+        let active: Vec<TrackId> = active_tracks(&editor.project, TrackKind::Audio).map(|t| t.id).collect();
+        assert_eq!(active, vec![first]);
+    }
+
+    #[test]
+    fn meters_are_silent_when_stopped_and_move_when_playing() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let t0 = Instant::now();
+        assert_eq!(editor.master_levels(t0), [0.0, 0.0]);
+
+        editor.toggle_play_return(t0);
+        let peak =
+            (1..40).map(|step| editor.master_levels(after(t0, f64::from(step) * 0.1))[0]).fold(0.0_f32, f32::max);
+        assert!(peak > 0.05);
+    }
+}

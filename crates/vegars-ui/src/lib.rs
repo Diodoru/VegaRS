@@ -1,6 +1,7 @@
 //! `vegars-ui`: the VegaRS interface.
 
 pub mod demo;
+pub mod editor;
 pub mod placeholder;
 pub mod snap;
 pub mod theme;
