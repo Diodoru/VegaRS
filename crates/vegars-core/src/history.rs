@@ -48,8 +48,10 @@ pub enum Edit {
     MoveEvents { ids: Vec<EventId>, delta: Time, track_delta: i32 },
     TrimStart { id: EventId, new_start: Time },
     TrimEnd { id: EventId, new_end: Time },
-    /// `Ctrl` + edge drag.
+    /// `Ctrl` + right edge drag.
     Stretch { id: EventId, new_end: Time },
+    /// `Ctrl` + left edge drag.
+    StretchStart { id: EventId, new_start: Time },
     SetFadeIn { id: EventId, length: Time },
     SetFadeOut { id: EventId, length: Time },
     /// `G`.
@@ -77,7 +79,7 @@ impl Edit {
             Edit::Split { .. } => "Split",
             Edit::MoveEvents { .. } => "Move Events",
             Edit::TrimStart { .. } | Edit::TrimEnd { .. } => "Trim Event",
-            Edit::Stretch { .. } => "Stretch Event",
+            Edit::Stretch { .. } | Edit::StretchStart { .. } => "Stretch Event",
             Edit::SetFadeIn { .. } => "Fade In",
             Edit::SetFadeOut { .. } => "Fade Out",
             Edit::Group { .. } => "Group",
@@ -116,6 +118,9 @@ impl Edit {
             Edit::TrimStart { id, new_start } => ops::trim_event_start(project, *id, *new_start)?,
             Edit::TrimEnd { id, new_end } => ops::trim_event_end(project, *id, *new_end)?,
             Edit::Stretch { id, new_end } => ops::stretch_event_end(project, *id, *new_end)?,
+            Edit::StretchStart { id, new_start } => {
+                ops::stretch_event_start(project, *id, *new_start)?;
+            }
             Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
             Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
             Edit::Group { ids } => {
@@ -382,6 +387,7 @@ mod tests {
             Edit::TrimStart { id: a, new_start: secs(1.0) },
             Edit::TrimEnd { id: a, new_end: secs(9.0) },
             Edit::Stretch { id: b, new_end: secs(25.0) },
+            Edit::StretchStart { id: b, new_start: secs(21.0) },
             Edit::SetFadeIn { id: a, length: secs(1.0) },
             Edit::SetFadeOut { id: a, length: secs(1.0) },
             Edit::AddMarker { time: secs(3.0), label: "intro".into() },

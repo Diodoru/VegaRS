@@ -92,6 +92,27 @@ pub fn stretch_event_end(project: &mut Project, id: EventId, new_end: Time) -> E
     resize_end(project, id, new_end, true)
 }
 
+/// `Ctrl` + drag the left edge: like [`stretch_event_end`], but the end of
+/// the event stays in place and its start moves.
+pub fn stretch_event_start(project: &mut Project, id: EventId, new_start: Time) -> EditResult<()> {
+    let track = project.track_of_event_mut(id)?;
+    let event = track.event_mut(id).ok_or(EditError::EventNotFound(id))?;
+    let new_length = event.end() - new_start;
+    if new_start < Time::ZERO || new_length <= Time::ZERO {
+        return Err(EditError::InvalidLength);
+    }
+    let rate = event.rate * event.length.ratio(new_length);
+    if !(MIN_RATE..=MAX_RATE).contains(&rate) {
+        return Err(EditError::InvalidRate(rate));
+    }
+    event.start = new_start;
+    event.length = new_length;
+    event.rate = rate;
+    event.clamp_fades();
+    track.sort_events();
+    Ok(())
+}
+
 fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
     let (track_id, event) = project
         .find_event(id)
@@ -290,6 +311,24 @@ mod tests {
         let stretched = project.event(event).unwrap();
         assert_eq!(stretched.rate, 0.5);
         assert_eq!(stretched.source_span(), secs(10.0));
+    }
+
+    #[test]
+    fn stretch_from_the_left_edge_keeps_the_end_and_the_source_span() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 10.0, 10.0);
+
+        stretch_event_start(&mut project, event, secs(15.0)).unwrap();
+
+        let stretched = project.event(event).unwrap();
+        assert_eq!(span(&project, event), (15.0, 20.0));
+        assert_eq!(stretched.rate, 2.0);
+        assert_eq!(stretched.source_offset, Time::ZERO);
+        assert_eq!(stretched.source_span(), secs(10.0));
+        assert!(matches!(
+            stretch_event_start(&mut project, event, secs(19.5)),
+            Err(EditError::InvalidRate(_))
+        ));
     }
 
     #[test]
