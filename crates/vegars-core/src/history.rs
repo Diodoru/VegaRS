@@ -1,0 +1,408 @@
+//! Undo/redo built on the Command pattern.
+//!
+//! [`Command`] is the open interface stored by [`History`]. [`EditCommand`]
+//! is the command used for every built-in [`Edit`]: it keeps the project
+//! state from before the edit. Because tracks are shared copy-on-write (see
+//! [`crate::project`]), that snapshot only costs the tracks the edit actually
+//! modified, and undo/redo are a constant-time swap that can never diverge
+//! from what the edit really did.
+
+use std::collections::VecDeque;
+use std::fmt;
+
+use crate::error::{EditError, EditResult};
+use crate::event::EventSpec;
+use crate::ids::{EventId, MarkerId, RegionId, TrackId};
+use crate::ops;
+use crate::project::Project;
+use crate::time::Time;
+use crate::track::TrackKind;
+
+/// An undoable change to a project.
+pub trait Command: fmt::Debug + Send {
+    /// Short description for the Edit menu ("Undo Split").
+    fn label(&self) -> String;
+
+    /// Perform the change. On error the project must be left untouched.
+    fn apply(&mut self, project: &mut Project) -> EditResult<()>;
+
+    /// Revert a change previously made by [`Command::apply`].
+    fn undo(&mut self, project: &mut Project);
+
+    /// Re-perform a change previously reverted by [`Command::undo`].
+    fn redo(&mut self, project: &mut Project);
+}
+
+/// Every built-in undoable edit.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Edit {
+    AddTrack { kind: TrackKind, name: String },
+    RemoveTrack { track: TrackId },
+    SetTrackMute { track: TrackId, mute: bool },
+    SetTrackSolo { track: TrackId, solo: bool },
+    SetTrackLevel { track: TrackId, level: f32 },
+    InsertEvent { track: TrackId, spec: EventSpec },
+    DeleteEvents { ids: Vec<EventId> },
+    /// `S`: split the selection, or everything under the cursor.
+    Split { at: Time, selection: Vec<EventId> },
+    MoveEvents { ids: Vec<EventId>, delta: Time, track_delta: i32 },
+    TrimStart { id: EventId, new_start: Time },
+    TrimEnd { id: EventId, new_end: Time },
+    /// `Ctrl` + edge drag.
+    Stretch { id: EventId, new_end: Time },
+    SetFadeIn { id: EventId, length: Time },
+    SetFadeOut { id: EventId, length: Time },
+    /// `G`.
+    Group { ids: Vec<EventId> },
+    /// `U`.
+    Ungroup { ids: Vec<EventId> },
+    /// `M`.
+    AddMarker { time: Time, label: String },
+    RemoveMarker { id: MarkerId },
+    /// `R`.
+    AddRegion { start: Time, end: Time, label: String },
+    RemoveRegion { id: RegionId },
+}
+
+impl Edit {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Edit::AddTrack { .. } => "Add Track",
+            Edit::RemoveTrack { .. } => "Delete Track",
+            Edit::SetTrackMute { .. } => "Mute Track",
+            Edit::SetTrackSolo { .. } => "Solo Track",
+            Edit::SetTrackLevel { .. } => "Track Level",
+            Edit::InsertEvent { .. } => "Insert Event",
+            Edit::DeleteEvents { .. } => "Delete Events",
+            Edit::Split { .. } => "Split",
+            Edit::MoveEvents { .. } => "Move Events",
+            Edit::TrimStart { .. } | Edit::TrimEnd { .. } => "Trim Event",
+            Edit::Stretch { .. } => "Stretch Event",
+            Edit::SetFadeIn { .. } => "Fade In",
+            Edit::SetFadeOut { .. } => "Fade Out",
+            Edit::Group { .. } => "Group",
+            Edit::Ungroup { .. } => "Remove From Group",
+            Edit::AddMarker { .. } => "Insert Marker",
+            Edit::RemoveMarker { .. } => "Delete Marker",
+            Edit::AddRegion { .. } => "Insert Region",
+            Edit::RemoveRegion { .. } => "Delete Region",
+        }
+    }
+
+    /// Run the edit against the project.
+    pub fn apply(&self, project: &mut Project) -> EditResult<()> {
+        match self {
+            Edit::AddTrack { kind, name } => {
+                project.add_track(*kind, name.clone());
+            }
+            Edit::RemoveTrack { track } => {
+                project.remove_track(*track)?;
+            }
+            Edit::SetTrackMute { track, mute } => project.track_mut(*track)?.mute = *mute,
+            Edit::SetTrackSolo { track, solo } => project.track_mut(*track)?.solo = *solo,
+            Edit::SetTrackLevel { track, level } => {
+                project.track_mut(*track)?.level = level.max(0.0);
+            }
+            Edit::InsertEvent { track, spec } => {
+                ops::insert_event(project, *track, spec.clone())?;
+            }
+            Edit::DeleteEvents { ids } => ops::delete_events(project, ids)?,
+            Edit::Split { at, selection } => {
+                ops::split_at(project, *at, selection)?;
+            }
+            Edit::MoveEvents { ids, delta, track_delta } => {
+                ops::move_events(project, ids, *delta, *track_delta)?;
+            }
+            Edit::TrimStart { id, new_start } => ops::trim_event_start(project, *id, *new_start)?,
+            Edit::TrimEnd { id, new_end } => ops::trim_event_end(project, *id, *new_end)?,
+            Edit::Stretch { id, new_end } => ops::stretch_event_end(project, *id, *new_end)?,
+            Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
+            Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
+            Edit::Group { ids } => {
+                ops::group_events(project, ids)?;
+            }
+            Edit::Ungroup { ids } => ops::ungroup_events(project, ids)?,
+            Edit::AddMarker { time, label } => {
+                ops::add_marker(project, *time, label.clone())?;
+            }
+            Edit::RemoveMarker { id } => {
+                ops::remove_marker(project, *id)?;
+            }
+            Edit::AddRegion { start, end, label } => {
+                ops::add_region(project, *start, *end, label.clone())?;
+            }
+            Edit::RemoveRegion { id } => {
+                ops::remove_region(project, *id)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// [`Command`] wrapping an [`Edit`].
+#[derive(Debug)]
+pub struct EditCommand {
+    edit: Edit,
+    /// The state on the other side of the edit: the "before" state once
+    /// applied, the "after" state once undone.
+    other_side: Option<Project>,
+}
+
+impl EditCommand {
+    pub fn new(edit: Edit) -> Self {
+        Self { edit, other_side: None }
+    }
+
+    fn swap(&mut self, project: &mut Project) {
+        if let Some(other) = &mut self.other_side {
+            std::mem::swap(project, other);
+        }
+    }
+}
+
+impl Command for EditCommand {
+    fn label(&self) -> String {
+        self.edit.label().to_owned()
+    }
+
+    fn apply(&mut self, project: &mut Project) -> EditResult<()> {
+        let before = project.clone();
+        match self.edit.apply(project) {
+            Ok(()) => {
+                self.other_side = Some(before);
+                Ok(())
+            }
+            Err(error) => {
+                // An edit may fail half-way through: roll back.
+                *project = before;
+                Err(error)
+            }
+        }
+    }
+
+    fn undo(&mut self, project: &mut Project) {
+        self.swap(project);
+    }
+
+    fn redo(&mut self, project: &mut Project) {
+        self.swap(project);
+    }
+}
+
+/// Undo and redo stacks.
+#[derive(Debug)]
+pub struct History {
+    undo: VecDeque<Box<dyn Command>>,
+    redo: Vec<Box<dyn Command>>,
+    limit: usize,
+}
+
+impl Default for History {
+    fn default() -> Self {
+        Self::with_limit(500)
+    }
+}
+
+impl History {
+    /// A history remembering at most `limit` commands (at least one).
+    pub fn with_limit(limit: usize) -> Self {
+        Self { undo: VecDeque::new(), redo: Vec::new(), limit: limit.max(1) }
+    }
+
+    /// Apply a command and record it. Recording a new command discards the
+    /// redo stack. A failed command is not recorded.
+    pub fn execute(&mut self, mut command: Box<dyn Command>, project: &mut Project) -> EditResult<()> {
+        command.apply(project)?;
+        self.redo.clear();
+        self.undo.push_back(command);
+        if self.undo.len() > self.limit {
+            self.undo.pop_front();
+        }
+        Ok(())
+    }
+
+    /// Apply and record a built-in edit.
+    pub fn apply(&mut self, project: &mut Project, edit: Edit) -> EditResult<()> {
+        self.execute(Box::new(EditCommand::new(edit)), project)
+    }
+
+    /// Undo the last command (`Ctrl+Z`). Returns its label.
+    pub fn undo(&mut self, project: &mut Project) -> EditResult<String> {
+        let mut command = self.undo.pop_back().ok_or(EditError::NothingToDo("nothing to undo"))?;
+        command.undo(project);
+        let label = command.label();
+        self.redo.push(command);
+        Ok(label)
+    }
+
+    /// Redo the last undone command (`Ctrl+Shift+Z`). Returns its label.
+    pub fn redo(&mut self, project: &mut Project) -> EditResult<String> {
+        let mut command = self.redo.pop().ok_or(EditError::NothingToDo("nothing to redo"))?;
+        command.redo(project);
+        let label = command.label();
+        self.undo.push_back(command);
+        Ok(label)
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub fn undo_label(&self) -> Option<String> {
+        self.undo.back().map(|c| c.label())
+    }
+
+    pub fn redo_label(&self) -> Option<String> {
+        self.redo.last().map(|c| c.label())
+    }
+
+    pub fn clear(&mut self) {
+        self.undo.clear();
+        self.redo.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::testutil::*;
+
+    #[test]
+    fn undo_and_redo_restore_exact_states() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        let original = project.clone();
+        let mut history = History::default();
+
+        history.apply(&mut project, Edit::Split { at: secs(4.0), selection: vec![] }).unwrap();
+        let after_split = project.clone();
+        history
+            .apply(&mut project, Edit::MoveEvents { ids: vec![event], delta: secs(20.0), track_delta: 0 })
+            .unwrap();
+        let after_move = project.clone();
+        assert_ne!(after_split, original);
+
+        assert_eq!(history.undo(&mut project).unwrap(), "Move Events");
+        assert_eq!(project, after_split);
+        assert_eq!(history.undo(&mut project).unwrap(), "Split");
+        assert_eq!(project, original);
+        assert!(!history.can_undo());
+
+        assert_eq!(history.redo(&mut project).unwrap(), "Split");
+        assert_eq!(project, after_split);
+        assert_eq!(history.redo(&mut project).unwrap(), "Move Events");
+        assert_eq!(project, after_move);
+        assert!(!history.can_redo());
+    }
+
+    #[test]
+    fn redone_split_reuses_the_same_event_ids() {
+        let (mut project, track) = project_with_track();
+        add(&mut project, track, 0.0, 10.0);
+        let mut history = History::default();
+
+        history.apply(&mut project, Edit::Split { at: secs(4.0), selection: vec![] }).unwrap();
+        let ids: Vec<EventId> = project.all_events().map(|e| e.id).collect();
+        history.undo(&mut project).unwrap();
+        history.redo(&mut project).unwrap();
+
+        assert_eq!(project.all_events().map(|e| e.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn a_new_edit_discards_the_redo_stack() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        let mut history = History::default();
+
+        history.apply(&mut project, Edit::SetFadeIn { id: event, length: secs(1.0) }).unwrap();
+        history.undo(&mut project).unwrap();
+        assert_eq!(history.redo_label().as_deref(), Some("Fade In"));
+
+        history.apply(&mut project, Edit::SetFadeOut { id: event, length: secs(1.0) }).unwrap();
+        assert!(!history.can_redo());
+        assert!(matches!(history.redo(&mut project), Err(EditError::NothingToDo(_))));
+    }
+
+    #[test]
+    fn failed_edits_are_not_recorded_and_leave_the_project_untouched() {
+        let (mut project, track) = project_with_track();
+        add(&mut project, track, 0.0, 10.0);
+        let original = project.clone();
+        let mut history = History::default();
+
+        let result = history.apply(&mut project, Edit::Split { at: secs(50.0), selection: vec![] });
+
+        assert!(matches!(result, Err(EditError::NothingToDo(_))));
+        assert_eq!(project, original);
+        assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn history_is_bounded() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        let mut history = History::with_limit(3);
+
+        for step in 1..=5 {
+            history
+                .apply(&mut project, Edit::MoveEvents { ids: vec![event], delta: secs(1.0), track_delta: 0 })
+                .unwrap();
+            assert_eq!(span(&project, event).0, f64::from(step));
+        }
+        let mut undone = 0;
+        while history.undo(&mut project).is_ok() {
+            undone += 1;
+        }
+
+        assert_eq!(undone, 3);
+        assert_eq!(span(&project, event).0, 2.0);
+    }
+
+    #[test]
+    fn every_kind_of_edit_round_trips_through_undo() {
+        let (mut project, track) = project_with_track();
+        let a = add(&mut project, track, 0.0, 10.0);
+        let b = add(&mut project, track, 20.0, 10.0);
+        let mut history = History::default();
+        let mut states = vec![project.clone()];
+
+        let edits = vec![
+            Edit::AddTrack { kind: TrackKind::Audio, name: "Audio 1".into() },
+            Edit::SetTrackMute { track, mute: true },
+            Edit::SetTrackSolo { track, solo: true },
+            Edit::SetTrackLevel { track, level: 0.5 },
+            Edit::InsertEvent { track, spec: spec(40.0, 5.0) },
+            Edit::Group { ids: vec![a, b] },
+            Edit::Ungroup { ids: vec![a] },
+            Edit::TrimStart { id: a, new_start: secs(1.0) },
+            Edit::TrimEnd { id: a, new_end: secs(9.0) },
+            Edit::Stretch { id: b, new_end: secs(25.0) },
+            Edit::SetFadeIn { id: a, length: secs(1.0) },
+            Edit::SetFadeOut { id: a, length: secs(1.0) },
+            Edit::AddMarker { time: secs(3.0), label: "intro".into() },
+            Edit::AddRegion { start: secs(3.0), end: secs(6.0), label: "verse".into() },
+            Edit::DeleteEvents { ids: vec![b] },
+            Edit::RemoveTrack { track },
+        ];
+        let count = edits.len();
+        for edit in edits {
+            history.apply(&mut project, edit).unwrap();
+            assert_ne!(&project, states.last().unwrap());
+            states.push(project.clone());
+        }
+
+        for index in (0..count).rev() {
+            history.undo(&mut project).unwrap();
+            assert_eq!(project, states[index]);
+        }
+        for state in states.iter().skip(1) {
+            history.redo(&mut project).unwrap();
+            assert_eq!(&project, state);
+        }
+    }
+}
