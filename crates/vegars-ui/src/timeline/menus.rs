@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use egui::{Button, Ui};
-use vegars_core::{Edit, EventId, FadeCurve, Time};
+use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
 
 use crate::editor::Editor;
 use crate::shortcuts::{self, Action};
@@ -80,7 +80,17 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
 }
 
 /// Menu of an empty spot of the timeline.
-fn lane_menu(ui: &mut Ui, editor: &mut Editor, _track_index: Option<usize>, time: Time) {
+fn lane_menu(ui: &mut Ui, editor: &mut Editor, track_index: Option<usize>, time: Time) {
+    if entry(ui, "Insérer un événement de réglage", "") {
+        editor.insert_generated(EventContent::Adjustment, track_index, Some(time));
+    }
+    if entry(ui, "Insérer une couleur unie", "") {
+        editor.insert_generated(EventContent::default_solid_color(), track_index, Some(time));
+    }
+    if entry(ui, "Insérer un texte / titre", "") {
+        editor.insert_generated(EventContent::default_text(), track_index, Some(time));
+    }
+    ui.separator();
     if entry(ui, "Insérer un marqueur ici", "M") {
         editor.apply(Edit::AddMarker { time, label: String::new() });
     }
