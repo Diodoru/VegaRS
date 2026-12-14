@@ -198,6 +198,67 @@ impl Command for EditCommand {
     }
 }
 
+type Action = Box<dyn FnOnce(&mut Project) -> EditResult<()> + Send>;
+
+/// [`Command`] running an arbitrary closure as a single undo step. Use it for
+/// compound operations whose later steps depend on the ids created by the
+/// earlier ones (for example "add two events, then group them").
+pub struct FnCommand {
+    label: String,
+    action: Option<Action>,
+    other_side: Option<Project>,
+}
+
+impl FnCommand {
+    pub fn new(
+        label: impl Into<String>,
+        action: impl FnOnce(&mut Project) -> EditResult<()> + Send + 'static,
+    ) -> Self {
+        Self { label: label.into(), action: Some(Box::new(action)), other_side: None }
+    }
+
+    fn swap(&mut self, project: &mut Project) {
+        if let Some(other) = &mut self.other_side {
+            std::mem::swap(project, other);
+        }
+    }
+}
+
+impl fmt::Debug for FnCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FnCommand").field("label", &self.label).finish_non_exhaustive()
+    }
+}
+
+impl Command for FnCommand {
+    fn label(&self) -> String {
+        self.label.clone()
+    }
+
+    fn apply(&mut self, project: &mut Project) -> EditResult<()> {
+        let action = self.action.take().ok_or(EditError::NothingToDo("already applied"))?;
+        let before = project.clone();
+        match action(project) {
+            Ok(()) => {
+                self.other_side = Some(before);
+                Ok(())
+            }
+            Err(error) => {
+                *project = before;
+                Err(error)
+            }
+        }
+    }
+
+    fn undo(&mut self, project: &mut Project) {
+        self.swap(project);
+    }
+
+    fn redo(&mut self, project: &mut Project) {
+        self.swap(project);
+    }
+}
+
 /// Undo and redo stacks.
 #[derive(Debug)]
 pub struct History {
@@ -233,6 +294,16 @@ impl History {
     /// Apply and record a built-in edit.
     pub fn apply(&mut self, project: &mut Project, edit: Edit) -> EditResult<()> {
         self.execute(Box::new(EditCommand::new(edit)), project)
+    }
+
+    /// Apply and record a closure as a single undo step (see [`FnCommand`]).
+    pub fn apply_with(
+        &mut self,
+        project: &mut Project,
+        label: impl Into<String>,
+        action: impl FnOnce(&mut Project) -> EditResult<()> + Send + 'static,
+    ) -> EditResult<()> {
+        self.execute(Box::new(FnCommand::new(label, action)), project)
     }
 
     /// Undo the last command (`Ctrl+Z`). Returns its label.
@@ -349,6 +420,36 @@ mod tests {
         assert!(matches!(result, Err(EditError::NothingToDo(_))));
         assert_eq!(project, original);
         assert!(!history.can_undo());
+    }
+
+    #[test]
+    fn a_closure_is_a_single_undo_step_and_rolls_back_on_error() {
+        let (mut project, track) = project_with_track();
+        let original = project.clone();
+        let mut history = History::default();
+
+        history
+            .apply_with(&mut project, "Add Pair", move |project| {
+                let a = ops::insert_event(project, track, spec(0.0, 5.0))?;
+                let b = ops::insert_event(project, track, spec(10.0, 5.0))?;
+                ops::group_events(project, &[a, b]).map(|_| ())
+            })
+            .unwrap();
+        assert_eq!(project.all_events().filter(|e| e.group.is_some()).count(), 2);
+        let after = project.clone();
+
+        assert_eq!(history.undo(&mut project).unwrap(), "Add Pair");
+        assert_eq!(project, original);
+        history.redo(&mut project).unwrap();
+        assert_eq!(project, after);
+
+        let failed = history.apply_with(&mut project, "Broken", move |project| {
+            ops::insert_event(project, track, spec(20.0, 5.0))?;
+            Err(EditError::InvalidRange)
+        });
+        assert_eq!(failed, Err(EditError::InvalidRange));
+        assert_eq!(project, after);
+        assert_eq!(history.undo_label().as_deref(), Some("Add Pair"));
     }
 
     #[test]
