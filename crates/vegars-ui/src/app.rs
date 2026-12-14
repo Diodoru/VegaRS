@@ -6,6 +6,7 @@ use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
 use vegars_core::{RippleScope, TrackKind};
 
+use crate::audio::AudioClock;
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::shortcuts::{self, Action};
@@ -20,7 +21,16 @@ pub struct VegarsApp {
 impl VegarsApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&creation.egui_ctx);
-        Self { editor: Editor::default(), dock: dock::default_layout(), panels: Panels::default() }
+        let mut editor = Editor::default();
+        // The audio engine is the master clock. Without an output device,
+        // playback falls back to a silent monotonic clock.
+        match AudioClock::new() {
+            Ok(clock) => editor.set_clock(Box::new(clock)),
+            Err(error) => editor.status = format!("Lecture sans son : {error}"),
+        }
+        let ctx = creation.egui_ctx.clone();
+        editor.library.set_waker(move || ctx.request_repaint());
+        Self { editor, dock: dock::default_layout(), panels: Panels::default() }
     }
 
     fn menu_bar(&mut self, ui: &mut Ui, now: Instant) {
@@ -28,7 +38,7 @@ impl VegarsApp {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Fichier", |ui| {
                 if ui.button("Nouveau projet").clicked() {
-                    *editor = Editor::default();
+                    editor.new_project(now);
                     ui.close();
                 }
                 ui.separator();

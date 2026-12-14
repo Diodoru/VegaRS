@@ -1,0 +1,118 @@
+//! The audio engine as playback clock: the position comes from the samples
+//! the audio device has actually played.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Instant;
+
+use vegars_core::{MediaId, Project, Time};
+use vegars_media::{AudioEngine, MediaError, MediaLibrary, PcmStore};
+
+use crate::transport::Clock;
+
+pub struct AudioClock {
+    engine: AudioEngine,
+    /// What the mixer was last given: the project, and how many of its
+    /// media had decoded audio.
+    sent: Option<(Project, usize)>,
+}
+
+impl AudioClock {
+    /// Open the default audio output device.
+    pub fn new() -> Result<Self, MediaError> {
+        Ok(Self { engine: AudioEngine::new()?, sent: None })
+    }
+}
+
+/// Whether two projects share the very same tracks. Tracks are
+/// copy-on-write, so any edit made since `a` was cloned shows up here
+/// without comparing a single event.
+pub fn same_tracks(a: &Project, b: &Project) -> bool {
+    a.tracks.len() == b.tracks.len() && a.tracks.iter().zip(&b.tracks).all(|(x, y)| Arc::ptr_eq(x, y))
+}
+
+/// Decoded audio available for the media of `project`.
+pub fn audio_sources(project: &Project, library: &MediaLibrary) -> HashMap<MediaId, Arc<PcmStore>> {
+    project.media.iter().filter_map(|media| Some((media.id, library.get(&media.path)?.pcm.clone()?))).collect()
+}
+
+impl Clock for AudioClock {
+    fn is_playing(&self) -> bool {
+        self.engine.core().is_playing()
+    }
+
+    fn rate(&self) -> f64 {
+        self.engine.core().speed()
+    }
+
+    fn origin(&self) -> Option<Time> {
+        self.engine.core().origin()
+    }
+
+    fn position(&self, _now: Instant) -> Option<Time> {
+        self.engine.core().position()
+    }
+
+    fn start(&mut self, _now: Instant, from: Time, rate: f64) {
+        self.engine.core_mut().play(from, rate);
+    }
+
+    fn stop(&mut self, _now: Instant) -> Option<Time> {
+        self.engine.core_mut().stop()
+    }
+
+    fn levels(&self) -> Option<[f32; 2]> {
+        Some(self.engine.core().take_peaks())
+    }
+
+    fn sync(&mut self, project: &Project, library: &MediaLibrary) {
+        let sources = audio_sources(project, library);
+        let up_to_date =
+            self.sent.as_ref().is_some_and(|(sent, count)| same_tracks(sent, project) && *count == sources.len());
+        if !up_to_date {
+            self.sent = Some((project.clone(), sources.len()));
+            self.engine.core().set_project(project.clone(), sources);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vegars_core::{EventSpec, TrackKind};
+
+    use super::*;
+
+    #[test]
+    fn any_edit_makes_the_tracks_differ() {
+        let mut project = Project::new("test");
+        let track = project.add_track(TrackKind::Audio, "Audio 1");
+        let snapshot = project.clone();
+        assert!(same_tracks(&snapshot, &project));
+
+        project.track_mut(track).unwrap().level = 0.5;
+        assert!(!same_tracks(&snapshot, &project));
+
+        let snapshot = project.clone();
+        let spec = EventSpec {
+            name: "clip".into(),
+            media: None,
+            start: Time::ZERO,
+            length: Time::from_secs(1),
+            source_offset: Time::ZERO,
+        };
+        project.add_event(track, spec).unwrap();
+        assert!(!same_tracks(&snapshot, &project));
+
+        let snapshot = project.clone();
+        project.add_track(TrackKind::Audio, "Audio 2");
+        assert!(!same_tracks(&snapshot, &project));
+    }
+
+    #[test]
+    fn only_decoded_media_are_audio_sources() {
+        let mut project = Project::new("test");
+        project.add_media("Z:/vegars/not-imported.wav", Time::from_secs(1), None, None);
+        let library = MediaLibrary::new();
+        assert!(audio_sources(&project, &library).is_empty());
+    }
+}
