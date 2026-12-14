@@ -1,0 +1,57 @@
+# --- Rust / Cargo ---
+/target/
+**/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock est versionné (workspace produisant un binaire).
+
+# --- Fichiers temporaires / éditeurs ---
+*.tmp
+*.temp
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+.idea/
+.vscode/
+*.iml
+.fleet/
+
+# --- Outils / environnement local ---
+.env
+.env.*
+!.env.example
+.claude/settings.local.json
+
+# --- Caches VegaRS (waveforms, miniatures, proxies) ---
+*.vrs.bak
+*.vrs.autosave
+*.peaks
+.vegars-cache/
+/cache/
+
+# --- Médias de test lourds ---
+/media/
+/test-media/
+/samples/
+*.mp4
+*.mkv
+*.mov
+*.avi
+*.webm
+*.m4v
+*.mts
+*.mxf
+*.wav
+*.flac
+*.mp3
+*.aac
+*.m4a
+*.ogg
+# Petits échantillons de test explicitement versionnés
+!**/tests/fixtures/**
