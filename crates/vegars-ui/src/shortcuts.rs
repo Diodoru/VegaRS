@@ -8,8 +8,17 @@ use vegars_core::Time;
 use crate::editor::Editor;
 use crate::transport::Direction;
 
+/// File commands. They need native dialogs, so the application runs them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileAction {
+    Open,
+    Save,
+    SaveAs,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Action {
+    File(FileAction),
     Undo,
     Redo,
     SelectAll,
@@ -37,7 +46,10 @@ pub enum Action {
 
 /// Shortcuts in matching order. Combinations with modifiers come first:
 /// egui matches modifiers loosely, so `Ctrl+L` would otherwise also be `L`.
-const BINDINGS: [(Modifiers, Key, Action); 35] = [
+const BINDINGS: [(Modifiers, Key, Action); 38] = [
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, Action::File(FileAction::SaveAs)),
+    (Modifiers::COMMAND, Key::S, Action::File(FileAction::Save)),
+    (Modifiers::COMMAND, Key::O, Action::File(FileAction::Open)),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, Action::Redo),
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
@@ -76,10 +88,10 @@ const BINDINGS: [(Modifiers, Key, Action); 35] = [
 ];
 
 /// Read this frame's shortcuts and run them. Does nothing while a text
-/// field has the keyboard.
-pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) {
+/// field has the keyboard. File commands are returned to the caller.
+pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<FileAction> {
     if ctx.egui_wants_keyboard_input() {
-        return;
+        return Vec::new();
     }
     let actions: Vec<Action> = ctx.input_mut(|input| {
         BINDINGS
@@ -88,13 +100,20 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) {
             .map(|binding| binding.2)
             .collect()
     });
+    let mut file_actions = Vec::new();
     for action in actions {
-        run(editor, action, now);
+        match action {
+            Action::File(file_action) => file_actions.push(file_action),
+            other => run(editor, other, now),
+        }
     }
+    file_actions
 }
 
 pub fn run(editor: &mut Editor, action: Action, now: Instant) {
     match action {
+        // Run by the application, which owns the file dialogs.
+        Action::File(_) => {}
         Action::Undo => editor.undo(),
         Action::Redo => editor.redo(),
         Action::SelectAll => editor.select_all(),
@@ -137,6 +156,9 @@ mod tests {
         let position = |wanted: Action| BINDINGS.iter().position(|binding| binding.2 == wanted).unwrap();
         assert!(position(Action::ToggleAutoRipple) < position(Action::ShuttleForward));
         assert!(position(Action::Redo) < position(Action::Undo));
+        // Ctrl+Maj+S before Ctrl+S, itself before S.
+        assert!(position(Action::File(FileAction::SaveAs)) < position(Action::File(FileAction::Save)));
+        assert!(position(Action::File(FileAction::Save)) < position(Action::Split));
         let first_plain = BINDINGS.iter().position(|binding| binding.0 == Modifiers::NONE).unwrap();
         assert!(BINDINGS[first_plain..].iter().all(|binding| binding.0 == Modifiers::NONE));
     }

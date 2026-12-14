@@ -2,10 +2,11 @@
 //! editing gesture can be unit tested without a window.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use vegars_core::persist;
 use vegars_core::{
     event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, Project, Time, Track,
     TrackId, TrackKind,
@@ -34,6 +35,8 @@ pub struct Editor {
     clock: Box<dyn Clock>,
     /// Imported media: decoded audio and waveform peaks.
     pub library: Arc<MediaLibrary>,
+    /// File the project was opened from or last saved to.
+    pub project_path: Option<PathBuf>,
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
@@ -68,6 +71,7 @@ impl Editor {
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
             library: Arc::new(MediaLibrary::new()),
+            project_path: None,
             pending_imports: Vec::new(),
             snapping: true,
             loop_playback: false,
@@ -91,7 +95,52 @@ impl Editor {
         self.selection.clear();
         self.cursor = Time::ZERO;
         self.time_selection = None;
+        self.project_path = None;
         self.status = "Nouveau projet".to_owned();
+    }
+
+    /// Save the project to a `.vrs` file, which becomes the project file.
+    /// The project takes the name of the file.
+    pub fn save_project(&mut self, path: PathBuf) -> bool {
+        if let Some(stem) = path.file_stem() {
+            self.project.name = stem.to_string_lossy().into_owned();
+        }
+        match persist::save(&self.project, &path) {
+            Ok(()) => {
+                self.status = format!("Projet enregistré : {}", path.display());
+                self.project_path = Some(path);
+                true
+            }
+            Err(error) => {
+                self.status = format!("Enregistrement impossible : {error}");
+                false
+            }
+        }
+    }
+
+    /// Open a `.vrs` project file. Its media are imported again in the
+    /// background (the audio and the waveforms are not stored in the project).
+    pub fn open_project(&mut self, path: &Path, now: Instant) -> bool {
+        let project = match persist::load(path) {
+            Ok(project) => project,
+            Err(error) => {
+                self.status = format!("Ouverture impossible : {error}");
+                return false;
+            }
+        };
+        self.clock.stop(now);
+        self.project = project;
+        self.history = History::default();
+        self.selection.clear();
+        self.cursor = Time::ZERO;
+        self.time_selection = None;
+        self.pending_imports.clear();
+        self.project_path = Some(path.to_owned());
+        for media in &self.project.media {
+            self.library.import(media.path.clone());
+        }
+        self.status = format!("Projet ouvert : {}", self.project.name);
+        true
     }
 
     // --- Edits ------------------------------------------------------------
@@ -679,6 +728,49 @@ mod tests {
         assert!(editor.pending_imports.is_empty());
         assert!(editor.project.media.is_empty());
         assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn projects_are_saved_and_reopened() {
+        let (mut editor, id) = editor_with_clip();
+        let now = Instant::now();
+        editor.apply(Edit::SetFadeIn { id, length: secs(2.0) });
+        let path = std::env::temp_dir().join(format!("vegars-editor-test-{}.vrs", std::process::id()));
+
+        assert!(editor.save_project(path.clone()));
+        let saved = editor.project.clone();
+        assert_eq!(saved.name, format!("vegars-editor-test-{}", std::process::id()));
+        assert_eq!(editor.project_path.as_deref(), Some(path.as_path()));
+
+        // Change things, then reopen: the saved state is back and the history is fresh.
+        editor.delete_selection();
+        editor.select_only(id);
+        editor.delete_selection();
+        editor.cursor = secs(4.0);
+        assert!(editor.open_project(&path, now));
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(editor.project, saved);
+        assert_eq!(editor.undo_label(), None);
+        assert!(editor.selection().is_empty());
+        assert_eq!(editor.cursor, Time::ZERO);
+        assert!(editor.status.starts_with("Projet ouvert"));
+    }
+
+    #[test]
+    fn opening_a_broken_file_keeps_the_current_project() {
+        let (mut editor, _) = editor_with_clip();
+        let before = editor.project.clone();
+        let path = std::env::temp_dir().join(format!("vegars-editor-broken-{}.vrs", std::process::id()));
+        std::fs::write(&path, "not a project").unwrap();
+
+        let opened = editor.open_project(&path, Instant::now());
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(!opened);
+        assert_eq!(editor.project, before);
+        assert_eq!(editor.project_path, None);
+        assert!(editor.status.starts_with("Ouverture impossible"));
     }
 
     #[test]

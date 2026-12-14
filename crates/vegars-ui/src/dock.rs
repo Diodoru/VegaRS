@@ -95,6 +95,9 @@ impl TabViewer for Viewer<'_> {
                     let placement = Placement { at: self.editor.cursor, track_index: None };
                     self.editor.import_media(path, Some(placement));
                 }
+                Some(ExplorerAction::OpenProject(path)) => {
+                    self.editor.open_project(&path, self.now);
+                }
                 None => {}
             },
             Tab::ProjectMedia => media::show(ui, self.editor),

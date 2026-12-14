@@ -4,13 +4,14 @@ use std::time::Instant;
 
 use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
+use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
 use crate::audio::AudioClock;
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
-use crate::shortcuts::{self, Action};
+use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
 
 pub struct VegarsApp {
@@ -34,13 +35,53 @@ impl VegarsApp {
         Self { editor, dock: dock::default_layout(), panels: Panels::default() }
     }
 
+    /// Run a file command, asking for a file when one is needed.
+    fn file_action(&mut self, action: FileAction, now: Instant) {
+        let dialog = || rfd::FileDialog::new().add_filter("Projet VegaRS", &[PROJECT_EXTENSION]);
+        match action {
+            FileAction::Open => {
+                if let Some(path) = dialog().set_title("Ouvrir un projet").pick_file() {
+                    self.editor.open_project(&path, now);
+                }
+            }
+            FileAction::Save | FileAction::SaveAs => {
+                let known = self.editor.project_path.clone().filter(|_| action == FileAction::Save);
+                let chosen = known.or_else(|| {
+                    let suggested = format!("{}.{PROJECT_EXTENSION}", self.editor.project.name);
+                    dialog().set_title("Enregistrer le projet").set_file_name(suggested).save_file()
+                });
+                if let Some(path) = chosen {
+                    self.editor.save_project(path.with_extension(PROJECT_EXTENSION));
+                }
+            }
+        }
+    }
+
     fn menu_bar(&mut self, ui: &mut Ui, now: Instant) {
+        let mut file_action = None;
+        self.menus(ui, now, &mut file_action);
+        if let Some(action) = file_action {
+            self.file_action(action, now);
+        }
+    }
+
+    fn menus(&mut self, ui: &mut Ui, now: Instant, file_action: &mut Option<FileAction>) {
         let editor = &mut self.editor;
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Fichier", |ui| {
                 if ui.button("Nouveau projet").clicked() {
                     editor.new_project(now);
                     ui.close();
+                }
+                for (label, shortcut, action) in [
+                    ("Ouvrir...", "Ctrl+O", FileAction::Open),
+                    ("Enregistrer", "Ctrl+S", FileAction::Save),
+                    ("Enregistrer sous...", "Ctrl+Maj+S", FileAction::SaveAs),
+                ] {
+                    if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
+                        *file_action = Some(action);
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 if ui.button("Quitter").clicked() {
@@ -141,13 +182,17 @@ impl VegarsApp {
         });
     }
 
-    /// Files dropped on the window from the system: import them and place
-    /// them one after the other from the cursor.
-    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+    /// Files dropped on the window from the system: a project file is
+    /// opened, media files are imported and placed at the cursor.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context, now: Instant) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let placement = Placement { at: self.editor.cursor, track_index: None };
         for path in dropped.iter().map(|file| file.path().to_owned()) {
-            self.editor.import_media(path, Some(placement));
+            if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION)) {
+                self.editor.open_project(&path, now);
+            } else {
+                self.editor.import_media(path, Some(placement));
+            }
         }
     }
 
@@ -218,8 +263,10 @@ impl eframe::App for VegarsApp {
         let ctx = ui.ctx().clone();
         self.editor.poll_media();
         self.editor.tick(now);
-        shortcuts::handle(&ctx, &mut self.editor, now);
-        self.handle_dropped_files(&ctx);
+        for action in shortcuts::handle(&ctx, &mut self.editor, now) {
+            self.file_action(action, now);
+        }
+        self.handle_dropped_files(&ctx, now);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));

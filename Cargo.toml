@@ -18,6 +18,7 @@ ffmpeg-next = "9.1"
 cpal = "0.18"
 rtrb = "0.4"
 crossbeam-channel = "0.5"
+rfd = "0.18"
 
 [profile.dev]
 opt-level = 1
