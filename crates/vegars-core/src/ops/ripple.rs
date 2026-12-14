@@ -20,10 +20,9 @@ pub(crate) struct RippleTargets {
 pub(crate) fn targets(project: &Project, affected: &[TrackId]) -> Option<RippleTargets> {
     Some(match project.ripple()? {
         RippleScope::AffectedTracks => RippleTargets { tracks: affected.to_vec(), markers: false },
-        RippleScope::AllTracks => RippleTargets {
-            tracks: project.tracks.iter().map(|t| t.id).collect(),
-            markers: true,
-        },
+        RippleScope::AllTracks => {
+            RippleTargets { tracks: project.tracks.iter().map(|t| t.id).collect(), markers: true }
+        }
     })
 }
 
@@ -112,9 +111,7 @@ pub fn delete_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
         }
         Some(RippleScope::AllTracks) => {
             let spans = removed.into_values().flatten();
-            let (start, end) = spans.fold((Time::MAX, Time::ZERO), |(start, end), (s, e)| {
-                (start.min(s), end.max(e))
-            });
+            let (start, end) = spans.fold((Time::MAX, Time::ZERO), |(start, end), (s, e)| (start.min(s), end.max(e)));
             if let Some(targets) = targets(project, &[]) {
                 shift_after(project, &targets, end, start - end, &none);
             }

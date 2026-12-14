@@ -37,35 +37,97 @@ pub trait Command: fmt::Debug + Send {
 /// Every built-in undoable edit.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
-    AddTrack { kind: TrackKind, name: String },
-    RemoveTrack { track: TrackId },
-    SetTrackMute { track: TrackId, mute: bool },
-    SetTrackSolo { track: TrackId, solo: bool },
-    SetTrackLevel { track: TrackId, level: f32 },
-    InsertEvent { track: TrackId, spec: EventSpec },
-    DeleteEvents { ids: Vec<EventId> },
+    AddTrack {
+        kind: TrackKind,
+        name: String,
+    },
+    RemoveTrack {
+        track: TrackId,
+    },
+    SetTrackMute {
+        track: TrackId,
+        mute: bool,
+    },
+    SetTrackSolo {
+        track: TrackId,
+        solo: bool,
+    },
+    SetTrackLevel {
+        track: TrackId,
+        level: f32,
+    },
+    InsertEvent {
+        track: TrackId,
+        spec: EventSpec,
+    },
+    DeleteEvents {
+        ids: Vec<EventId>,
+    },
     /// `S`: split the selection, or everything under the cursor.
-    Split { at: Time, selection: Vec<EventId> },
-    MoveEvents { ids: Vec<EventId>, delta: Time, track_delta: i32 },
-    TrimStart { id: EventId, new_start: Time },
-    TrimEnd { id: EventId, new_end: Time },
+    Split {
+        at: Time,
+        selection: Vec<EventId>,
+    },
+    MoveEvents {
+        ids: Vec<EventId>,
+        delta: Time,
+        track_delta: i32,
+    },
+    TrimStart {
+        id: EventId,
+        new_start: Time,
+    },
+    TrimEnd {
+        id: EventId,
+        new_end: Time,
+    },
     /// `Ctrl` + right edge drag.
-    Stretch { id: EventId, new_end: Time },
+    Stretch {
+        id: EventId,
+        new_end: Time,
+    },
     /// `Ctrl` + left edge drag.
-    StretchStart { id: EventId, new_start: Time },
-    SetFadeIn { id: EventId, length: Time },
-    SetFadeOut { id: EventId, length: Time },
-    SetFadeCurves { ids: Vec<EventId>, curve: FadeCurve },
+    StretchStart {
+        id: EventId,
+        new_start: Time,
+    },
+    SetFadeIn {
+        id: EventId,
+        length: Time,
+    },
+    SetFadeOut {
+        id: EventId,
+        length: Time,
+    },
+    SetFadeCurves {
+        ids: Vec<EventId>,
+        curve: FadeCurve,
+    },
     /// `G`.
-    Group { ids: Vec<EventId> },
+    Group {
+        ids: Vec<EventId>,
+    },
     /// `U`.
-    Ungroup { ids: Vec<EventId> },
+    Ungroup {
+        ids: Vec<EventId>,
+    },
     /// `M`.
-    AddMarker { time: Time, label: String },
-    RemoveMarker { id: MarkerId },
+    AddMarker {
+        time: Time,
+        label: String,
+    },
+    RemoveMarker {
+        id: MarkerId,
+    },
     /// `R`.
-    AddRegion { start: Time, end: Time, label: String },
-    RemoveRegion { id: RegionId },
+    AddRegion {
+        start: Time,
+        end: Time,
+        label: String,
+    },
+    RemoveRegion {
+        id: RegionId,
+    },
 }
 
 impl Edit {
@@ -210,10 +272,7 @@ pub struct FnCommand {
 }
 
 impl FnCommand {
-    pub fn new(
-        label: impl Into<String>,
-        action: impl FnOnce(&mut Project) -> EditResult<()> + Send + 'static,
-    ) -> Self {
+    pub fn new(label: impl Into<String>, action: impl FnOnce(&mut Project) -> EditResult<()> + Send + 'static) -> Self {
         Self { label: label.into(), action: Some(Box::new(action)), other_side: None }
     }
 
@@ -360,9 +419,7 @@ mod tests {
 
         history.apply(&mut project, Edit::Split { at: secs(4.0), selection: vec![] }).unwrap();
         let after_split = project.clone();
-        history
-            .apply(&mut project, Edit::MoveEvents { ids: vec![event], delta: secs(20.0), track_delta: 0 })
-            .unwrap();
+        history.apply(&mut project, Edit::MoveEvents { ids: vec![event], delta: secs(20.0), track_delta: 0 }).unwrap();
         let after_move = project.clone();
         assert_ne!(after_split, original);
 

@@ -108,9 +108,11 @@ mod tests {
         ops::stretch_event_end(&mut project, a, secs(7.5)).unwrap();
         ops::add_marker(&mut project, secs(2.0), "intro").unwrap();
         ops::add_region(&mut project, secs(2.0), secs(6.0), "verse").unwrap();
-        project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume).set_point(
-            EnvelopePoint { time: secs(1.0), value: 0.7, curve: FadeCurve::Fast },
-        );
+        project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume).set_point(EnvelopePoint {
+            time: secs(1.0),
+            value: 0.7,
+            curve: FadeCurve::Fast,
+        });
         project.auto_ripple = true;
         project
     }
@@ -137,8 +139,7 @@ mod tests {
     #[test]
     fn file_round_trip() {
         let project = rich_project();
-        let path = std::env::temp_dir()
-            .join(format!("vegars-persist-test-{}.{PROJECT_EXTENSION}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("vegars-persist-test-{}.{PROJECT_EXTENSION}", std::process::id()));
 
         save(&project, &path).unwrap();
         let loaded = load(&path);

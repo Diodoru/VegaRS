@@ -46,17 +46,12 @@ impl FrameRate {
 
     /// Ticks per frame denominator: `ticks = frames * TPS * den / num`.
     fn ticks_per_frame_terms(self) -> (i128, i128) {
-        (
-            i128::from(TICKS_PER_SECOND) * i128::from(self.den),
-            i128::from(self.num),
-        )
+        (i128::from(TICKS_PER_SECOND) * i128::from(self.den), i128::from(self.num))
     }
 }
 
 /// A position or duration on the timeline, in ticks.
-#[derive(
-    Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
-)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Time(i64);
 
