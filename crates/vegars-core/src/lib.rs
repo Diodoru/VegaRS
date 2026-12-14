@@ -5,6 +5,7 @@ pub mod envelope;
 pub mod error;
 pub mod event;
 pub mod fade;
+pub mod history;
 pub mod ids;
 pub mod marker;
 pub mod media;
