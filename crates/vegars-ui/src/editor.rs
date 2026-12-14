@@ -376,6 +376,15 @@ impl Editor {
         }
     }
 
+    /// Start, end and length of the time selection, as shown by the three
+    /// time boxes. Without a selection they show the cursor and a zero length.
+    pub fn selection_times(&self) -> [Time; 3] {
+        match self.time_selection {
+            Some((start, end)) => [start, end, end - start],
+            None => [self.cursor, self.cursor, Time::ZERO],
+        }
+    }
+
     // --- Snapping ---------------------------------------------------------
 
     pub fn snap_threshold(&self) -> Time {
@@ -687,6 +696,15 @@ mod tests {
         editor.tick(after(t0, 1.0));
 
         assert_eq!(editor.playhead(after(t0, 1.0)), secs(7.0));
+    }
+
+    #[test]
+    fn time_boxes_show_the_selection_or_the_cursor() {
+        let (mut editor, _) = editor_with_clip();
+        editor.cursor = secs(3.0);
+        assert_eq!(editor.selection_times(), [secs(3.0), secs(3.0), Time::ZERO]);
+        editor.time_selection = Some((secs(2.0), secs(6.5)));
+        assert_eq!(editor.selection_times(), [secs(2.0), secs(6.5), secs(4.5)]);
     }
 
     #[test]
