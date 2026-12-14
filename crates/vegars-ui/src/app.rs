@@ -1,0 +1,196 @@
+//! The application: menu bar, toolbar, docked workspace and status bar.
+
+use std::time::Instant;
+
+use egui::{Align, RichText, Ui};
+use egui_dock::DockState;
+use vegars_core::{RippleScope, TrackKind};
+
+use crate::dock::{self, Panels, Tab};
+use crate::editor::Editor;
+use crate::shortcuts::{self, Action};
+use crate::theme;
+
+pub struct VegarsApp {
+    editor: Editor,
+    dock: DockState<Tab>,
+    panels: Panels,
+}
+
+impl VegarsApp {
+    pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+        theme::apply(&creation.egui_ctx);
+        Self { editor: Editor::default(), dock: dock::default_layout(), panels: Panels::default() }
+    }
+
+    fn menu_bar(&mut self, ui: &mut Ui, now: Instant) {
+        let editor = &mut self.editor;
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("Fichier", |ui| {
+                if ui.button("Nouveau projet").clicked() {
+                    *editor = Editor::default();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Quitter").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+
+            ui.menu_button("Édition", |ui| {
+                let undo = editor.undo_label().map_or("Annuler".to_owned(), |label| format!("Annuler : {label}"));
+                let redo = editor.redo_label().map_or("Rétablir".to_owned(), |label| format!("Rétablir : {label}"));
+                let mut action = None;
+                let mut item = |ui: &mut Ui, text: &str, shortcut: &str, picked: Action| {
+                    if ui.add(egui::Button::new(text).shortcut_text(shortcut)).clicked() {
+                        action = Some(picked);
+                        ui.close();
+                    }
+                };
+                item(ui, &undo, "Ctrl+Z", Action::Undo);
+                item(ui, &redo, "Ctrl+Maj+Z", Action::Redo);
+                ui.separator();
+                item(ui, "Découper", "S", Action::Split);
+                item(ui, "Supprimer", "Suppr", Action::Delete);
+                item(ui, "Tout sélectionner", "Ctrl+A", Action::SelectAll);
+                ui.separator();
+                item(ui, "Grouper", "G", Action::Group);
+                item(ui, "Dégrouper", "U", Action::Ungroup);
+                if let Some(action) = action {
+                    shortcuts::run(editor, action, now);
+                }
+            });
+
+            ui.menu_button("Insertion", |ui| {
+                if ui.button("Piste vidéo").clicked() {
+                    editor.add_track(TrackKind::Video);
+                    ui.close();
+                }
+                if ui.button("Piste audio").clicked() {
+                    editor.add_track(TrackKind::Audio);
+                    ui.close();
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Marqueur").shortcut_text("M")).clicked() {
+                    editor.add_marker(now);
+                    ui.close();
+                }
+                if ui.add(egui::Button::new("Région").shortcut_text("R")).clicked() {
+                    editor.add_region();
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button("Clips de test").clicked() {
+                    editor.generate_test_clips();
+                    ui.close();
+                }
+            });
+
+            ui.menu_button("Options", |ui| {
+                let mut snapping = editor.snapping;
+                if ui.add(egui::Checkbox::new(&mut snapping, "Aimantation (F8)")).changed() {
+                    editor.toggle_snapping();
+                }
+                let mut ripple = editor.project.auto_ripple;
+                if ui.add(egui::Checkbox::new(&mut ripple, "Auto-Ripple (Ctrl+L)")).changed() {
+                    editor.toggle_auto_ripple();
+                }
+                ui.separator();
+                ui.label(RichText::new("Portée de l'Auto-Ripple").color(theme::TEXT_DIM).small());
+                let scope = &mut editor.project.ripple_scope;
+                ui.radio_value(scope, RippleScope::AffectedTracks, "Pistes affectées");
+                ui.radio_value(scope, RippleScope::AllTracks, "Toutes les pistes, marqueurs et régions");
+            });
+
+            ui.menu_button("Affichage", |ui| {
+                if ui.button("Réinitialiser la disposition").clicked() {
+                    self.dock = dock::default_layout();
+                    ui.close();
+                }
+            });
+        });
+    }
+
+    fn toolbar(&mut self, ui: &mut Ui) {
+        let editor = &mut self.editor;
+        ui.horizontal(|ui| {
+            if ui.selectable_label(editor.snapping, "Aimantation").on_hover_text("Aimantation magnétique, F8").clicked()
+            {
+                editor.toggle_snapping();
+            }
+            if ui
+                .selectable_label(editor.project.auto_ripple, "Auto-Ripple")
+                .on_hover_text("Les événements suivants suivent les modifications, Ctrl+L")
+                .clicked()
+            {
+                editor.toggle_auto_ripple();
+            }
+            ui.separator();
+            if ui.button("Générer des clips de test").clicked() {
+                editor.generate_test_clips();
+            }
+            ui.separator();
+            ui.label(
+                RichText::new(
+                    "S découper · G/U grouper · M marqueur · R région · Espace/Entrée lecture · J K L navette",
+                )
+                .color(theme::TEXT_DIM)
+                .small(),
+            );
+        });
+    }
+
+    fn status_bar(&self, ui: &mut Ui, now: Instant) {
+        let editor = &self.editor;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(&editor.status).small());
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
+                let rate = editor.project.settings.frame_rate;
+                ui.label(RichText::new(editor.playhead(now).to_timecode(rate)).monospace().small());
+                ui.separator();
+                let selected = editor.selection().len();
+                ui.label(RichText::new(format!("{selected} sélectionné(s)")).color(theme::TEXT_DIM).small());
+                ui.separator();
+                let zoom = editor.view.pixels_per_second;
+                ui.label(RichText::new(format!("{zoom:.0} px/s")).color(theme::TEXT_DIM).small());
+            });
+        });
+    }
+}
+
+impl eframe::App for VegarsApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let now = Instant::now();
+        let ctx = ui.ctx().clone();
+        self.editor.tick(now);
+        shortcuts::handle(&ctx, &mut self.editor, now);
+
+        egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
+        egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
+        egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui, now));
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(theme::TIMELINE_BG))
+            .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
+
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        if self.editor.is_playing() {
+            // The playhead and timecode are derived from the clock every frame.
+            ctx.request_repaint();
+        }
+    }
+}
+
+/// Open the VegaRS window and run until it is closed.
+pub fn run() -> Result<(), String> {
+    let options = eframe::NativeOptions {
+        // The preview monitor will sample a wgpu texture directly (phase 4).
+        renderer: eframe::Renderer::Wgpu,
+        viewport: egui::ViewportBuilder::default()
+            .with_title("VegaRS")
+            .with_inner_size([1600.0, 940.0])
+            .with_min_inner_size([960.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native("VegaRS", options, Box::new(|creation| Ok(Box::new(VegarsApp::new(creation)))))
+        .map_err(|error| error.to_string())
+}

@@ -1,5 +1,11 @@
-//! `vegars-ui`: the VegaRS interface.
+//! `vegars-ui`: the VegaRS interface, a Vegas Pro 16 style docked workspace
+//! built on egui with the wgpu backend.
+//!
+//! Everything that decides *what* an action does lives in [`editor`] and is
+//! unit tested without a window; the other modules only paint and translate
+//! input into editor calls.
 
+pub mod app;
 pub mod demo;
 pub mod dock;
 pub mod editor;
@@ -11,3 +17,5 @@ pub mod snap;
 pub mod theme;
 pub mod timeline;
 pub mod transport;
+
+pub use app::{run, VegarsApp};
