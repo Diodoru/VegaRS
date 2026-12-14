@@ -6,6 +6,7 @@ pub mod headers;
 pub mod hit;
 pub mod interaction;
 pub mod layout;
+pub mod menus;
 pub mod ruler;
 pub mod view;
 
@@ -17,6 +18,7 @@ use self::headers::HeaderState;
 use self::hit::hit_test;
 use self::interaction::Interaction;
 use self::layout::Layout;
+use self::menus::ContextTarget;
 use crate::editor::Editor;
 use crate::theme;
 
@@ -27,6 +29,8 @@ const ZOOM_SPEED: f32 = 0.004;
 pub struct TimelinePanel {
     interaction: Interaction,
     headers: HeaderState,
+    /// What the open context menu is about.
+    context: Option<ContextTarget>,
 }
 
 impl TimelinePanel {
@@ -91,6 +95,15 @@ impl TimelinePanel {
             }
         }
 
+        if response.secondary_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.context = Some(self.context_target(editor, layout, pos));
+            }
+        }
+        if let Some(target) = self.context {
+            response.context_menu(|ui| menus::show(ui, editor, target, now));
+        }
+
         let hover = if self.interaction.is_dragging() {
             None
         } else {
@@ -102,6 +115,24 @@ impl TimelinePanel {
             ui.ctx().set_cursor_icon(interaction::cursor_for(hover));
         }
         hover
+    }
+
+    /// What a right-click at `pos` is about. Right-clicking an event that is
+    /// not selected selects it, so that the menu acts on what was clicked.
+    fn context_target(&self, editor: &mut Editor, layout: &Layout, pos: egui::Pos2) -> ContextTarget {
+        match hit_test(&editor.project, layout, &editor.view, pos) {
+            Some(hit) => {
+                if !editor.is_selected(hit.event) {
+                    editor.select_only(hit.event);
+                }
+                ContextTarget::Event(hit.event)
+            }
+            None => {
+                let targets = editor.snap_targets(&Default::default(), true);
+                let (time, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
+                ContextTarget::Lane { track_index: layout.track_at(&editor.view, pos.y), time }
+            }
+        }
     }
 
     /// A click positions the cursor; on an event it also selects it.

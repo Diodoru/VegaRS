@@ -13,7 +13,10 @@ use crate::shortcuts::{self, Action};
 pub enum ContextTarget {
     Event(EventId),
     /// An empty spot: the track under the pointer, if any, and the time.
-    Lane { track_index: Option<usize>, time: Time },
+    Lane {
+        track_index: Option<usize>,
+        time: Time,
+    },
 }
 
 /// Fade curves offered by the event menu, with their French names.
