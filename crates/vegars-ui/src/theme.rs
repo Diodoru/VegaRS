@@ -1,0 +1,89 @@
+//! Dark palette inspired by Vegas Pro 16.
+
+use egui::Color32;
+
+/// Timeline background.
+pub const TIMELINE_BG: Color32 = Color32::from_rgb(0x1E, 0x1E, 0x1E);
+/// Panels and track headers.
+pub const PANEL: Color32 = Color32::from_rgb(0x2D, 0x2D, 0x2D);
+/// Borders and separators.
+pub const BORDER: Color32 = Color32::from_rgb(0x3C, 0x3C, 0x3C);
+/// Selection accent (steel blue).
+pub const ACCENT: Color32 = Color32::from_rgb(0x4A, 0x90, 0xE2);
+pub const TEXT: Color32 = Color32::from_rgb(0xD6, 0xD6, 0xD6);
+pub const TEXT_DIM: Color32 = Color32::from_rgb(0x8C, 0x8C, 0x8C);
+/// Alternate track lane, slightly lighter than the timeline background.
+pub const LANE: Color32 = Color32::from_rgb(0x24, 0x24, 0x24);
+pub const RULER: Color32 = Color32::from_rgb(0x27, 0x27, 0x27);
+/// Soft blue of video events.
+pub const VIDEO_EVENT: Color32 = Color32::from_rgb(0x4B, 0x74, 0xA6);
+/// Soft green of audio events.
+pub const AUDIO_EVENT: Color32 = Color32::from_rgb(0x4C, 0x8E, 0x69);
+pub const CURSOR: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
+pub const PLAYHEAD: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x4A);
+pub const MARKER: Color32 = Color32::from_rgb(0xE8, 0x8A, 0x2E);
+pub const REGION: Color32 = Color32::from_rgb(0x3F, 0xB5, 0x78);
+pub const SNAP: Color32 = Color32::from_rgb(0xFF, 0xE0, 0x66);
+pub const METER_LOW: Color32 = Color32::from_rgb(0x3F, 0xC4, 0x6B);
+pub const METER_MID: Color32 = Color32::from_rgb(0xE6, 0xC9, 0x3A);
+pub const METER_HIGH: Color32 = Color32::from_rgb(0xE5, 0x4B, 0x3C);
+
+/// Install the palette on an egui context.
+pub fn apply(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.panel_fill = PANEL;
+    visuals.window_fill = PANEL;
+    visuals.extreme_bg_color = TIMELINE_BG;
+    visuals.faint_bg_color = LANE;
+    visuals.override_text_color = Some(TEXT);
+    visuals.selection.bg_fill = ACCENT;
+    visuals.selection.stroke.color = Color32::WHITE;
+    visuals.hyperlink_color = ACCENT;
+    visuals.window_stroke.color = BORDER;
+    visuals.widgets.noninteractive.bg_stroke.color = BORDER;
+    visuals.widgets.noninteractive.bg_fill = PANEL;
+    visuals.widgets.inactive.bg_fill = BORDER;
+    visuals.widgets.inactive.weak_bg_fill = BORDER;
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
+    visuals.widgets.active.bg_fill = ACCENT;
+    visuals.widgets.active.weak_bg_fill = ACCENT;
+    ctx.set_visuals(visuals);
+}
+
+/// `color` scaled towards black (`factor` < 1) or white (`factor` > 1).
+pub fn shade(color: Color32, factor: f32) -> Color32 {
+    let scale = |channel: u8| {
+        let value = f32::from(channel);
+        let shaded = if factor <= 1.0 { value * factor } else { value + (255.0 - value) * (factor - 1.0) };
+        shaded.round().clamp(0.0, 255.0) as u8
+    };
+    Color32::from_rgb(scale(color.r()), scale(color.g()), scale(color.b()))
+}
+
+/// Linear blend from `a` to `b`.
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let lerp = |x: u8, y: u8| (f32::from(x) + (f32::from(y) - f32::from(x)) * t).round() as u8;
+    Color32::from_rgb(lerp(a.r(), b.r()), lerp(a.g(), b.g()), lerp(a.b(), b.b()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shade_darkens_and_lightens() {
+        let grey = Color32::from_rgb(100, 100, 100);
+        assert_eq!(shade(grey, 0.5), Color32::from_rgb(50, 50, 50));
+        assert_eq!(shade(grey, 1.0), grey);
+        assert_eq!(shade(grey, 2.0), Color32::WHITE);
+    }
+
+    #[test]
+    fn mix_interpolates() {
+        assert_eq!(mix(Color32::BLACK, Color32::WHITE, 0.0), Color32::BLACK);
+        assert_eq!(mix(Color32::BLACK, Color32::WHITE, 1.0), Color32::WHITE);
+        assert_eq!(mix(Color32::BLACK, Color32::from_rgb(200, 100, 0), 0.5), Color32::from_rgb(100, 50, 0));
+    }
+}
