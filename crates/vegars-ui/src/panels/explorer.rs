@@ -134,6 +134,8 @@ impl ExplorerState {
 pub enum ExplorerAction {
     /// Double-click on a media file: import it and place it at the cursor.
     Import(PathBuf),
+    /// Double-click on a `.vrs` file: open that project.
+    OpenProject(PathBuf),
 }
 
 pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
@@ -185,6 +187,8 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
                     action = Some(ExplorerAction::Import(entry.path.clone()));
                 }
                 import::drag_source(ui, &response, &entry.path);
+            } else if entry.is_media() && response.double_clicked() {
+                action = Some(ExplorerAction::OpenProject(entry.path.clone()));
             }
         }
         if state.entries.is_empty() && state.pending.is_none() {

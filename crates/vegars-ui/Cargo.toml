@@ -11,3 +11,4 @@ vegars-media = { path = "../vegars-media" }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_dock = { workspace = true }
+rfd = { workspace = true }
