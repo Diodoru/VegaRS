@@ -117,14 +117,28 @@ pub fn paint_markers(painter: &Painter, layout: &Layout, view: &TimelineView, pr
     }
 }
 
-pub fn paint_time_selection(painter: &Painter, layout: &Layout, view: &TimelineView, selection: (Time, Time)) {
+pub fn paint_time_selection(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    selection: (Time, Time),
+    looped: bool,
+) {
     let area = layout.time_area();
     let (left, right) = (layout.time_to_x(view, selection.0), layout.time_to_x(view, selection.1));
     let rect = Rect::from_min_max(pos2(left, layout.ruler.top()), pos2(right, area.bottom())).intersect(area);
-    if rect.is_positive() {
-        painter.rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.18));
-        let bar = Rect::from_min_max(rect.min, pos2(rect.right(), layout.ruler.top() + 4.0));
-        painter.rect_filled(bar, 0.0, theme::ACCENT);
+    if !rect.is_positive() {
+        return;
+    }
+    painter.rect_filled(rect, 0.0, theme::ACCENT.gamma_multiply(0.18));
+    // The bar across the ruler is the loop region: thicker and green while looping.
+    let (thickness, color) = if looped { (7.0, theme::LOOP) } else { (4.0, theme::ACCENT) };
+    let bar = Rect::from_min_max(rect.min, pos2(rect.right(), layout.ruler.top() + thickness));
+    painter.rect_filled(bar, 0.0, color);
+    if looped {
+        for x in [rect.left(), rect.right()] {
+            painter.vline(x, layout.ruler.y_range(), Stroke::new(2.0, color));
+        }
     }
 }
 

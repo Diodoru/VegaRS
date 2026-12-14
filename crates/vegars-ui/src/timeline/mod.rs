@@ -181,7 +181,7 @@ impl TimelinePanel {
         }
         ruler::paint_ruler(painter, layout, view, project.settings.frame_rate);
         if let Some(selection) = editor.time_selection {
-            ruler::paint_time_selection(painter, layout, view, selection);
+            ruler::paint_time_selection(painter, layout, view, selection, editor.loop_playback);
         }
         ruler::paint_markers(painter, layout, view, project);
         if let Some(time) = self.interaction.snap_line {

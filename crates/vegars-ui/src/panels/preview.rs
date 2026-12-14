@@ -11,7 +11,7 @@ use egui::{pos2, vec2, Align, Align2, Color32, FontId, Rect, RichText, Ui, UiBui
 use vegars_core::{event_gain_at, EventContent, Project, Time, TrackKind};
 
 use crate::editor::{active_tracks, Editor};
-use crate::icons::{self, icon_button, Icon};
+use crate::icons::{self, icon_button, icon_toggle, Icon};
 use crate::placeholder;
 use crate::theme;
 use crate::transport::Direction;
@@ -197,6 +197,12 @@ fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if icon_button(ui, Icon::ToEnd, size).on_hover_text("Aller à la fin, Fin").clicked() {
         let end = editor.project.duration();
         editor.seek(now, end);
+    }
+
+    ui.separator();
+    let loop_hint = "Lecture en boucle sur la sélection temporelle, Q";
+    if icon_toggle(ui, Icon::Loop, size, editor.loop_playback).on_hover_text(loop_hint).clicked() {
+        editor.toggle_loop();
     }
 
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
