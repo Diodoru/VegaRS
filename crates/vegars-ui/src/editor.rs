@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use vegars_core::{
@@ -11,7 +11,7 @@ use vegars_core::{
     TrackId, TrackKind,
 };
 
-use vegars_media::{LibraryEvent, MediaLibrary};
+use vegars_media::{LibraryEvent, MediaLibrary, Peaks};
 
 use crate::demo;
 use crate::import::{self, Placement};
@@ -331,6 +331,12 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Waveform peaks of the media of `event`, if it has been imported.
+    pub fn peaks_for(&self, event: &vegars_core::Event) -> Option<Arc<RwLock<Peaks>>> {
+        let media = self.project.media(event.media?)?;
+        self.library.get(&media.path)?.peaks.clone()
     }
 
     // --- Selection --------------------------------------------------------

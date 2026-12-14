@@ -4,6 +4,11 @@
 use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
 use vegars_core::{Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
 
+use std::sync::{Arc, RwLock};
+
+use vegars_core::event_gain_at;
+use vegars_media::{Peaks, PCM_RATE};
+
 use super::envelope::{self, TITLE_HEIGHT};
 use super::hit::{draw_order, Hit, Zone};
 use super::layout::Layout;
@@ -19,15 +24,26 @@ pub fn paint_lanes(painter: &Painter, layout: &Layout, view: &TimelineView, proj
     }
 }
 
+/// What decides how the events are drawn, besides the project itself.
+#[derive(Clone, Copy)]
+pub struct EventsDisplay<'a> {
+    pub is_selected: &'a dyn Fn(EventId) -> bool,
+    /// Event zone under the pointer.
+    pub hover: Option<Hit>,
+    /// Draw the level envelopes.
+    pub envelopes: bool,
+    /// Waveform peaks of the media of an event, when it is imported.
+    pub peaks_for: &'a dyn Fn(&Event) -> Option<SharedPeaks>,
+}
+
 pub fn paint_events(
     painter: &Painter,
     layout: &Layout,
     view: &TimelineView,
     project: &Project,
-    is_selected: impl Fn(EventId) -> bool,
-    hover: Option<Hit>,
-    envelopes: bool,
+    display: EventsDisplay<'_>,
 ) {
+    let EventsDisplay { is_selected, hover, envelopes, peaks_for } = display;
     let clip = layout.tracks;
     let painter = painter.with_clip_rect(clip);
     for (index, track) in project.tracks.iter().enumerate() {
@@ -40,7 +56,8 @@ pub fn paint_events(
                 continue;
             }
             let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
-            paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered);
+            let peaks = (track.kind == TrackKind::Audio).then(|| peaks_for(event)).flatten();
+            paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered, peaks);
         }
         paint_crossfades(&painter, layout, view, index, track);
         if envelopes {
@@ -77,6 +94,7 @@ fn paint_event(
     rect: Rect,
     selected: bool,
     hovered: Option<Zone>,
+    peaks: Option<SharedPeaks>,
 ) {
     let base = match event.content {
         EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
@@ -104,7 +122,11 @@ fn paint_event(
         }
         (EventContent::Media, TrackKind::Video) => paint_thumbnails(&painter, layout, view, event, content, visible),
         (EventContent::Media, TrackKind::Audio) => {
-            paint_waveform(&painter, layout, view, event, content, visible, base)
+            // Real peaks once the media is imported; the placeholder otherwise.
+            match peaks.as_ref().and_then(|peaks| peaks.read().ok()) {
+                Some(peaks) => paint_peaks(&painter, layout, view, track, event, content, visible, base, &peaks),
+                None => paint_waveform(&painter, layout, view, event, content, visible, base),
+            }
         }
     }
 
@@ -225,6 +247,56 @@ fn paint_thumbnails(
         let rect = Rect::from_min_max(pos2(left + 1.0, content.top() + 2.0), pos2(right - 1.0, content.bottom() - 2.0));
         let color = placeholder::picture_color(seed.wrapping_add(index.unsigned_abs().wrapping_mul(47)));
         painter.rect_filled(rect.intersect(content), 2.0, theme::shade(color, 0.75));
+    }
+}
+
+/// Waveform peaks of an imported media, shared with the decoding thread.
+pub type SharedPeaks = Arc<RwLock<Peaks>>;
+
+/// Minimum and maximum of the source audio that `event` plays between the
+/// timeline positions `from` and `to`, whatever its speed and direction.
+pub fn waveform_column(peaks: &Peaks, event: &Event, from: Time, to: Time) -> Option<(f32, f32)> {
+    let frame = |time: Time| event.source_time_at(time).as_secs_f64() * f64::from(PCM_RATE);
+    let (a, b) = (frame(from), frame(to));
+    peaks.range(a.min(b), a.max(b))
+}
+
+/// Waveform of an imported media. It is scaled by the level of the event
+/// (gain or envelope, fades and crossfades), so what is drawn is what will
+/// be heard; the part that is not decoded yet is left empty.
+#[allow(clippy::too_many_arguments)]
+fn paint_peaks(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    track: &Track,
+    event: &Event,
+    content: Rect,
+    visible: Rect,
+    base: Color32,
+    peaks: &Peaks,
+) {
+    /// The level changes slowly compared to a pixel: refresh it every few columns.
+    const LEVEL_EVERY: usize = 6;
+    let color = theme::shade(base, 1.45);
+    let centre = content.center().y;
+    let half = (content.height() / 2.0 - 2.0).max(1.0);
+    let end = content.right().min(visible.right());
+    let mut x = content.left().max(visible.left()).floor();
+    let mut level = 0.0;
+    let mut column = 0;
+    while x < end {
+        let (from, to) = (layout.x_to_time(view, x), layout.x_to_time(view, x + 1.0));
+        if column % LEVEL_EVERY == 0 {
+            level = event_gain_at(track, event.id, from).unwrap_or(0.0) * event.level_at(from);
+        }
+        if let Some((min, max)) = waveform_column(peaks, event, from, to) {
+            let top = centre - (max * level).clamp(-1.0, 1.0) * half;
+            let bottom = centre - (min * level).clamp(-1.0, 1.0) * half;
+            painter.vline(x + 0.5, top..=bottom.max(top + 1.0), Stroke::new(1.0, color));
+        }
+        x += 1.0;
+        column += 1;
     }
 }
 
@@ -351,6 +423,46 @@ mod tests {
         event.rate = 2.0;
         event.reversed = true;
         assert_eq!(event_title(&event), "Clip  (2.00x)  (inversé)");
+    }
+
+    #[test]
+    fn waveform_columns_follow_speed_offset_and_direction() {
+        use vegars_core::EventSpec;
+        // One second of silence, then one second at half scale.
+        let rate = PCM_RATE as usize;
+        let samples: Vec<i16> = (0..2 * rate).flat_map(|n| [if n >= rate { 16_384 } else { 0 }; 2]).collect();
+        let peaks = Peaks::from_samples(&samples);
+        let spec = EventSpec {
+            name: "clip".into(),
+            media: None,
+            start: Time::from_secs(10),
+            length: Time::from_secs(2),
+            source_offset: Time::ZERO,
+        };
+        let mut event = Event::new(EventId(1), spec);
+        let column = |event: &Event, at: f64| {
+            let from = Time::from_secs_f64(at);
+            waveform_column(&peaks, event, from, from + Time::from_millis(20)).map(|(_, max)| max)
+        };
+
+        assert_eq!(column(&event, 10.5), Some(0.0));
+        assert_eq!(column(&event, 11.5), Some(0.5));
+
+        // At 2x the loud half is reached after half a second.
+        event.rate = 2.0;
+        assert_eq!(column(&event, 10.75), Some(0.5));
+        event.rate = 1.0;
+
+        // Slipped by one second, the event starts in the loud half and runs out of audio.
+        event.source_offset = Time::from_secs(1);
+        assert_eq!(column(&event, 10.5), Some(0.5));
+        assert_eq!(column(&event, 11.5), None);
+        event.source_offset = Time::ZERO;
+
+        // Reversed, the loud half comes first.
+        event.reversed = true;
+        assert_eq!(column(&event, 10.5), Some(0.5));
+        assert_eq!(column(&event, 11.5), Some(0.0));
     }
 
     #[test]

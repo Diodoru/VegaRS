@@ -194,7 +194,13 @@ impl TimelinePanel {
         let project = self.interaction.project(editor);
 
         events::paint_lanes(painter, layout, view, project);
-        events::paint_events(painter, layout, view, project, |id| editor.is_selected(id), hover, editor.show_envelopes);
+        let display = events::EventsDisplay {
+            is_selected: &|id| editor.is_selected(id),
+            hover,
+            envelopes: editor.show_envelopes,
+            peaks_for: &|event| editor.peaks_for(event),
+        };
+        events::paint_events(painter, layout, view, project, display);
         if let Some(marquee) = self.interaction.marquee.filter(|rect| rect.is_positive()) {
             painter.rect_filled(marquee, 0.0, theme::ACCENT.gamma_multiply(0.18));
             painter.rect_stroke(marquee, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
