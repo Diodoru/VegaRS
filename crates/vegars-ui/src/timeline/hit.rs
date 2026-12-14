@@ -46,7 +46,7 @@ pub fn hit_test(project: &Project, layout: &Layout, view: &TimelineView, pos: Po
     if !layout.tracks.contains(pos) {
         return None;
     }
-    let track_index = layout.track_at(view, pos.y, project.tracks.len())?;
+    let track_index = layout.track_at(view, pos.y)?;
     let track = &project.tracks[track_index];
     let event =
         draw_order(track).into_iter().rev().find(|event| layout.event_rect(view, track_index, event).contains(pos))?;
@@ -84,7 +84,7 @@ mod tests {
     fn fixture() -> (Project, Layout, TimelineView) {
         let mut project = Project::new("test");
         project.add_track(TrackKind::Video, "Video 1");
-        let layout = Layout::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(1214.0, 400.0)));
+        let layout = Layout::for_project(Rect::from_min_size(pos2(0.0, 0.0), vec2(1214.0, 400.0)), &project);
         let view = TimelineView { pixels_per_second: 10.0, ..Default::default() };
         (project, layout, view)
     }

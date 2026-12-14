@@ -58,6 +58,29 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, level_drag: &mut 
             header_contents(ui, editor, track, index, level_drag);
         });
     }
+    resize_grips(ui, editor, layout);
+}
+
+/// Dragging the bottom edge of a header changes the height of its track.
+/// Like scrolling and zooming, this is a view setting and not an undoable edit.
+fn resize_grips(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
+    for index in 0..editor.project.tracks.len().min(layout.track_count()) {
+        let grip = layout.resize_grip(&editor.view, index).intersect(layout.headers);
+        if !grip.is_positive() {
+            continue;
+        }
+        let id = editor.project.tracks[index].id;
+        let response = ui.interact(grip, ui.scope_id().with(("track_resize", id.0)), egui::Sense::drag());
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            ui.painter().rect_filled(grip, 0.0, theme::ACCENT.gamma_multiply(0.6));
+        }
+        if response.dragged() {
+            if let Ok(track) = editor.project.track_mut(id) {
+                track.set_height(track.height + response.drag_delta().y);
+            }
+        }
+    }
 }
 
 fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize, level_drag: &mut LevelDrag) {
