@@ -1,6 +1,7 @@
 //! The timeline panel: track headers on the left, ruler on top, and the
 //! custom-painted lanes with their events.
 
+pub mod envelope;
 pub mod events;
 pub mod headers;
 pub mod hit;
@@ -15,7 +16,7 @@ use std::time::Instant;
 use egui::{pos2, PointerButton, Rect, Sense, Ui};
 
 use self::headers::HeaderState;
-use self::hit::hit_test;
+use self::hit::{hit_test_with, Zone};
 use self::interaction::Interaction;
 use self::layout::Layout;
 use self::menus::ContextTarget;
@@ -94,6 +95,11 @@ impl TimelinePanel {
                 self.click(editor, layout, pos, modifiers, now);
             }
         }
+        if response.double_clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                double_click(editor, layout, pos);
+            }
+        }
 
         if response.secondary_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
@@ -107,7 +113,7 @@ impl TimelinePanel {
         let hover = if self.interaction.is_dragging() {
             None
         } else {
-            response.hover_pos().and_then(|pos| hit_test(&editor.project, layout, &editor.view, pos))
+            response.hover_pos().and_then(|pos| hit_at(editor, layout, pos))
         };
         if self.interaction.is_moving_events() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -120,7 +126,7 @@ impl TimelinePanel {
     /// What a right-click at `pos` is about. Right-clicking an event that is
     /// not selected selects it, so that the menu acts on what was clicked.
     fn context_target(&self, editor: &mut Editor, layout: &Layout, pos: egui::Pos2) -> ContextTarget {
-        match hit_test(&editor.project, layout, &editor.view, pos) {
+        match hit_at(editor, layout, pos) {
             Some(hit) => {
                 if !editor.is_selected(hit.event) {
                     editor.select_only(hit.event);
@@ -144,7 +150,7 @@ impl TimelinePanel {
         modifiers: egui::Modifiers,
         now: Instant,
     ) {
-        match hit_test(&editor.project, layout, &editor.view, pos) {
+        match hit_at(editor, layout, pos) {
             Some(hit) if modifiers.command => editor.toggle_selected(hit.event),
             Some(hit) if modifiers.shift => editor.add_to_selection(hit.event),
             Some(hit) => editor.select_only(hit.event),
@@ -164,7 +170,7 @@ impl TimelinePanel {
         let project = self.interaction.project(editor);
 
         events::paint_lanes(painter, layout, view, project);
-        events::paint_events(painter, layout, view, project, |id| editor.is_selected(id), hover);
+        events::paint_events(painter, layout, view, project, |id| editor.is_selected(id), hover, editor.show_envelopes);
         ruler::paint_ruler(painter, layout, view, project.settings.frame_rate);
         if let Some(selection) = editor.time_selection {
             ruler::paint_time_selection(painter, layout, view, selection);
@@ -177,6 +183,54 @@ impl TimelinePanel {
         if editor.is_playing() {
             ruler::paint_time_line(painter, layout, view, editor.playhead(now), theme::PLAYHEAD);
         }
+        self.paint_level_readout(ui, editor, layout, hover);
+    }
+
+    /// Level next to the pointer while hovering or dragging an envelope.
+    fn paint_level_readout(&self, ui: &Ui, editor: &Editor, layout: &Layout, hover: Option<hit::Hit>) {
+        let Some(pos) = ui.input(|input| input.pointer.latest_pos()) else { return };
+        let hovered = hover.and_then(|hit| {
+            let track = editor.project.tracks.get(hit.track_index)?;
+            let event = track.event(hit.event)?;
+            let level = match hit.zone {
+                Zone::EnvelopePoint(index) => event.envelope.get(index)?.value,
+                Zone::EnvelopeLine => event.level_at(layout.x_to_time(&editor.view, pos.x)),
+                _ => return None,
+            };
+            Some((level, track.kind))
+        });
+        let Some((level, kind)) = self.interaction.level_readout.or(hovered) else { return };
+        let text = headers::format_level(kind, level);
+        let font = egui::FontId::monospace(11.0);
+        let galley = ui.painter().layout_no_wrap(text, font, egui::Color32::WHITE);
+        let rect = Rect::from_min_size(pos + egui::vec2(12.0, -22.0), galley.size()).expand(3.0);
+        ui.painter().rect_filled(rect, 3.0, egui::Color32::from_black_alpha(220));
+        ui.painter().galley(rect.min + egui::vec2(3.0, 3.0), galley, egui::Color32::WHITE);
+    }
+}
+
+fn hit_at(editor: &Editor, layout: &Layout, pos: egui::Pos2) -> Option<hit::Hit> {
+    hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes)
+}
+
+/// Double-click on a level line adds a keyframe; on a keyframe, removes it.
+fn double_click(editor: &mut Editor, layout: &Layout, pos: egui::Pos2) {
+    let Some(hit) = hit_at(editor, layout, pos) else { return };
+    match hit.zone {
+        Zone::EnvelopePoint(index) => {
+            editor.apply(vegars_core::Edit::RemoveEnvelopePoint { id: hit.event, index });
+        }
+        Zone::EnvelopeLine => {
+            let Some(event) = editor.project.event(hit.event) else { return };
+            let time = editor.quantize(layout.x_to_time(&editor.view, pos.x)).clamp(event.start, event.end());
+            let point = vegars_core::EnvelopePoint {
+                time: time - event.start,
+                value: event.level_at(time),
+                curve: Default::default(),
+            };
+            editor.apply(vegars_core::Edit::SetEnvelopePoint { id: hit.event, index: None, point });
+        }
+        _ => {}
     }
 }
 

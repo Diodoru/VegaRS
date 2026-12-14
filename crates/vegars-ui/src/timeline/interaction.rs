@@ -8,9 +8,10 @@
 use std::collections::HashSet;
 
 use egui::{Modifiers, Pos2};
-use vegars_core::{Edit, EventId, Project, Time};
+use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
 
-use super::hit::{hit_test, Hit, Zone};
+use super::envelope;
+use super::hit::{hit_test_with, Hit, Zone};
 use super::layout::Layout;
 use crate::editor::Editor;
 use crate::snap;
@@ -38,6 +39,19 @@ enum Drag {
     TimeSelect {
         anchor: Time,
     },
+    /// Dragging the level line of an event.
+    Level {
+        id: EventId,
+        track_index: usize,
+        /// Level under the pointer when the drag started.
+        grab_level: f32,
+    },
+    /// Dragging a keyframe of the level envelope.
+    EnvelopePoint {
+        id: EventId,
+        track_index: usize,
+        index: usize,
+    },
 }
 
 #[derive(Default)]
@@ -49,6 +63,8 @@ pub struct Interaction {
     preview: Option<Project>,
     /// Position the pending edit is magnetically snapped to.
     pub snap_line: Option<Time>,
+    /// Level being set by the drag, to display next to the pointer.
+    pub level_readout: Option<(f32, TrackKind)>,
 }
 
 impl Interaction {
@@ -68,7 +84,7 @@ impl Interaction {
     /// Start a drag at `pos`.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
-        let Some(hit) = hit_test(&editor.project, layout, &editor.view, pos) else {
+        let Some(hit) = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes) else {
             let targets = editor.snap_targets(&HashSet::new(), true);
             let (anchor, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
             self.drag = Some(Drag::TimeSelect { anchor });
@@ -100,6 +116,12 @@ impl Interaction {
             Zone::RightEdge => Drag::Edge { id: hit.event, left: false },
             Zone::FadeIn => Drag::Fade { id: hit.event, fade_in: true },
             Zone::FadeOut => Drag::Fade { id: hit.event, fade_in: false },
+            Zone::EnvelopePoint(index) => Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index },
+            Zone::EnvelopeLine => {
+                let grab_level = plot(editor, layout, hit.event, hit.track_index)
+                    .map_or(1.0, |(area, max_level, _)| envelope::y_to_level(area, pos.y, max_level));
+                Drag::Level { id: hit.event, track_index: hit.track_index, grab_level }
+            }
         });
     }
 
@@ -108,8 +130,28 @@ impl Interaction {
         let Some(drag) = self.drag.clone() else { return };
         let pointer_time = layout.x_to_time(&editor.view, pos.x);
         self.snap_line = None;
+        self.level_readout = None;
 
         let edit = match drag {
+            Drag::Level { id, track_index, grab_level } => {
+                let Some((area, max_level, event)) = plot(editor, layout, id, track_index) else { return };
+                let level = envelope::y_to_level(area, pos.y, max_level);
+                let kind = editor.project.tracks[track_index].kind;
+                if event.envelope.is_empty() {
+                    self.level_readout = Some((level, kind));
+                    Edit::SetEventGain { ids: vec![id], gain: level }
+                } else {
+                    Edit::OffsetEnvelope { id, delta: level - grab_level }
+                }
+            }
+            Drag::EnvelopePoint { id, track_index, index } => {
+                let Some((area, max_level, event)) = plot(editor, layout, id, track_index) else { return };
+                let Some(curve) = event.envelope.get(index).map(|point| point.curve) else { return };
+                let time = editor.quantize(pointer_time).clamp(event.start, event.end()) - event.start;
+                let value = envelope::y_to_level(area, pos.y, max_level);
+                self.level_readout = Some((value, editor.project.tracks[track_index].kind));
+                Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+            }
             Drag::TimeSelect { anchor } => {
                 let targets = editor.snap_targets(&HashSet::new(), false);
                 let (time, snapped) = editor.snap_time(pointer_time, &targets);
@@ -190,12 +232,27 @@ impl Interaction {
     }
 }
 
+/// Plot area, maximum level and event for the envelope of `id`.
+fn plot<'a>(
+    editor: &'a Editor,
+    layout: &Layout,
+    id: EventId,
+    track_index: usize,
+) -> Option<(egui::Rect, f32, &'a Event)> {
+    let track = editor.project.tracks.get(track_index)?;
+    let event = track.event(id)?;
+    let area = envelope::area(layout.event_rect(&editor.view, track_index, event));
+    Some((area, track.kind.max_level(), event))
+}
+
 /// What hovering `hit` would let the user drag, for the mouse cursor.
 pub fn cursor_for(hit: Option<Hit>) -> egui::CursorIcon {
     match hit.map(|hit| hit.zone) {
         Some(Zone::LeftEdge | Zone::RightEdge) => egui::CursorIcon::ResizeHorizontal,
         Some(Zone::FadeIn) => egui::CursorIcon::ResizeNeSw,
         Some(Zone::FadeOut) => egui::CursorIcon::ResizeNwSe,
+        Some(Zone::EnvelopeLine) => egui::CursorIcon::ResizeVertical,
+        Some(Zone::EnvelopePoint(_)) => egui::CursorIcon::Move,
         Some(Zone::Body) | None => egui::CursorIcon::Default,
     }
 }
@@ -412,6 +469,59 @@ mod tests {
         let event = editor.project.event(id).unwrap();
         assert_eq!((event.fade_in.length, event.fade_out.length), (secs(3.0), secs(2.0)));
         assert_eq!(span(&editor.project, id), (10.0, 20.0));
+    }
+
+    #[test]
+    fn dragging_the_level_line_sets_the_gain() {
+        let (mut editor, layout) = fixture();
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let mut interaction = Interaction::default();
+        // Lane of 76 px: the plot area spans y = 19 (100 %) to y = 71 (0 %).
+        begin(&mut interaction, &mut editor, &layout, (15.0, 0, 19.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (15.0, 0, 45.0), NONE);
+        assert_eq!(interaction.level_readout, Some((0.5, TrackKind::Video)));
+        interaction.finish(&mut editor);
+
+        assert_eq!(editor.project.event(id).unwrap().gain, 0.5);
+        assert_eq!(span(&editor.project, id), (10.0, 20.0));
+        assert_eq!(editor.undo_label().as_deref(), Some("Niveau de l'événement"));
+    }
+
+    #[test]
+    fn keyframes_are_dragged_in_time_and_level() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let point = |at: f64, value| EnvelopePoint { time: secs(at), value, curve: Default::default() };
+        editor.project.event_mut(id).unwrap().envelope = vec![point(2.0, 1.0), point(8.0, 1.0)];
+        let mut interaction = Interaction::default();
+
+        begin(&mut interaction, &mut editor, &layout, (12.0, 0, 19.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (14.0, 0, 71.0), NONE);
+        interaction.finish(&mut editor);
+        assert_eq!(editor.project.event(id).unwrap().envelope, vec![point(4.0, 0.0), point(8.0, 1.0)]);
+
+        // Dragging the line between keyframes moves the whole envelope.
+        begin(&mut interaction, &mut editor, &layout, (19.0, 0, 19.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (19.0, 0, 32.0), NONE);
+        interaction.finish(&mut editor);
+        assert_eq!(editor.project.event(id).unwrap().envelope, vec![point(4.0, 0.0), point(8.0, 0.75)]);
+    }
+
+    #[test]
+    fn hidden_envelopes_cannot_be_grabbed() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        editor.show_envelopes = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let mut interaction = Interaction::default();
+
+        begin(&mut interaction, &mut editor, &layout, (15.0, 0, 19.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (17.0, 0, 45.0), NONE);
+        interaction.finish(&mut editor);
+
+        assert_eq!(editor.project.event(id).unwrap().gain, 1.0);
+        assert_eq!(span(&editor.project, id), (12.0, 22.0));
     }
 
     #[test]

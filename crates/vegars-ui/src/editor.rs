@@ -28,6 +28,8 @@ pub struct Editor {
     clock: PlaybackClock,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
+    /// Show the level envelopes on the events (`V`).
+    pub show_envelopes: bool,
     pub view: TimelineView,
     /// Last action, shown in the status bar.
     pub status: String,
@@ -53,6 +55,7 @@ impl Editor {
             time_selection: None,
             clock: PlaybackClock::default(),
             snapping: true,
+            show_envelopes: true,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
         }
@@ -177,6 +180,12 @@ impl Editor {
     pub fn toggle_snapping(&mut self) {
         self.snapping = !self.snapping;
         self.status = on_off("Aimantation", self.snapping);
+    }
+
+    /// `V`.
+    pub fn toggle_envelopes(&mut self) {
+        self.show_envelopes = !self.show_envelopes;
+        self.status = on_off("Enveloppes", self.show_envelopes);
     }
 
     pub fn add_track(&mut self, kind: TrackKind) {
@@ -360,7 +369,7 @@ impl Editor {
             for event in track.events_at(time) {
                 let gain = event_gain_at(track, event.id, time).unwrap_or(0.0);
                 let amplitude = placeholder::amplitude(placeholder::content_seed(event), event.source_time_at(time));
-                let level = amplitude * gain * event.gain * track.level;
+                let level = amplitude * gain * event.level_at(time) * track.level;
                 levels[0] += level * (1.0 - track.pan).min(1.0);
                 levels[1] += level * (1.0 + track.pan).min(1.0);
             }

@@ -4,14 +4,12 @@
 use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
 use vegars_core::{Event, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
 
+use super::envelope::{self, TITLE_HEIGHT};
 use super::hit::{draw_order, Hit, Zone};
 use super::layout::Layout;
 use super::view::TimelineView;
 use crate::placeholder;
 use crate::theme;
-
-/// Height of the title strip at the top of an event.
-const TITLE_HEIGHT: f32 = 14.0;
 
 pub fn paint_lanes(painter: &Painter, layout: &Layout, view: &TimelineView, project: &Project) {
     let painter = painter.with_clip_rect(layout.tracks);
@@ -28,6 +26,7 @@ pub fn paint_events(
     project: &Project,
     is_selected: impl Fn(EventId) -> bool,
     hover: Option<Hit>,
+    envelopes: bool,
 ) {
     let clip = layout.tracks;
     let painter = painter.with_clip_rect(clip);
@@ -44,6 +43,15 @@ pub fn paint_events(
             paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered);
         }
         paint_crossfades(&painter, layout, view, index, track);
+        if envelopes {
+            for event in draw_order(track) {
+                let rect = layout.event_rect(view, index, event);
+                if rect.right() >= clip.left() && rect.left() <= clip.right() {
+                    let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
+                    paint_envelope(&painter, layout, view, track, event, rect, hovered);
+                }
+            }
+        }
     }
 }
 
@@ -110,6 +118,34 @@ fn paint_event(
         Some(Zone::FadeIn) => paint_handle(&painter, layout, view, rect, event.start + event.fade_in.length, true),
         Some(Zone::FadeOut) => paint_handle(&painter, layout, view, rect, event.end() - event.fade_out.length, false),
         _ => {}
+    }
+}
+
+/// Level line of an event with its keyframes.
+fn paint_envelope(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    track: &Track,
+    event: &Event,
+    rect: Rect,
+    hovered: Option<Zone>,
+) {
+    let area = envelope::area(rect);
+    if area.height() < 6.0 || rect.width() < 4.0 {
+        return;
+    }
+    let painter = painter.with_clip_rect(rect.intersect(layout.tracks));
+    let max_level = track.kind.max_level();
+    let on_line = matches!(hovered, Some(Zone::EnvelopeLine));
+    let stroke = Stroke::new(if on_line { 2.5 } else { 1.5 }, theme::ENVELOPE);
+    painter.line(envelope::line(layout, view, event, area, max_level), stroke);
+    for (index, point) in envelope::point_positions(layout, view, event, area, max_level).into_iter().enumerate() {
+        let hot = hovered == Some(Zone::EnvelopePoint(index));
+        let half = if hot { 5.0 } else { 3.5 };
+        let square = Rect::from_center_size(point, egui::vec2(half * 2.0, half * 2.0));
+        painter.rect_filled(square, 1.0, if hot { theme::SNAP } else { theme::ENVELOPE });
+        painter.rect_stroke(square, 1.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
     }
 }
 
