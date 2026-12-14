@@ -1,4 +1,5 @@
-//! The timeline panel.
+//! The timeline panel: track headers on the left, ruler on top, and the
+//! custom-painted lanes with their events.
 
 pub mod events;
 pub mod headers;
@@ -7,3 +8,173 @@ pub mod interaction;
 pub mod layout;
 pub mod ruler;
 pub mod view;
+
+use std::time::Instant;
+
+use egui::{pos2, PointerButton, Rect, Sense, Ui};
+
+use self::headers::LevelDrag;
+use self::hit::hit_test;
+use self::interaction::Interaction;
+use self::layout::Layout;
+use crate::editor::Editor;
+use crate::theme;
+
+/// Mouse-wheel zoom speed: zoom factor per scrolled point, as an exponent.
+const ZOOM_SPEED: f32 = 0.004;
+
+#[derive(Default)]
+pub struct TimelinePanel {
+    interaction: Interaction,
+    level_drag: LevelDrag,
+}
+
+impl TimelinePanel {
+    pub fn show(&mut self, ui: &mut Ui, editor: &mut Editor, now: Instant) {
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        let layout = Layout::new(rect);
+
+        if editor.is_playing() && !self.interaction.is_dragging() {
+            editor.view.follow(editor.playhead(now), layout.tracks.width());
+        }
+        let content_height = Layout::content_height(&editor.view, editor.project.tracks.len());
+        editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, (content_height - layout.tracks.height()).max(0.0));
+
+        let hover = self.handle_pointer(ui, editor, &layout, now);
+        self.paint(ui, editor, &layout, now, hover);
+        headers::show(ui, editor, &layout, &mut self.level_drag);
+        headers::show_corner(ui, editor, &layout);
+        show_scrollbar(ui, editor, &layout);
+    }
+
+    /// Mouse input over the time area. Returns the hovered event zone.
+    fn handle_pointer(&mut self, ui: &mut Ui, editor: &mut Editor, layout: &Layout, now: Instant) -> Option<hit::Hit> {
+        let response = ui.interact(layout.time_area(), ui.scope_id().with("time_area"), Sense::click_and_drag());
+        let modifiers = ui.input(|input| input.modifiers);
+
+        if let Some(pos) = response.hover_pos() {
+            let (scroll, zoom) = ui.input(|input| (input.smooth_scroll_delta, input.zoom_delta()));
+            if scroll.x != 0.0 {
+                // Shift + wheel (or a horizontal wheel): scroll along the timeline.
+                editor.view.scroll_by_pixels(-scroll.x);
+            } else if scroll.y != 0.0 {
+                // Wheel: zoom centred on the pointer.
+                editor.view.zoom_around(pos.x - layout.tracks.left(), f64::from((scroll.y * ZOOM_SPEED).exp()));
+            }
+            if zoom != 1.0 {
+                // Ctrl + wheel: scroll through the tracks.
+                editor.view.scroll_y -= zoom.ln() * 600.0;
+            }
+        }
+
+        if response.drag_started_by(PointerButton::Primary) {
+            let origin = ui.input(|input| input.pointer.press_origin()).or(response.interact_pointer_pos());
+            if let Some(pos) = origin {
+                self.interaction.begin(editor, layout, pos, modifiers);
+            }
+        }
+        if self.interaction.is_dragging() {
+            if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                self.interaction.cancel();
+            } else if let Some(pos) = response.interact_pointer_pos() {
+                self.interaction.update(editor, layout, pos, modifiers);
+            }
+        }
+        if response.drag_stopped() {
+            self.interaction.finish(editor);
+        }
+
+        if response.clicked() {
+            if let Some(pos) = response.interact_pointer_pos() {
+                self.click(editor, layout, pos, modifiers, now);
+            }
+        }
+
+        let hover = if self.interaction.is_dragging() {
+            None
+        } else {
+            response.hover_pos().and_then(|pos| hit_test(&editor.project, layout, &editor.view, pos))
+        };
+        if self.interaction.is_moving_events() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if response.hovered() && !self.interaction.is_dragging() {
+            ui.ctx().set_cursor_icon(interaction::cursor_for(hover));
+        }
+        hover
+    }
+
+    /// A click positions the cursor; on an event it also selects it.
+    fn click(
+        &mut self,
+        editor: &mut Editor,
+        layout: &Layout,
+        pos: egui::Pos2,
+        modifiers: egui::Modifiers,
+        now: Instant,
+    ) {
+        match hit_test(&editor.project, layout, &editor.view, pos) {
+            Some(hit) if modifiers.command => editor.toggle_selected(hit.event),
+            Some(hit) if modifiers.shift => editor.add_to_selection(hit.event),
+            Some(hit) => editor.select_only(hit.event),
+            None => {
+                editor.clear_selection();
+                editor.time_selection = None;
+            }
+        }
+        let targets = editor.snap_targets(&Default::default(), false);
+        let (time, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
+        editor.seek(now, time);
+    }
+
+    fn paint(&self, ui: &Ui, editor: &Editor, layout: &Layout, now: Instant, hover: Option<hit::Hit>) {
+        let painter = ui.painter();
+        let view = &editor.view;
+        let project = self.interaction.project(editor);
+
+        events::paint_lanes(painter, layout, view, project);
+        events::paint_events(painter, layout, view, project, |id| editor.is_selected(id), hover);
+        ruler::paint_ruler(painter, layout, view, project.settings.frame_rate);
+        if let Some(selection) = editor.time_selection {
+            ruler::paint_time_selection(painter, layout, view, selection);
+        }
+        ruler::paint_markers(painter, layout, view, project);
+        if let Some(time) = self.interaction.snap_line {
+            ruler::paint_snap_line(painter, layout, view, time);
+        }
+        ruler::paint_time_line(painter, layout, view, editor.cursor, theme::CURSOR);
+        if editor.is_playing() {
+            ruler::paint_time_line(painter, layout, view, editor.playhead(now), theme::PLAYHEAD);
+        }
+    }
+}
+
+/// Horizontal scrollbar under the lanes.
+fn show_scrollbar(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
+    let bar = layout.scrollbar;
+    if !bar.is_positive() {
+        return;
+    }
+    let view = &mut editor.view;
+    let visible = f64::from(bar.width()) / view.pixels_per_second;
+    // Always leave some room after the last event, and never less than what is on screen.
+    let total = (editor.project.duration().as_secs_f64() + visible * 0.5).max(view.scroll + visible);
+    let to_x = |seconds: f64| bar.left() + (seconds / total) as f32 * bar.width();
+    let thumb = Rect::from_min_max(
+        pos2(to_x(view.scroll), bar.top() + 2.0),
+        pos2(to_x(view.scroll + visible), bar.bottom() - 2.0),
+    );
+
+    let response = ui.interact(bar, ui.scope_id().with("time_scrollbar"), Sense::click_and_drag());
+    if response.dragged() {
+        view.scroll_by_pixels(response.drag_delta().x / bar.width() * (total * view.pixels_per_second) as f32);
+    } else if response.clicked() {
+        if let Some(pos) = response.interact_pointer_pos() {
+            let target = f64::from((pos.x - bar.left()) / bar.width()) * total - visible / 2.0;
+            view.scroll = target.max(0.0);
+        }
+    }
+    let color = if response.hovered() || response.dragged() { theme::TEXT_DIM } else { theme::BORDER };
+    ui.painter().rect_filled(bar, 0.0, theme::PANEL);
+    ui.painter().rect_filled(thumb, 3.0, color);
+}
