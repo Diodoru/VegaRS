@@ -1,0 +1,11 @@
+[package]
+name = "vegars-core"
+description = "VegaRS data model: timeline, editing operations, undo/redo and project persistence"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
