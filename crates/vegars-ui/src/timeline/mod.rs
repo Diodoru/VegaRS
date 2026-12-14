@@ -171,6 +171,10 @@ impl TimelinePanel {
 
         events::paint_lanes(painter, layout, view, project);
         events::paint_events(painter, layout, view, project, |id| editor.is_selected(id), hover, editor.show_envelopes);
+        if let Some(marquee) = self.interaction.marquee.filter(|rect| rect.is_positive()) {
+            painter.rect_filled(marquee, 0.0, theme::ACCENT.gamma_multiply(0.18));
+            painter.rect_stroke(marquee, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
+        }
         ruler::paint_ruler(painter, layout, view, project.settings.frame_rate);
         if let Some(selection) = editor.time_selection {
             ruler::paint_time_selection(painter, layout, view, selection);

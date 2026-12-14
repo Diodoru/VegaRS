@@ -257,6 +257,10 @@ impl Editor {
         }
     }
 
+    pub fn set_selection(&mut self, ids: Vec<EventId>) {
+        self.selection = ids;
+    }
+
     pub fn clear_selection(&mut self) {
         self.selection.clear();
     }

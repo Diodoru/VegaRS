@@ -39,6 +39,12 @@ enum Drag {
     TimeSelect {
         anchor: Time,
     },
+    /// Rubber-band selection of every event the rectangle touches.
+    Marquee {
+        origin: Pos2,
+        /// Selection to extend (`Ctrl` held when the drag started).
+        base: Vec<EventId>,
+    },
     /// Dragging the level line of an event.
     Level {
         id: EventId,
@@ -63,6 +69,8 @@ pub struct Interaction {
     preview: Option<Project>,
     /// Position the pending edit is magnetically snapped to.
     pub snap_line: Option<Time>,
+    /// Selection rectangle being dragged, in screen coordinates.
+    pub marquee: Option<egui::Rect>,
     /// Level being set by the drag, to display next to the pointer.
     pub level_readout: Option<(f32, TrackKind)>,
 }
@@ -82,12 +90,23 @@ impl Interaction {
     }
 
     /// Start a drag at `pos`.
+    ///
+    /// - in the ruler or the marker bar: time selection;
+    /// - on an empty spot of the lanes, or anywhere with `Shift`: selection rectangle;
+    /// - on an event: move, trim, fade or level, depending on the zone.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
-        let Some(hit) = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes) else {
+        if !layout.tracks.contains(pos) {
             let targets = editor.snap_targets(&HashSet::new(), true);
             let (anchor, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
             self.drag = Some(Drag::TimeSelect { anchor });
+            return;
+        }
+        let hit = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes);
+        let Some(hit) = hit.filter(|_| !modifiers.shift) else {
+            let base = if modifiers.command { editor.selection().to_vec() } else { Vec::new() };
+            editor.set_selection(base.clone());
+            self.drag = Some(Drag::Marquee { origin: pos, base });
             return;
         };
         let Some(event) = editor.project.event(hit.event) else { return };
@@ -95,7 +114,7 @@ impl Interaction {
         self.drag = Some(match hit.zone {
             Zone::Body => {
                 if !editor.is_selected(hit.event) {
-                    if modifiers.command || modifiers.shift {
+                    if modifiers.command {
                         editor.add_to_selection(hit.event);
                     } else {
                         editor.select_only(hit.event);
@@ -151,6 +170,21 @@ impl Interaction {
                 let value = envelope::y_to_level(area, pos.y, max_level);
                 self.level_readout = Some((value, editor.project.tracks[track_index].kind));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+            }
+            Drag::Marquee { origin, base } => {
+                let rect = egui::Rect::from_two_pos(origin, pos);
+                self.marquee = Some(rect.intersect(layout.tracks));
+                let mut selected = base;
+                for (index, track) in editor.project.tracks.iter().enumerate() {
+                    for event in &track.events {
+                        let touched = layout.event_rect(&editor.view, index, event).intersects(rect);
+                        if touched && !selected.contains(&event.id) {
+                            selected.push(event.id);
+                        }
+                    }
+                }
+                editor.set_selection(selected);
+                return;
             }
             Drag::TimeSelect { anchor } => {
                 let targets = editor.snap_targets(&HashSet::new(), false);
@@ -525,13 +559,42 @@ mod tests {
     }
 
     #[test]
-    fn dragging_empty_space_makes_a_time_selection() {
+    fn dragging_empty_space_selects_with_a_rectangle() {
+        let (mut editor, layout) = fixture();
+        let a = add(&mut editor, 0, 10.0, 5.0);
+        let b = add(&mut editor, 1, 12.0, 5.0);
+        let far = add(&mut editor, 0, 40.0, 5.0);
+        let sound = add(&mut editor, 2, 11.0, 5.0);
+        let mut interaction = Interaction::default();
+
+        // From an empty spot of track 0 down to track 1, across both events.
+        begin(&mut interaction, &mut editor, &layout, (8.0, 0, 30.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (13.0, 1, 30.0), NONE);
+        assert!(interaction.marquee.is_some());
+        interaction.finish(&mut editor);
+        assert_eq!(editor.selection(), [a, b]);
+        assert_eq!(editor.undo_label(), None);
+        assert!(interaction.marquee.is_none());
+
+        // Ctrl extends the selection; Shift starts a rectangle even over an event.
+        begin(&mut interaction, &mut editor, &layout, (10.5, 2, 30.0), Modifiers::COMMAND.plus(Modifiers::SHIFT));
+        update(&mut interaction, &mut editor, &layout, (11.5, 2, 40.0), Modifiers::COMMAND);
+        interaction.finish(&mut editor);
+        assert_eq!(editor.selection(), [a, b, sound]);
+        assert!(!editor.is_selected(far));
+        assert_eq!(span(&editor.project, sound), (11.0, 16.0));
+    }
+
+    #[test]
+    fn dragging_in_the_ruler_makes_a_time_selection() {
         let (mut editor, layout) = fixture();
         editor.snapping = false;
         let mut interaction = Interaction::default();
+        let in_ruler = |seconds: f64| pos2(layout.time_to_x(&editor.view, secs(seconds)), layout.ruler.center().y);
+        let (from, to) = (in_ruler(30.0), in_ruler(12.0));
 
-        begin(&mut interaction, &mut editor, &layout, (30.0, 0, 40.0), NONE);
-        update(&mut interaction, &mut editor, &layout, (12.0, 0, 40.0), NONE);
+        interaction.begin(&mut editor, &layout, from, NONE);
+        interaction.update(&mut editor, &layout, to, NONE);
         interaction.finish(&mut editor);
 
         assert_eq!(editor.time_selection, Some((secs(12.0), secs(30.0))));
