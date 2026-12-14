@@ -7,6 +7,7 @@ pub mod group;
 pub mod marker;
 pub mod ripple;
 pub mod split;
+pub mod track;
 
 pub use edit::{
     move_events, set_fade_curves, set_fade_in, set_fade_out, stretch_event_end, stretch_event_start, trim_event_end,
@@ -16,3 +17,4 @@ pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use ripple::{delete_events, insert_event};
 pub use split::{split_at, split_event};
+pub use track::{duplicate_track, rename_track, set_track_color};

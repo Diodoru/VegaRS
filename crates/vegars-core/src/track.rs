@@ -39,6 +39,17 @@ pub struct Track {
     /// [`Track::sort_events`] to preserve the ordering.
     pub events: Vec<Event>,
     pub envelopes: Vec<Envelope>,
+    /// Height of the track lane in the timeline, in points.
+    #[serde(default = "default_height")]
+    pub height: f32,
+}
+
+pub const DEFAULT_TRACK_HEIGHT: f32 = 76.0;
+pub const MIN_TRACK_HEIGHT: f32 = 30.0;
+pub const MAX_TRACK_HEIGHT: f32 = 400.0;
+
+fn default_height() -> f32 {
+    DEFAULT_TRACK_HEIGHT
 }
 
 impl Track {
@@ -54,7 +65,13 @@ impl Track {
             pan: 0.0,
             events: Vec::new(),
             envelopes: Vec::new(),
+            height: DEFAULT_TRACK_HEIGHT,
         }
+    }
+
+    /// Set the lane height, within the allowed range.
+    pub fn set_height(&mut self, height: f32) {
+        self.height = height.clamp(MIN_TRACK_HEIGHT, MAX_TRACK_HEIGHT);
     }
 
     pub fn event(&self, id: EventId) -> Option<&Event> {
