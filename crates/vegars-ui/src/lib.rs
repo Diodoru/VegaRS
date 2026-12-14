@@ -6,6 +6,7 @@
 //! input into editor calls.
 
 pub mod app;
+pub mod audio;
 pub mod demo;
 pub mod dock;
 pub mod editor;

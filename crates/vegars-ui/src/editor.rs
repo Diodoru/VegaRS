@@ -2,6 +2,7 @@
 //! editing gesture can be unit tested without a window.
 
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::time::Instant;
 
 use vegars_core::{
@@ -9,11 +10,13 @@ use vegars_core::{
     TrackId, TrackKind,
 };
 
+use vegars_media::MediaLibrary;
+
 use crate::demo;
 use crate::placeholder;
 use crate::snap;
 use crate::timeline::view::TimelineView;
-use crate::transport::{Direction, PlaybackClock};
+use crate::transport::{Clock, Direction, PlaybackClock};
 
 /// Snapping distance, in screen pixels.
 pub const SNAP_PIXELS: f32 = 9.0;
@@ -26,7 +29,9 @@ pub struct Editor {
     pub cursor: Time,
     /// Time selection (loop region), `start < end`.
     pub time_selection: Option<(Time, Time)>,
-    clock: PlaybackClock,
+    clock: Box<dyn Clock>,
+    /// Imported media: decoded audio and waveform peaks.
+    pub library: Arc<MediaLibrary>,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
@@ -56,13 +61,31 @@ impl Editor {
             selection: Vec::new(),
             cursor: Time::ZERO,
             time_selection: None,
-            clock: PlaybackClock::default(),
+            clock: Box::new(PlaybackClock::default()),
+            library: Arc::new(MediaLibrary::new()),
             snapping: true,
             loop_playback: false,
             show_envelopes: true,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
         }
+    }
+
+    /// Replace the playback clock, typically by the audio engine.
+    pub fn set_clock(&mut self, clock: Box<dyn Clock>) {
+        self.clock = clock;
+    }
+
+    /// Start over with an empty project, keeping the clock and the media library.
+    pub fn new_project(&mut self, now: Instant) {
+        let fresh = Self::default();
+        self.clock.stop(now);
+        self.project = fresh.project;
+        self.history = fresh.history;
+        self.selection.clear();
+        self.cursor = Time::ZERO;
+        self.time_selection = None;
+        self.status = "Nouveau projet".to_owned();
     }
 
     // --- Edits ------------------------------------------------------------
@@ -364,6 +387,7 @@ impl Editor {
     /// Advance transport state; call once per frame. Playback pauses when it
     /// reaches the start of the timeline in reverse or the end of the project.
     pub fn tick(&mut self, now: Instant) {
+        self.clock.sync(&self.project, &self.library);
         let (Some(position), Some(origin)) = (self.clock.position(now), self.clock.origin()) else {
             return;
         };
@@ -432,6 +456,10 @@ impl Editor {
     /// Stereo peak levels of the master bus (0..=1). Until the audio engine
     /// exists they are derived from the placeholder waveforms.
     pub fn master_levels(&self, now: Instant) -> [f32; 2] {
+        if let Some(levels) = self.clock.levels() {
+            // A clock that produces sound reports what was really played.
+            return levels;
+        }
         let Some(time) = self.clock.position(now) else {
             return [0.0; 2];
         };
@@ -550,6 +578,23 @@ mod tests {
         };
         let id = editor.project.add_event(track, spec).unwrap();
         (editor, id)
+    }
+
+    #[test]
+    fn a_new_project_keeps_the_clock_and_forgets_the_rest() {
+        let (mut editor, id) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.select_only(id);
+        editor.apply(Edit::SetFadeIn { id, length: secs(1.0) });
+        editor.toggle_play_return(t0);
+
+        editor.new_project(after(t0, 1.0));
+
+        assert!(!editor.is_playing());
+        assert_eq!(editor.project.all_events().count(), 0);
+        assert!(editor.selection().is_empty());
+        assert_eq!(editor.undo_label(), None);
+        assert_eq!(editor.project.tracks.len(), 2);
     }
 
     #[test]

@@ -3394,6 +3394,7 @@ dependencies = [
  "egui",
  "egui_dock",
  "vegars-core",
+ "vegars-media",
 ]
 
 [[package]]
