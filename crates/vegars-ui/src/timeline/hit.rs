@@ -1,0 +1,146 @@
+//! Hit testing: which event, and which part of it, lies under the pointer.
+
+use egui::Pos2;
+use vegars_core::{Event, EventId, Project, Track};
+
+use super::layout::Layout;
+use super::view::TimelineView;
+
+/// Width of the trim zone at each end of an event.
+const EDGE_PIXELS: f32 = 6.0;
+/// Height of the strip at the top of an event where fade handles live.
+const FADE_STRIP_HEIGHT: f32 = 14.0;
+/// Half-width of a fade handle.
+const HANDLE_PIXELS: f32 = 9.0;
+
+/// Part of an event, each with its own drag gesture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Zone {
+    /// Move.
+    Body,
+    /// Trim, or time-stretch with `Ctrl`.
+    LeftEdge,
+    RightEdge,
+    /// Fade handles in the top corners.
+    FadeIn,
+    FadeOut,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub event: EventId,
+    pub track_index: usize,
+    pub zone: Zone,
+}
+
+/// Events in painting order: by start, the longer first when they start
+/// together, so that a punched-in event always ends up on top.
+pub fn draw_order(track: &Track) -> Vec<&Event> {
+    let mut events: Vec<&Event> = track.events.iter().collect();
+    events.sort_by_key(|event| (event.start, std::cmp::Reverse(event.length)));
+    events
+}
+
+/// The topmost event under `pos`, if any.
+pub fn hit_test(project: &Project, layout: &Layout, view: &TimelineView, pos: Pos2) -> Option<Hit> {
+    if !layout.tracks.contains(pos) {
+        return None;
+    }
+    let track_index = layout.track_at(view, pos.y, project.tracks.len())?;
+    let track = &project.tracks[track_index];
+    let event =
+        draw_order(track).into_iter().rev().find(|event| layout.event_rect(view, track_index, event).contains(pos))?;
+    let rect = layout.event_rect(view, track_index, event);
+
+    let fade_in_x = layout.time_to_x(view, event.start + event.fade_in.length);
+    let fade_out_x = layout.time_to_x(view, event.end() - event.fade_out.length);
+    let (to_fade_in, to_fade_out) = ((pos.x - fade_in_x).abs(), (pos.x - fade_out_x).abs());
+    let edge = EDGE_PIXELS.min(rect.width() / 4.0);
+
+    let zone = if pos.y <= rect.top() + FADE_STRIP_HEIGHT && to_fade_in.min(to_fade_out) <= HANDLE_PIXELS {
+        if to_fade_in <= to_fade_out {
+            Zone::FadeIn
+        } else {
+            Zone::FadeOut
+        }
+    } else if pos.x <= rect.left() + edge {
+        Zone::LeftEdge
+    } else if pos.x >= rect.right() - edge {
+        Zone::RightEdge
+    } else {
+        Zone::Body
+    };
+    Some(Hit { event: event.id, track_index, zone })
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{pos2, vec2, Rect};
+    use vegars_core::{EventSpec, Time, TrackKind};
+
+    use super::*;
+
+    /// One video track, 10 px/s, lanes starting at x = 214, y = 40.
+    fn fixture() -> (Project, Layout, TimelineView) {
+        let mut project = Project::new("test");
+        project.add_track(TrackKind::Video, "Video 1");
+        let layout = Layout::new(Rect::from_min_size(pos2(0.0, 0.0), vec2(1214.0, 400.0)));
+        let view = TimelineView { pixels_per_second: 10.0, ..Default::default() };
+        (project, layout, view)
+    }
+
+    fn add(project: &mut Project, start: i64, length: i64) -> EventId {
+        let track = project.tracks[0].id;
+        let spec = EventSpec {
+            name: "clip".into(),
+            media: None,
+            start: Time::from_secs(start),
+            length: Time::from_secs(length),
+            source_offset: Time::ZERO,
+        };
+        project.add_event(track, spec).unwrap()
+    }
+
+    fn zone_at(project: &Project, layout: &Layout, view: &TimelineView, x: f32, y: f32) -> Option<Zone> {
+        let origin = layout.tracks.min;
+        hit_test(project, layout, view, pos2(origin.x + x, origin.y + y)).map(|hit| hit.zone)
+    }
+
+    #[test]
+    fn zones_of_an_event() {
+        let (mut project, layout, view) = fixture();
+        add(&mut project, 10, 20); // x from 100 to 300
+
+        assert_eq!(zone_at(&project, &layout, &view, 200.0, 40.0), Some(Zone::Body));
+        assert_eq!(zone_at(&project, &layout, &view, 102.0, 40.0), Some(Zone::LeftEdge));
+        assert_eq!(zone_at(&project, &layout, &view, 298.0, 40.0), Some(Zone::RightEdge));
+        assert_eq!(zone_at(&project, &layout, &view, 103.0, 5.0), Some(Zone::FadeIn));
+        assert_eq!(zone_at(&project, &layout, &view, 297.0, 5.0), Some(Zone::FadeOut));
+        assert_eq!(zone_at(&project, &layout, &view, 50.0, 40.0), None);
+        assert_eq!(zone_at(&project, &layout, &view, 200.0, 300.0), None);
+    }
+
+    #[test]
+    fn fade_handles_follow_the_fade_length() {
+        let (mut project, layout, view) = fixture();
+        let id = add(&mut project, 10, 20);
+        project.event_mut(id).unwrap().fade_in.length = Time::from_secs(5); // handle at x = 150
+
+        assert_eq!(zone_at(&project, &layout, &view, 150.0, 5.0), Some(Zone::FadeIn));
+        // The corner itself is back to being a plain edge.
+        assert_eq!(zone_at(&project, &layout, &view, 102.0, 5.0), Some(Zone::LeftEdge));
+    }
+
+    #[test]
+    fn the_later_event_is_on_top_in_an_overlap() {
+        let (mut project, layout, view) = fixture();
+        let first = add(&mut project, 0, 20);
+        let second = add(&mut project, 15, 20);
+        let origin = layout.tracks.min;
+
+        let hit = hit_test(&project, &layout, &view, pos2(origin.x + 175.0, origin.y + 40.0)).unwrap();
+        assert_eq!(hit.event, second);
+        let hit = hit_test(&project, &layout, &view, pos2(origin.x + 100.0, origin.y + 40.0)).unwrap();
+        assert_eq!((hit.event, hit.track_index), (first, 0));
+    }
+}
