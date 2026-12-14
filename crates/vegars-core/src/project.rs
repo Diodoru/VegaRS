@@ -116,10 +116,20 @@ impl Project {
 
     // --- Tracks -----------------------------------------------------------
 
-    /// Append a track at the bottom of the track list.
+    /// Add a track. Video tracks stay above audio tracks, as in Vegas: a
+    /// video track goes below the last video track, an audio track at the
+    /// bottom of the list.
     pub fn add_track(&mut self, kind: TrackKind, name: impl Into<String>) -> TrackId {
         let id = TrackId(self.alloc_id());
-        self.tracks.push(Arc::new(Track::new(id, kind, name)));
+        let index = match kind {
+            TrackKind::Video => self
+                .tracks
+                .iter()
+                .rposition(|t| t.kind == TrackKind::Video)
+                .map_or(0, |last_video| last_video + 1),
+            TrackKind::Audio => self.tracks.len(),
+        };
+        self.tracks.insert(index, Arc::new(Track::new(id, kind, name)));
         id
     }
 
@@ -315,6 +325,17 @@ mod tests {
         project.event_mut(event).unwrap().gain = 0.5;
         assert!(!Arc::ptr_eq(&project.tracks[0], &snapshot.tracks[0]));
         assert_eq!(snapshot.event(event).unwrap().gain, 1.0);
+    }
+
+    #[test]
+    fn video_tracks_stay_above_audio_tracks() {
+        let mut project = Project::new("test");
+        let a1 = project.add_track(TrackKind::Audio, "Audio 1");
+        let v1 = project.add_track(TrackKind::Video, "Video 1");
+        let v2 = project.add_track(TrackKind::Video, "Video 2");
+        let a2 = project.add_track(TrackKind::Audio, "Audio 2");
+        let order: Vec<TrackId> = project.tracks.iter().map(|t| t.id).collect();
+        assert_eq!(order, vec![v1, v2, a1, a2]);
     }
 
     #[test]
