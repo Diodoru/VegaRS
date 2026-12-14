@@ -1,0 +1,98 @@
+//! Small vector icons painted directly, so that buttons do not depend on
+//! which symbol glyphs the UI font happens to contain.
+
+use egui::{pos2, vec2, Color32, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, Ui, Vec2};
+
+use crate::theme;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Play,
+    Pause,
+    Stop,
+    ToStart,
+    ToEnd,
+    Rewind,
+    FastForward,
+    Close,
+    Up,
+}
+
+/// A button showing `icon`. Honours the enabled state of `ui`.
+pub fn icon_button(ui: &mut Ui, icon: Icon, size: Vec2) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let color = if ui.is_enabled() { visuals.fg_stroke.color } else { theme::BORDER };
+        ui.painter().rect_filled(rect, 3.0, visuals.weak_bg_fill);
+        paint(ui.painter(), rect, icon, color);
+    }
+    response
+}
+
+/// Paint `icon` centred in `rect`.
+pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
+    let half = rect.width().min(rect.height()) * 0.28;
+    let at = |x: f32, y: f32| rect.center() + vec2(x, y) * half;
+    let triangle = |points: [Pos2; 3]| {
+        painter.add(Shape::convex_polygon(points.to_vec(), color, Stroke::NONE));
+    };
+    let bar = |from: Pos2, to: Pos2| {
+        painter.rect_filled(Rect::from_two_pos(from, to), 0.0, color);
+    };
+    // Triangles pointing right (`direction` = 1) or left (-1), spanning `from..to` horizontally.
+    let arrow = |from: f32, to: f32| triangle([at(from, -1.0), at(to, 0.0), at(from, 1.0)]);
+
+    match icon {
+        Icon::Play => arrow(-0.8, 1.0),
+        Icon::Pause => {
+            bar(at(-0.8, -1.0), at(-0.2, 1.0));
+            bar(at(0.2, -1.0), at(0.8, 1.0));
+        }
+        Icon::Stop => bar(at(-0.85, -0.85), at(0.85, 0.85)),
+        Icon::ToStart => {
+            bar(at(-1.0, -1.0), at(-0.65, 1.0));
+            arrow(1.0, -0.6);
+        }
+        Icon::ToEnd => {
+            bar(at(0.65, -1.0), at(1.0, 1.0));
+            arrow(-1.0, 0.6);
+        }
+        Icon::Rewind => {
+            arrow(0.0, -1.1);
+            arrow(1.1, 0.0);
+        }
+        Icon::FastForward => {
+            arrow(-1.1, 0.0);
+            arrow(0.0, 1.1);
+        }
+        Icon::Close => {
+            let stroke = Stroke::new(1.6, color);
+            painter.line_segment([at(-0.7, -0.7), at(0.7, 0.7)], stroke);
+            painter.line_segment([at(-0.7, 0.7), at(0.7, -0.7)], stroke);
+        }
+        Icon::Up => triangle([at(-1.0, 0.7), at(0.0, -0.8), at(1.0, 0.7)]),
+    }
+}
+
+/// Convenience for a square-ish transport button.
+pub fn transport_size() -> Vec2 {
+    vec2(30.0, 24.0)
+}
+
+/// Bounding box of what [`paint`] draws for a `rect`, for tests and layout.
+pub fn glyph_bounds(rect: Rect) -> Rect {
+    let half = rect.width().min(rect.height()) * 0.28;
+    Rect::from_center_size(pos2(rect.center().x, rect.center().y), vec2(2.2, 2.0) * half)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn glyphs_fit_inside_their_button() {
+        let rect = Rect::from_min_size(pos2(10.0, 10.0), transport_size());
+        assert!(rect.contains_rect(glyph_bounds(rect)));
+    }
+}

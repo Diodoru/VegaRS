@@ -2,6 +2,7 @@
 
 pub mod demo;
 pub mod editor;
+pub mod icons;
 pub mod placeholder;
 pub mod snap;
 pub mod theme;
