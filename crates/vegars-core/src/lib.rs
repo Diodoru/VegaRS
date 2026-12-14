@@ -7,6 +7,7 @@ pub mod fade;
 pub mod ids;
 pub mod marker;
 pub mod media;
+pub mod ops;
 pub mod project;
 pub mod time;
 pub mod track;
