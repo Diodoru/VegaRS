@@ -1,0 +1,270 @@
+//! Painting of the lanes and their events: body, placeholder thumbnails and
+//! waveforms, fade handles and automatic crossfades.
+
+use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
+use vegars_core::{Event, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
+
+use super::hit::{draw_order, Hit, Zone};
+use super::layout::Layout;
+use super::view::TimelineView;
+use crate::placeholder;
+use crate::theme;
+
+/// Height of the title strip at the top of an event.
+const TITLE_HEIGHT: f32 = 14.0;
+
+pub fn paint_lanes(painter: &Painter, layout: &Layout, view: &TimelineView, project: &Project) {
+    let painter = painter.with_clip_rect(layout.tracks);
+    painter.rect_filled(layout.tracks, 0.0, theme::TIMELINE_BG);
+    for index in 0..project.tracks.len() {
+        painter.rect_filled(layout.lane(view, index), 0.0, theme::LANE);
+    }
+}
+
+pub fn paint_events(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    project: &Project,
+    is_selected: impl Fn(EventId) -> bool,
+    hover: Option<Hit>,
+) {
+    let clip = layout.tracks;
+    let painter = painter.with_clip_rect(clip);
+    for (index, track) in project.tracks.iter().enumerate() {
+        if !layout.lane(view, index).intersects(clip) {
+            continue;
+        }
+        for event in draw_order(track) {
+            let rect = layout.event_rect(view, index, event);
+            if rect.right() < clip.left() || rect.left() > clip.right() {
+                continue;
+            }
+            let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
+            paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered);
+        }
+        paint_crossfades(&painter, layout, view, index, track);
+    }
+}
+
+pub fn event_color(track: &Track) -> Color32 {
+    let base = match track.kind {
+        TrackKind::Video => theme::VIDEO_EVENT,
+        TrackKind::Audio => theme::AUDIO_EVENT,
+    };
+    if track.mute {
+        theme::mix(base, theme::LANE, 0.6)
+    } else {
+        base
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_event(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    track: &Track,
+    event: &Event,
+    rect: Rect,
+    selected: bool,
+    hovered: Option<Zone>,
+) {
+    let base = event_color(track);
+    let visible = rect.intersect(layout.tracks);
+    let painter = painter.with_clip_rect(visible);
+    painter.rect_filled(rect, 3.0, theme::shade(base, 0.55));
+
+    let content = Rect::from_min_max(pos2(rect.left(), rect.top() + TITLE_HEIGHT), rect.max);
+    match track.kind {
+        TrackKind::Video => paint_thumbnails(&painter, layout, view, event, content, visible),
+        TrackKind::Audio => paint_waveform(&painter, layout, view, event, content, visible, base),
+    }
+
+    let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
+    painter.rect_filled(title, 3.0, base);
+    let name = if (event.rate - 1.0).abs() > 1e-9 {
+        format!("{}  ({:.2}x)", event.name, event.rate)
+    } else {
+        event.name.clone()
+    };
+    painter.text(
+        pos2(rect.left().max(visible.left()) + 5.0, title.center().y),
+        Align2::LEFT_CENTER,
+        name,
+        FontId::proportional(10.5),
+        Color32::WHITE,
+    );
+
+    paint_fade(&painter, rect, view.duration_of(1.0), event.fade_in.length, event.fade_in.curve, true);
+    paint_fade(&painter, rect, view.duration_of(1.0), event.fade_out.length, event.fade_out.curve, false);
+
+    let (stroke, kind) = if selected {
+        (Stroke::new(2.0, theme::ACCENT), StrokeKind::Inside)
+    } else {
+        (Stroke::new(1.0, theme::shade(base, 0.35)), StrokeKind::Inside)
+    };
+    painter.rect_stroke(rect, 3.0, stroke, kind);
+
+    match hovered {
+        Some(Zone::FadeIn) => paint_handle(&painter, layout, view, rect, event.start + event.fade_in.length, true),
+        Some(Zone::FadeOut) => paint_handle(&painter, layout, view, rect, event.end() - event.fade_out.length, false),
+        _ => {}
+    }
+}
+
+/// Coloured tiles standing in for thumbnails. Tiles follow the source time,
+/// so trimming slides them and stretching resizes them.
+fn paint_thumbnails(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    event: &Event,
+    content: Rect,
+    visible: Rect,
+) {
+    const TILE_SOURCE_SECONDS: f64 = 2.0;
+    let seed = placeholder::content_seed(event);
+    let tile = Time::from_secs_f64(TILE_SOURCE_SECONDS);
+    let tile_on_timeline = tile.scale(1.0 / event.rate);
+    if view.time_to_x(tile_on_timeline) - view.time_to_x(Time::ZERO) < 3.0 {
+        painter.rect_filled(content, 0.0, theme::shade(placeholder::picture_color(seed), 0.7));
+        return;
+    }
+    let first = event.source_offset.ticks().div_euclid(tile.ticks());
+    for index in first.. {
+        let source_start = Time::from_ticks(index * tile.ticks());
+        let start = event.start + (source_start - event.source_offset).scale(1.0 / event.rate);
+        let left = layout.time_to_x(view, start);
+        if left > content.right().min(visible.right()) {
+            break;
+        }
+        let right = layout.time_to_x(view, start + tile_on_timeline);
+        if right < visible.left() {
+            continue;
+        }
+        let rect = Rect::from_min_max(pos2(left + 1.0, content.top() + 2.0), pos2(right - 1.0, content.bottom() - 2.0));
+        let color = placeholder::picture_color(seed.wrapping_add(index.unsigned_abs().wrapping_mul(47)));
+        painter.rect_filled(rect.intersect(content), 2.0, theme::shade(color, 0.75));
+    }
+}
+
+/// Placeholder waveform, sampled in source time.
+fn paint_waveform(
+    painter: &Painter,
+    layout: &Layout,
+    view: &TimelineView,
+    event: &Event,
+    content: Rect,
+    visible: Rect,
+    base: Color32,
+) {
+    let seed = placeholder::content_seed(event);
+    let color = theme::shade(base, 1.45);
+    let centre = content.center().y;
+    let half = (content.height() / 2.0 - 2.0).max(1.0);
+    let mut x = content.left().max(visible.left()).floor();
+    let end = content.right().min(visible.right());
+    while x < end {
+        let source = event.source_time_at(layout.x_to_time(view, x));
+        let height = placeholder::amplitude(seed, source) * half;
+        painter.vline(x + 0.5, centre - height..=centre + height, Stroke::new(1.0, color));
+        x += 2.0;
+    }
+}
+
+/// Darkened area and curve of a fade at one end of an event.
+fn paint_fade(painter: &Painter, rect: Rect, time_per_pixel: Time, length: Time, curve: FadeCurve, fade_in: bool) {
+    if length <= Time::ZERO || time_per_pixel <= Time::ZERO {
+        return;
+    }
+    let width = (length.ratio(time_per_pixel) as f32).min(rect.width());
+    if width < 1.0 {
+        return;
+    }
+    let zone = if fade_in {
+        Rect::from_min_max(rect.min, pos2(rect.left() + width, rect.bottom()))
+    } else {
+        Rect::from_min_max(pos2(rect.right() - width, rect.top()), rect.max)
+    };
+    // Shade what the fade removes: the area between the top edge and the curve.
+    let points = curve_points(zone, curve, fade_in);
+    let shade = Color32::from_black_alpha(150);
+    let mut mesh = egui::Mesh::default();
+    for (index, point) in points.iter().enumerate() {
+        mesh.colored_vertex(pos2(point.x, zone.top()), shade);
+        mesh.colored_vertex(*point, shade);
+        if index > 0 {
+            let base = index as u32 * 2;
+            mesh.add_triangle(base - 2, base - 1, base);
+            mesh.add_triangle(base - 1, base, base + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.line(points, Stroke::new(1.5, Color32::WHITE));
+}
+
+/// Polyline of a fade curve across `zone`, rising for a fade-in.
+pub fn curve_points(zone: Rect, curve: FadeCurve, rising: bool) -> Vec<Pos2> {
+    const STEPS: usize = 24;
+    (0..=STEPS)
+        .map(|step| {
+            let progress = step as f32 / STEPS as f32;
+            let gain = curve.eval(if rising { progress } else { 1.0 - progress });
+            pos2(zone.left() + zone.width() * progress, zone.bottom() - zone.height() * gain)
+        })
+        .collect()
+}
+
+/// Automatic crossfades: the overlap zone with both curves crossing.
+fn paint_crossfades(painter: &Painter, layout: &Layout, view: &TimelineView, index: usize, track: &Track) {
+    let lane = layout.lane(view, index);
+    for overlap in track.overlaps().into_iter().filter(|o| o.kind == OverlapKind::Crossfade) {
+        let (Some(outgoing), Some(incoming)) = (track.event(overlap.outgoing), track.event(overlap.incoming)) else {
+            continue;
+        };
+        let zone = Rect::from_min_max(
+            pos2(layout.time_to_x(view, overlap.start), lane.top() + 1.0),
+            pos2(layout.time_to_x(view, overlap.end), lane.bottom() - 1.0),
+        );
+        if zone.right() < layout.tracks.left() || zone.left() > layout.tracks.right() {
+            continue;
+        }
+        painter.rect_filled(zone, 0.0, theme::shade(event_color(track), 0.3));
+        painter.rect_stroke(zone, 0.0, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.8)), StrokeKind::Inside);
+        painter.line(
+            curve_points(zone, outgoing.fade_out.curve, false),
+            Stroke::new(1.5, Color32::from_rgb(0xFF, 0xB8, 0x6B)),
+        );
+        painter.line(curve_points(zone, incoming.fade_in.curve, true), Stroke::new(1.5, Color32::WHITE));
+    }
+}
+
+/// Small grip drawn on the fade handle under the pointer.
+fn paint_handle(painter: &Painter, layout: &Layout, view: &TimelineView, rect: Rect, at: Time, fade_in: bool) {
+    let x = layout.time_to_x(view, at).clamp(rect.left(), rect.right());
+    let direction = if fade_in { 1.0 } else { -1.0 };
+    painter.add(egui::Shape::convex_polygon(
+        vec![pos2(x, rect.top()), pos2(x + 10.0 * direction, rect.top()), pos2(x, rect.top() + 10.0)],
+        theme::SNAP,
+        Stroke::new(1.0, Color32::BLACK),
+    ));
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::vec2;
+
+    use super::*;
+
+    #[test]
+    fn curve_points_span_the_zone() {
+        let zone = Rect::from_min_size(pos2(100.0, 50.0), vec2(40.0, 20.0));
+        let rising = curve_points(zone, FadeCurve::Linear, true);
+        assert_eq!(rising.first(), Some(&pos2(100.0, 70.0)));
+        assert_eq!(rising.last(), Some(&pos2(140.0, 50.0)));
+        let falling = curve_points(zone, FadeCurve::Smooth, false);
+        assert_eq!(falling.first(), Some(&pos2(100.0, 50.0)));
+        assert_eq!(falling.last(), Some(&pos2(140.0, 70.0)));
+    }
+}
