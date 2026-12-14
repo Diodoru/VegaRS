@@ -75,7 +75,7 @@ impl Converter<'_> {
         let bytes = converted.samples() * 4;
         let Some(data) = converted.data(0).get(..bytes) else { return };
         self.samples.clear();
-        self.samples.extend(data.chunks_exact(2).map(|pair| i16::from_ne_bytes([pair[0], pair[1]])));
+        self.samples.extend(data.as_chunks::<2>().0.iter().map(|pair| i16::from_ne_bytes([pair[0], pair[1]])));
         if !self.samples.is_empty() && !(self.sink)(&self.samples) {
             self.stopped = true;
         }
@@ -165,7 +165,7 @@ mod tests {
         let frames = decoded.len() / 2;
         assert!((frames as i64 - 48_000).abs() < 64, "decoded {frames} frames");
         // Both channels carry the mono signal, at about its original level.
-        assert!(decoded.chunks_exact(2).all(|frame| (i32::from(frame[0]) - i32::from(frame[1])).abs() <= 1));
+        assert!(decoded.as_chunks::<2>().0.iter().all(|frame| (i32::from(frame[0]) - i32::from(frame[1])).abs() <= 1));
         let level = peak(&decoded);
         assert!((0.3..0.55).contains(&level), "peak was {level}");
     }

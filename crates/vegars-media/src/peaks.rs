@@ -53,7 +53,7 @@ impl Peaks {
 
     /// Add interleaved stereo samples. Both channels feed the same peak.
     pub fn push(&mut self, interleaved: &[i16]) {
-        for frame in interleaved.chunks_exact(2) {
+        for frame in interleaved.as_chunks::<2>().0 {
             let peak = [frame[0].min(frame[1]), frame[0].max(frame[1])];
             self.partial = Some(self.partial.map_or(peak, |partial| merge(partial, peak)));
             self.partial_frames += 1;
@@ -76,7 +76,7 @@ impl Peaks {
         // Each time a level completes a group, summarise it one level up.
         for level in 1..LEVEL_COUNT {
             let below = &self.levels[level - 1];
-            if below.len() % LEVEL_FACTOR != 0 {
+            if !below.len().is_multiple_of(LEVEL_FACTOR) {
                 break;
             }
             let group = below[below.len() - LEVEL_FACTOR..].iter().copied().reduce(merge).unwrap_or(peak);
