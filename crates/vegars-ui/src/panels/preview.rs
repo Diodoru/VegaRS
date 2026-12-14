@@ -36,7 +36,7 @@ pub fn composite(project: &Project, time: Time) -> Composite {
         // Events of one track add up (a crossfade is a weighted sum)...
         let (mut layer, mut alpha) = ([0.0_f32; 3], 0.0_f32);
         for event in track.events_at(time) {
-            let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.gain;
+            let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
             if gain <= 0.0 {
                 continue;
             }

@@ -15,6 +15,7 @@ pub enum Action {
     SelectAll,
     ToggleAutoRipple,
     ToggleSnapping,
+    ToggleEnvelopes,
     Split,
     Delete,
     Group,
@@ -35,13 +36,14 @@ pub enum Action {
 
 /// Shortcuts in matching order. Combinations with modifiers come first:
 /// egui matches modifiers loosely, so `Ctrl+L` would otherwise also be `L`.
-const BINDINGS: [(Modifiers, Key, Action); 33] = [
+const BINDINGS: [(Modifiers, Key, Action); 34] = [
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, Action::Redo),
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
     (Modifiers::COMMAND, Key::A, Action::SelectAll),
     (Modifiers::COMMAND, Key::L, Action::ToggleAutoRipple),
     (Modifiers::NONE, Key::F8, Action::ToggleSnapping),
+    (Modifiers::NONE, Key::V, Action::ToggleEnvelopes),
     (Modifiers::NONE, Key::S, Action::Split),
     (Modifiers::NONE, Key::Delete, Action::Delete),
     (Modifiers::NONE, Key::G, Action::Group),
@@ -96,6 +98,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::SelectAll => editor.select_all(),
         Action::ToggleAutoRipple => editor.toggle_auto_ripple(),
         Action::ToggleSnapping => editor.toggle_snapping(),
+        Action::ToggleEnvelopes => editor.toggle_envelopes(),
         Action::Split => editor.split(now),
         Action::Delete => editor.delete_selection(),
         Action::Group => editor.group_selection(),

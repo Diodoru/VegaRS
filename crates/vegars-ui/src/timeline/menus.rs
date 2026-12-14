@@ -67,6 +67,9 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if entry(ui, "Réinitialiser la vitesse (1.0x)", "") {
         editor.apply(Edit::ResetRate { ids: editor.selection().to_vec() });
     }
+    if entry(ui, "Réinitialiser le niveau et l'enveloppe", "") {
+        editor.apply(Edit::ResetLevel { ids: editor.selection().to_vec() });
+    }
     ui.menu_button("Courbe de fondu", |ui| {
         for (curve, name) in CURVE_CHOICES {
             if entry(ui, name, "") {

@@ -3,6 +3,7 @@
 use egui::Pos2;
 use vegars_core::{Event, EventId, Project, Track};
 
+use super::envelope::{self, EnvelopeHit};
 use super::layout::Layout;
 use super::view::TimelineView;
 
@@ -24,6 +25,10 @@ pub enum Zone {
     /// Fade handles in the top corners.
     FadeIn,
     FadeOut,
+    /// A keyframe of the level envelope: drag to move, double-click to delete.
+    EnvelopePoint(usize),
+    /// The level line: drag to change the level, double-click to add a keyframe.
+    EnvelopeLine,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,8 +46,20 @@ pub fn draw_order(track: &Track) -> Vec<&Event> {
     events
 }
 
-/// The topmost event under `pos`, if any.
+/// The topmost event under `pos`, if any, ignoring level envelopes.
 pub fn hit_test(project: &Project, layout: &Layout, view: &TimelineView, pos: Pos2) -> Option<Hit> {
+    hit_test_with(project, layout, view, pos, false)
+}
+
+/// The topmost event under `pos`, if any. With `envelopes`, the level line
+/// and its keyframes are zones of their own.
+pub fn hit_test_with(
+    project: &Project,
+    layout: &Layout,
+    view: &TimelineView,
+    pos: Pos2,
+    envelopes: bool,
+) -> Option<Hit> {
     if !layout.tracks.contains(pos) {
         return None;
     }
@@ -56,6 +73,9 @@ pub fn hit_test(project: &Project, layout: &Layout, view: &TimelineView, pos: Po
     let fade_out_x = layout.time_to_x(view, event.end() - event.fade_out.length);
     let (to_fade_in, to_fade_out) = ((pos.x - fade_in_x).abs(), (pos.x - fade_out_x).abs());
     let edge = EDGE_PIXELS.min(rect.width() / 4.0);
+    let on_envelope = envelopes
+        .then(|| envelope::hit(layout, view, event, envelope::area(rect), track.kind.max_level(), pos))
+        .flatten();
 
     let zone = if pos.y <= rect.top() + FADE_STRIP_HEIGHT && to_fade_in.min(to_fade_out) <= HANDLE_PIXELS {
         if to_fade_in <= to_fade_out {
@@ -63,10 +83,14 @@ pub fn hit_test(project: &Project, layout: &Layout, view: &TimelineView, pos: Po
         } else {
             Zone::FadeOut
         }
+    } else if let Some(EnvelopeHit::Point(index)) = on_envelope {
+        Zone::EnvelopePoint(index)
     } else if pos.x <= rect.left() + edge {
         Zone::LeftEdge
     } else if pos.x >= rect.right() - edge {
         Zone::RightEdge
+    } else if on_envelope == Some(EnvelopeHit::Line) {
+        Zone::EnvelopeLine
     } else {
         Zone::Body
     };
@@ -129,6 +153,22 @@ mod tests {
         assert_eq!(zone_at(&project, &layout, &view, 150.0, 5.0), Some(Zone::FadeIn));
         // The corner itself is back to being a plain edge.
         assert_eq!(zone_at(&project, &layout, &view, 102.0, 5.0), Some(Zone::LeftEdge));
+    }
+
+    #[test]
+    fn envelope_zones_exist_only_when_envelopes_are_shown() {
+        use vegars_core::EnvelopePoint;
+        let (mut project, layout, view) = fixture();
+        let id = add(&mut project, 10, 20);
+        let origin = layout.tracks.min;
+        // A video event at full opacity: its level line runs along the top of the plot area.
+        let on_line = pos2(origin.x + 200.0, origin.y + 20.0);
+        assert_eq!(hit_test_with(&project, &layout, &view, on_line, true).unwrap().zone, Zone::EnvelopeLine);
+        assert_eq!(hit_test_with(&project, &layout, &view, on_line, false).unwrap().zone, Zone::Body);
+
+        let point = EnvelopePoint { time: Time::from_secs(10), value: 1.0, curve: Default::default() };
+        project.event_mut(id).unwrap().envelope = vec![point];
+        assert_eq!(hit_test_with(&project, &layout, &view, on_line, true).unwrap().zone, Zone::EnvelopePoint(0));
     }
 
     #[test]
