@@ -1,6 +1,7 @@
 //! `vegars-ui`: the VegaRS interface.
 
 pub mod demo;
+pub mod dock;
 pub mod editor;
 pub mod icons;
 pub mod panels;

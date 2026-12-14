@@ -1,0 +1,160 @@
+//! Dockable workspace reproducing the default Vegas Pro 16 layout.
+//!
+//! ```text
+//! +--------------------------+--------------------------+-----+
+//! | Explorer | Project Media |                          |  M  |
+//! | Transitions | Video FX   |     Preview monitor      |  a  |
+//! |                          |     transport, timecode  |  s  |
+//! +--------------------------+--------------------------+--t--+
+//! |                       Timeline                            |
+//! +-----------------------------------------------------------+
+//! ```
+
+use std::time::Instant;
+
+use egui::{Id, Ui, WidgetText};
+use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+
+use crate::editor::Editor;
+use crate::panels::explorer::ExplorerState;
+use crate::panels::meter::MeterState;
+use crate::panels::{explorer, media, meter, preview, transitions, video_fx};
+use crate::theme;
+use crate::timeline::TimelinePanel;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Tab {
+    Explorer,
+    ProjectMedia,
+    Transitions,
+    VideoFx,
+    Preview,
+    MasterBus,
+    Timeline,
+}
+
+impl Tab {
+    pub fn title(self) -> &'static str {
+        match self {
+            Tab::Explorer => "Explorateur",
+            Tab::ProjectMedia => "Médias du projet",
+            Tab::Transitions => "Transitions",
+            Tab::VideoFx => "Effets vidéo",
+            Tab::Preview => "Aperçu vidéo",
+            Tab::MasterBus => "Master",
+            Tab::Timeline => "Timeline",
+        }
+    }
+
+    /// Tabs whose content paints edge to edge, without padding.
+    fn is_canvas(self) -> bool {
+        matches!(self, Tab::Timeline | Tab::Preview | Tab::MasterBus)
+    }
+}
+
+/// The default arrangement of the tabs.
+pub fn default_layout() -> DockState<Tab> {
+    let mut state = DockState::new(vec![Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx]);
+    let surface = state.main_surface_mut();
+    let [top, _timeline] = surface.split_below(NodeIndex::root(), 0.46, vec![Tab::Timeline]);
+    let [_tabs, preview] = surface.split_right(top, 0.36, vec![Tab::Preview]);
+    surface.split_right(preview, 0.9, vec![Tab::MasterBus]);
+    state
+}
+
+/// State owned by the tabs themselves.
+#[derive(Default)]
+pub struct Panels {
+    pub timeline: TimelinePanel,
+    pub explorer: ExplorerState,
+    pub meter: MeterState,
+}
+
+struct Viewer<'a> {
+    editor: &'a mut Editor,
+    panels: &'a mut Panels,
+    now: Instant,
+}
+
+impl TabViewer for Viewer<'_> {
+    type Tab = Tab;
+
+    fn id(&mut self, tab: &mut Tab) -> Id {
+        Id::unique(("vegars_tab", *tab))
+    }
+
+    fn title(&mut self, tab: &mut Tab) -> WidgetText {
+        tab.title().into()
+    }
+
+    fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
+        match tab {
+            Tab::Explorer => explorer::show(ui, &mut self.panels.explorer),
+            Tab::ProjectMedia => media::show(ui, self.editor),
+            Tab::Transitions => transitions::show(ui, self.editor),
+            Tab::VideoFx => video_fx::show(ui),
+            Tab::Preview => preview::show(ui, self.editor, self.now),
+            Tab::MasterBus => meter::show(ui, &mut self.panels.meter, self.editor, self.now),
+            Tab::Timeline => self.panels.timeline.show(ui, self.editor, self.now),
+        }
+    }
+
+    fn is_closeable(&self, _tab: &Tab) -> bool {
+        false
+    }
+
+    fn scroll_bars(&self, _tab: &Tab) -> [bool; 2] {
+        [false, false]
+    }
+
+    fn tab_style_override(&self, tab: &Tab, global: &egui_dock::TabStyle) -> Option<egui_dock::TabStyle> {
+        tab.is_canvas().then(|| {
+            let mut style = global.clone();
+            style.tab_body.inner_margin = egui::Margin::ZERO;
+            style.tab_body.bg_fill = theme::TIMELINE_BG;
+            style
+        })
+    }
+}
+
+pub fn show(ui: &mut Ui, dock: &mut DockState<Tab>, editor: &mut Editor, panels: &mut Panels, now: Instant) {
+    let mut style = Style::from_egui(ui.style().as_ref());
+    style.tab_bar.bg_fill = theme::TIMELINE_BG;
+    style.tab_bar.hline_color = theme::BORDER;
+    style.tab.tab_body.bg_fill = theme::PANEL;
+    style.tab.tab_body.stroke = egui::Stroke::new(1.0, theme::BORDER);
+    style.separator.color_idle = theme::TIMELINE_BG;
+    style.separator.color_hovered = theme::ACCENT;
+    style.separator.color_dragged = theme::ACCENT;
+    style.overlay.selection_color = theme::ACCENT.gamma_multiply(0.4);
+
+    DockArea::new(dock)
+        .style(style)
+        .show_leaf_close_all_buttons(false)
+        .show_leaf_collapse_buttons(false)
+        .show_inside(ui, &mut Viewer { editor, panels, now });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_layout_contains_every_tab_once() {
+        let state = default_layout();
+        let mut tabs: Vec<Tab> = state.iter_all_tabs().map(|(_, tab)| *tab).collect();
+        tabs.sort_by_key(|tab| *tab as u8);
+        assert_eq!(
+            tabs,
+            vec![
+                Tab::Explorer,
+                Tab::ProjectMedia,
+                Tab::Transitions,
+                Tab::VideoFx,
+                Tab::Preview,
+                Tab::MasterBus,
+                Tab::Timeline
+            ]
+        );
+    }
+}
