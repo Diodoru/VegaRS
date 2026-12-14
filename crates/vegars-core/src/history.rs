@@ -12,8 +12,9 @@ use std::fmt;
 
 use crate::envelope::EnvelopePoint;
 use crate::error::{EditError, EditResult};
-use crate::event::EventSpec;
+use crate::event::{EventContent, EventSpec};
 use crate::fade::FadeCurve;
+use crate::fx::VideoFx;
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
 use crate::ops;
 use crate::project::Project;
@@ -71,6 +72,22 @@ pub enum Edit {
     InsertEvent {
         track: TrackId,
         spec: EventSpec,
+    },
+    /// Insert an adjustment event or a generated media event.
+    InsertGenerated {
+        track: TrackId,
+        name: String,
+        start: Time,
+        length: Time,
+        content: EventContent,
+    },
+    SetEventContent {
+        id: EventId,
+        content: EventContent,
+    },
+    SetEventFx {
+        ids: Vec<EventId>,
+        fx: VideoFx,
     },
     DeleteEvents {
         ids: Vec<EventId>,
@@ -187,6 +204,10 @@ impl Edit {
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
             Edit::InsertEvent { .. } => "Insert Event",
+            Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
+            Edit::InsertGenerated { .. } => "Insert Generated Media",
+            Edit::SetEventContent { .. } => "Generated Media Properties",
+            Edit::SetEventFx { .. } => "Event FX",
             Edit::DeleteEvents { .. } => "Delete Events",
             Edit::Split { .. } => "Split",
             Edit::MoveEvents { .. } => "Move Events",
@@ -233,6 +254,11 @@ impl Edit {
             Edit::InsertEvent { track, spec } => {
                 ops::insert_event(project, *track, spec.clone())?;
             }
+            Edit::InsertGenerated { track, name, start, length, content } => {
+                ops::insert_generated(project, *track, name, *start, *length, content.clone())?;
+            }
+            Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
+            Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
             Edit::DeleteEvents { ids } => ops::delete_events(project, ids)?,
             Edit::Split { at, selection } => {
                 ops::split_at(project, *at, selection)?;
@@ -392,6 +418,8 @@ pub struct History {
     undo: VecDeque<Box<dyn Command>>,
     redo: Vec<Box<dyn Command>>,
     limit: usize,
+    /// Key of the continuous gesture the last command belongs to, if any.
+    merge_key: Option<u64>,
 }
 
 impl Default for History {
@@ -403,12 +431,13 @@ impl Default for History {
 impl History {
     /// A history remembering at most `limit` commands (at least one).
     pub fn with_limit(limit: usize) -> Self {
-        Self { undo: VecDeque::new(), redo: Vec::new(), limit: limit.max(1) }
+        Self { undo: VecDeque::new(), redo: Vec::new(), limit: limit.max(1), merge_key: None }
     }
 
     /// Apply a command and record it. Recording a new command discards the
     /// redo stack. A failed command is not recorded.
     pub fn execute(&mut self, mut command: Box<dyn Command>, project: &mut Project) -> EditResult<()> {
+        self.merge_key = None;
         command.apply(project)?;
         self.redo.clear();
         self.undo.push_back(command);
@@ -423,6 +452,27 @@ impl History {
         self.execute(Box::new(EditCommand::new(edit)), project)
     }
 
+    /// Apply an edit that is part of a continuous gesture, such as dragging a
+    /// slider. Consecutive edits with the same `key` collapse into the undo
+    /// step of the first one, so the whole gesture is undone at once. Call
+    /// [`History::end_merge`] when the gesture ends.
+    pub fn apply_merged(&mut self, project: &mut Project, edit: Edit, key: u64) -> EditResult<()> {
+        if self.merge_key == Some(key) && !self.undo.is_empty() {
+            // The command on top already holds the state from before the
+            // gesture: changing the project in place is all that is needed.
+            let before = project.clone();
+            return edit.apply(project).inspect_err(|_| *project = before);
+        }
+        self.apply(project, edit)?;
+        self.merge_key = Some(key);
+        Ok(())
+    }
+
+    /// End the current continuous gesture: the next edit starts a new undo step.
+    pub fn end_merge(&mut self) {
+        self.merge_key = None;
+    }
+
     /// Apply and record a closure as a single undo step (see [`FnCommand`]).
     pub fn apply_with(
         &mut self,
@@ -435,6 +485,7 @@ impl History {
 
     /// Undo the last command (`Ctrl+Z`). Returns its label.
     pub fn undo(&mut self, project: &mut Project) -> EditResult<String> {
+        self.merge_key = None;
         let mut command = self.undo.pop_back().ok_or(EditError::NothingToDo("nothing to undo"))?;
         command.undo(project);
         let label = command.label();
@@ -444,6 +495,7 @@ impl History {
 
     /// Redo the last undone command (`Ctrl+Shift+Z`). Returns its label.
     pub fn redo(&mut self, project: &mut Project) -> EditResult<String> {
+        self.merge_key = None;
         let mut command = self.redo.pop().ok_or(EditError::NothingToDo("nothing to redo"))?;
         command.redo(project);
         let label = command.label();
@@ -578,6 +630,49 @@ mod tests {
     }
 
     #[test]
+    fn a_continuous_gesture_is_one_undo_step() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        let original = project.clone();
+        let mut history = History::default();
+        let gain = |gain| Edit::SetEventGain { ids: vec![event], gain };
+
+        for step in [0.9, 0.7, 0.4] {
+            history.apply_merged(&mut project, gain(step), 1).unwrap();
+        }
+        assert_eq!(project.event(event).unwrap().gain, 0.4);
+        // A different gesture, then the first one again after it ended.
+        history.apply_merged(&mut project, Edit::SetFadeIn { id: event, length: secs(1.0) }, 2).unwrap();
+        history.end_merge();
+        history.apply_merged(&mut project, gain(0.2), 1).unwrap();
+
+        history.undo(&mut project).unwrap();
+        assert_eq!(project.event(event).unwrap().gain, 0.4);
+        history.undo(&mut project).unwrap();
+        assert_eq!(project.event(event).unwrap().fade_in.length, Time::ZERO);
+        history.undo(&mut project).unwrap();
+        assert_eq!(project, original);
+        assert!(!history.can_undo());
+
+        history.redo(&mut project).unwrap();
+        assert_eq!(project.event(event).unwrap().gain, 0.4);
+    }
+
+    #[test]
+    fn a_failed_merged_edit_leaves_the_project_untouched() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        let mut history = History::default();
+        history.apply_merged(&mut project, Edit::Stretch { id: event, new_end: secs(5.0) }, 7).unwrap();
+        let before = project.clone();
+
+        let result = history.apply_merged(&mut project, Edit::Stretch { id: event, new_end: secs(0.1) }, 7);
+
+        assert!(matches!(result, Err(EditError::InvalidRate(_))));
+        assert_eq!(project, before);
+    }
+
+    #[test]
     fn history_is_bounded() {
         let (mut project, track) = project_with_track();
         let event = add(&mut project, track, 0.0, 10.0);
@@ -615,6 +710,14 @@ mod tests {
             Edit::SetTrackColor { track, color: [9, 9, 9] },
             Edit::DuplicateTrack { track },
             Edit::InsertEvent { track, spec: spec(40.0, 5.0) },
+            Edit::InsertGenerated {
+                track,
+                name: "Fond".into(),
+                start: secs(50.0),
+                length: secs(5.0),
+                content: EventContent::default_solid_color(),
+            },
+            Edit::SetEventFx { ids: vec![a], fx: VideoFx { contrast: 0.5, ..Default::default() } },
             Edit::Group { ids: vec![a, b] },
             Edit::Ungroup { ids: vec![a] },
             Edit::TrimStart { id: a, new_start: secs(1.0) },
