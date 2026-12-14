@@ -1,0 +1,220 @@
+//! Splitting events (`S`). There is no razor tool: a split always happens at
+//! the cursor position.
+
+use std::collections::HashMap;
+
+use crate::error::{EditError, EditResult};
+use crate::ids::{EventId, GroupId};
+use crate::project::Project;
+use crate::time::Time;
+
+/// Split one event at `at`, which must fall strictly inside it. The original
+/// event keeps the left part; the id of the new right part is returned.
+///
+/// The fade-in stays on the left part and the fade-out moves to the right
+/// part. The right part continues the source media exactly where the left
+/// part stops, taking the playback rate into account.
+pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<EventId> {
+    let original = project.event(id).ok_or(EditError::EventNotFound(id))?;
+    if !(original.start < at && at < original.end()) {
+        return Err(EditError::SplitOutsideEvent(id));
+    }
+    let new_id = EventId(project.alloc_id());
+    let track = project.track_of_event_mut(id)?;
+    let left = track.event_mut(id).ok_or(EditError::EventNotFound(id))?;
+
+    let mut right = left.clone();
+    right.id = new_id;
+    right.start = at;
+    right.length = left.end() - at;
+    right.source_offset = left.source_time_at(at);
+    right.fade_in.length = Time::ZERO;
+    right.clamp_fades();
+
+    left.length = at - left.start;
+    left.fade_out.length = Time::ZERO;
+    left.clamp_fades();
+
+    track.insert_event(right);
+    Ok(new_id)
+}
+
+/// Split at the cursor (`S`): the selected events, or every event under the
+/// cursor when the selection is empty. Grouped events are split together and
+/// their right parts form a new group, so linked audio/video stays linked on
+/// both sides of the cut. Returns the ids of the new right parts.
+pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditResult<Vec<EventId>> {
+    let candidates = if selection.is_empty() {
+        project.events_at(at)
+    } else {
+        if let Some(missing) = selection.iter().find(|id| project.event(**id).is_none()) {
+            return Err(EditError::EventNotFound(*missing));
+        }
+        project.expand_groups(selection)
+    };
+    let targets: Vec<EventId> = candidates
+        .into_iter()
+        .filter(|id| project.event(*id).is_some_and(|e| e.start < at && at < e.end()))
+        .collect();
+    if targets.is_empty() {
+        return Err(EditError::NothingToDo("no event to split at the cursor"));
+    }
+
+    let mut right_groups: HashMap<GroupId, GroupId> = HashMap::new();
+    let mut created = Vec::with_capacity(targets.len());
+    for id in targets {
+        let right = split_event(project, id, at)?;
+        if let Some(group) = project.event(right).and_then(|e| e.group) {
+            let new_group = match right_groups.get(&group) {
+                Some(existing) => *existing,
+                None => {
+                    let fresh = GroupId(project.alloc_id());
+                    right_groups.insert(group, fresh);
+                    fresh
+                }
+            };
+            project.event_mut(right)?.group = Some(new_group);
+        }
+        created.push(right);
+    }
+    Ok(created)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ops::group::group_events;
+    use crate::project::testutil::*;
+    use crate::track::TrackKind;
+
+    #[test]
+    fn split_produces_two_contiguous_parts() {
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 10.0, 6.0);
+
+        let right = split_event(&mut project, left, secs(12.0)).unwrap();
+
+        assert_eq!(span(&project, left), (10.0, 12.0));
+        assert_eq!(span(&project, right), (12.0, 16.0));
+        assert_eq!(project.track(track).unwrap().events.len(), 2);
+    }
+
+    #[test]
+    fn right_part_continues_the_source_media() {
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 10.0, 6.0);
+        {
+            let event = project.event_mut(left).unwrap();
+            event.source_offset = secs(3.0);
+            event.rate = 2.0;
+        }
+
+        let right = split_event(&mut project, left, secs(12.0)).unwrap();
+
+        // 2 s of timeline at 2x consumed 4 s of source.
+        let right = project.event(right).unwrap();
+        assert_eq!(right.source_offset, secs(7.0));
+        assert_eq!(right.rate, 2.0);
+        assert_eq!(project.event(left).unwrap().source_offset, secs(3.0));
+    }
+
+    #[test]
+    fn fades_stay_on_the_outer_edges() {
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 0.0, 10.0);
+        {
+            let event = project.event_mut(left).unwrap();
+            event.fade_in.length = secs(1.0);
+            event.fade_out.length = secs(2.0);
+        }
+
+        let right = split_event(&mut project, left, secs(5.0)).unwrap();
+
+        let (left, right) = (project.event(left).unwrap(), project.event(right).unwrap());
+        assert_eq!((left.fade_in.length, left.fade_out.length), (secs(1.0), Time::ZERO));
+        assert_eq!((right.fade_in.length, right.fade_out.length), (Time::ZERO, secs(2.0)));
+    }
+
+    #[test]
+    fn fades_longer_than_a_part_are_clamped() {
+        let (mut project, track) = project_with_track();
+        let left = add(&mut project, track, 0.0, 10.0);
+        project.event_mut(left).unwrap().fade_in.length = secs(4.0);
+
+        split_event(&mut project, left, secs(1.0)).unwrap();
+
+        assert_eq!(project.event(left).unwrap().fade_in.length, secs(1.0));
+    }
+
+    #[test]
+    fn split_requires_a_position_strictly_inside() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 10.0, 6.0);
+        for at in [10.0, 16.0, 2.0, 30.0] {
+            assert_eq!(
+                split_event(&mut project, event, secs(at)),
+                Err(EditError::SplitOutsideEvent(event))
+            );
+        }
+        assert_eq!(project.track(track).unwrap().events.len(), 1);
+    }
+
+    #[test]
+    fn split_at_without_selection_cuts_everything_under_the_cursor() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let v = add(&mut project, video, 0.0, 10.0);
+        let a = add(&mut project, audio, 2.0, 10.0);
+        let untouched = add(&mut project, audio, 20.0, 5.0);
+
+        let created = split_at(&mut project, secs(5.0), &[]).unwrap();
+
+        assert_eq!(created.len(), 2);
+        assert_eq!(span(&project, v), (0.0, 5.0));
+        assert_eq!(span(&project, a), (2.0, 5.0));
+        assert_eq!(span(&project, untouched), (20.0, 25.0));
+    }
+
+    #[test]
+    fn split_at_with_selection_only_cuts_the_selection() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let v = add(&mut project, video, 0.0, 10.0);
+        let a = add(&mut project, audio, 0.0, 10.0);
+
+        let created = split_at(&mut project, secs(5.0), &[v]).unwrap();
+
+        assert_eq!(created.len(), 1);
+        assert_eq!(span(&project, v), (0.0, 5.0));
+        assert_eq!(span(&project, a), (0.0, 10.0));
+    }
+
+    #[test]
+    fn split_at_keeps_grouped_halves_linked() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let v = add(&mut project, video, 0.0, 10.0);
+        let a = add(&mut project, audio, 0.0, 10.0);
+        let left_group = group_events(&mut project, &[v, a]).unwrap();
+
+        // Selecting only the video still cuts its grouped audio.
+        let created = split_at(&mut project, secs(4.0), &[v]).unwrap();
+
+        assert_eq!(created.len(), 2);
+        let right_group = project.event(created[0]).unwrap().group.unwrap();
+        assert_ne!(right_group, left_group);
+        assert_eq!(project.group_members(left_group), vec![v, a]);
+        assert_eq!(project.group_members(right_group).len(), 2);
+    }
+
+    #[test]
+    fn split_at_reports_when_nothing_is_under_the_cursor() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        assert!(matches!(split_at(&mut project, secs(50.0), &[]), Err(EditError::NothingToDo(_))));
+        assert!(matches!(
+            split_at(&mut project, secs(50.0), &[event]),
+            Err(EditError::NothingToDo(_))
+        ));
+    }
+}
