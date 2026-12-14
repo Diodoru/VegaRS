@@ -4,6 +4,7 @@
 
 pub mod edit;
 pub mod envelope;
+pub mod generated;
 pub mod group;
 pub mod marker;
 pub mod ripple;
@@ -15,6 +16,7 @@ pub use edit::{
     stretch_event_end, stretch_event_start, trim_event_end, trim_event_start,
 };
 pub use envelope::{offset_envelope, remove_envelope_point, reset_level, set_envelope_point, set_event_gain};
+pub use generated::{insert_generated, set_event_content, set_event_fx};
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use ripple::{delete_events, insert_event};

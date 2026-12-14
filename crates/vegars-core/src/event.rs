@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope::{self, EnvelopePoint};
 use crate::fade::Fade;
+use crate::fx::VideoFx;
 use crate::ids::{EventId, GroupId, MediaId};
 use crate::time::Time;
 
@@ -21,6 +22,43 @@ pub struct EventSpec {
     pub length: Time,
     /// Position in the source media shown at the event start.
     pub source_offset: Time,
+}
+
+/// What an event shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum EventContent {
+    /// The media referenced by [`Event::media`] (or a placeholder without one).
+    #[default]
+    Media,
+    /// Adjustment event: shows nothing itself, but its effects apply to
+    /// everything composited below it for its duration.
+    Adjustment,
+    /// Generated media: a solid RGBA colour.
+    SolidColor { color: [u8; 4] },
+    /// Generated media: a title.
+    Text {
+        text: String,
+        /// Text height as a fraction of the frame height.
+        size: f32,
+        color: [u8; 4],
+        /// Centre of the text in the frame, from `[0, 0]` (top left) to `[1, 1]`.
+        position: [f32; 2],
+    },
+}
+
+impl EventContent {
+    pub fn default_solid_color() -> Self {
+        EventContent::SolidColor { color: [0x2E, 0x6F, 0xD0, 0xFF] }
+    }
+
+    pub fn default_text() -> Self {
+        EventContent::Text { text: "Titre".to_owned(), size: 0.12, color: [0xFF; 4], position: [0.5, 0.5] }
+    }
+
+    /// Whether the event is generated rather than read from a media file.
+    pub fn is_generated(&self) -> bool {
+        !matches!(self, EventContent::Media)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -49,6 +87,11 @@ pub struct Event {
     /// Play the covered source range backwards.
     #[serde(default)]
     pub reversed: bool,
+    #[serde(default)]
+    pub content: EventContent,
+    /// Video effects of the event (colour grading, blur).
+    #[serde(default)]
+    pub fx: VideoFx,
 }
 
 impl Event {
@@ -67,6 +110,8 @@ impl Event {
             envelope: Vec::new(),
             group: None,
             reversed: false,
+            content: EventContent::Media,
+            fx: VideoFx::default(),
         }
     }
 
