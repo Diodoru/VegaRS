@@ -44,6 +44,17 @@ pub enum Edit {
     RemoveTrack {
         track: TrackId,
     },
+    DuplicateTrack {
+        track: TrackId,
+    },
+    RenameTrack {
+        track: TrackId,
+        name: String,
+    },
+    SetTrackColor {
+        track: TrackId,
+        color: [u8; 3],
+    },
     SetTrackMute {
         track: TrackId,
         mute: bool,
@@ -135,6 +146,9 @@ impl Edit {
         match self {
             Edit::AddTrack { .. } => "Add Track",
             Edit::RemoveTrack { .. } => "Delete Track",
+            Edit::DuplicateTrack { .. } => "Duplicate Track",
+            Edit::RenameTrack { .. } => "Rename Track",
+            Edit::SetTrackColor { .. } => "Track Color",
             Edit::SetTrackMute { .. } => "Mute Track",
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
@@ -165,6 +179,11 @@ impl Edit {
             Edit::RemoveTrack { track } => {
                 project.remove_track(*track)?;
             }
+            Edit::DuplicateTrack { track } => {
+                ops::duplicate_track(project, *track)?;
+            }
+            Edit::RenameTrack { track, name } => ops::rename_track(project, *track, name)?,
+            Edit::SetTrackColor { track, color } => ops::set_track_color(project, *track, *color)?,
             Edit::SetTrackMute { track, mute } => project.track_mut(*track)?.mute = *mute,
             Edit::SetTrackSolo { track, solo } => project.track_mut(*track)?.solo = *solo,
             Edit::SetTrackLevel { track, level } => {
@@ -543,6 +562,9 @@ mod tests {
             Edit::SetTrackMute { track, mute: true },
             Edit::SetTrackSolo { track, solo: true },
             Edit::SetTrackLevel { track, level: 0.5 },
+            Edit::RenameTrack { track, name: "Main".into() },
+            Edit::SetTrackColor { track, color: [9, 9, 9] },
+            Edit::DuplicateTrack { track },
             Edit::InsertEvent { track, spec: spec(40.0, 5.0) },
             Edit::Group { ids: vec![a, b] },
             Edit::Ungroup { ids: vec![a] },
