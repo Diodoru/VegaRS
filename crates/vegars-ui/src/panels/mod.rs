@@ -4,3 +4,4 @@ pub mod explorer;
 pub mod media;
 pub mod meter;
 pub mod preview;
+pub mod transitions;
