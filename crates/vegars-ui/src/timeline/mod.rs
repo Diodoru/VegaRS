@@ -51,6 +51,7 @@ impl TimelinePanel {
         headers::show(ui, editor, &layout, &mut self.headers);
         headers::show_corner(ui, editor, &layout);
         show_scrollbar(ui, editor, &layout);
+        show_time_boxes(ui, editor, &layout);
     }
 
     /// Mouse input over the time area. Returns the hovered event zone.
@@ -239,6 +240,34 @@ fn double_click(editor: &mut Editor, layout: &Layout, pos: egui::Pos2) {
             editor.apply(vegars_core::Edit::SetEnvelopePoint { id: hit.event, index: None, point });
         }
         _ => {}
+    }
+}
+
+/// The three Vegas time boxes at the bottom right: selection start, end and length.
+fn show_time_boxes(ui: &mut Ui, editor: &Editor, layout: &Layout) {
+    let area = layout.time_boxes;
+    if !area.is_positive() {
+        return;
+    }
+    const HINTS: [&str; 3] = ["Début de la sélection", "Fin de la sélection", "Longueur de la sélection"];
+    let rate = editor.project.settings.frame_rate;
+    let width = area.width() / 3.0;
+    ui.painter().rect_filled(area, 0.0, theme::PANEL);
+    for (index, (time, hint)) in editor.selection_times().into_iter().zip(HINTS).enumerate() {
+        let left = area.left() + index as f32 * width;
+        let cell =
+            Rect::from_min_max(pos2(left + 2.0, area.top() + 1.0), pos2(left + width - 2.0, area.bottom() - 1.0));
+        ui.painter().rect_filled(cell, 2.0, theme::TIMELINE_BG);
+        ui.painter().rect_stroke(cell, 2.0, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+        let color = if editor.time_selection.is_some() { theme::TEXT } else { theme::TEXT_DIM };
+        ui.painter().text(
+            cell.center(),
+            egui::Align2::CENTER_CENTER,
+            time.to_timecode(rate),
+            egui::FontId::monospace(10.5),
+            color,
+        );
+        ui.interact(cell, ui.scope_id().with(("time_box", index)), Sense::hover()).on_hover_text(hint);
     }
 }
 
