@@ -1,0 +1,146 @@
+//! Media inspection: duration and stream properties of a file.
+
+use std::path::Path;
+use std::sync::Once;
+
+use ffmpeg_next as ffmpeg;
+use ffmpeg_next::format::stream::Disposition;
+use ffmpeg_next::media::Type;
+use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo, TICKS_PER_SECOND};
+
+use crate::error::MediaError;
+
+/// What a media file contains.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MediaInfo {
+    pub duration: Time,
+    pub video: Option<VideoStreamInfo>,
+    pub audio: Option<AudioStreamInfo>,
+}
+
+/// Initialise FFmpeg once per process.
+pub fn init() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // Registration cannot fail in practice; a failure would surface as an
+        // error on the first file opened.
+        let _ = ffmpeg::init();
+        ffmpeg::log::set_level(ffmpeg::log::Level::Error);
+    });
+}
+
+/// Convert a duration expressed in `1 / time_base_den` seconds to exact ticks.
+fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
+    let ticks = i128::from(value) * i128::from(time_base_num) * i128::from(TICKS_PER_SECOND);
+    Time::from_ticks((ticks / i128::from(time_base_den.max(1))) as i64)
+}
+
+/// Read the duration and the properties of the main video and audio streams.
+pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
+    init();
+    let on_error = MediaError::ffmpeg(path);
+    let input = ffmpeg::format::input(path).map_err(&on_error)?;
+
+    // An embedded cover picture is reported as a video stream: ignore it.
+    let video = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Video)
+        .filter(|stream| !stream.disposition().contains(Disposition::ATTACHED_PIC))
+        .find_map(|stream| {
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+            let video = decoder.decoder().video().ok()?;
+            let rate = [stream.avg_frame_rate(), stream.rate()]
+                .into_iter()
+                .find(|rate| rate.numerator() > 0 && rate.denominator() > 0)?;
+            Some(VideoStreamInfo {
+                width: video.width(),
+                height: video.height(),
+                frame_rate: FrameRate::new(rate.numerator() as u32, rate.denominator() as u32),
+            })
+        });
+
+    let audio_stream = input.streams().best(Type::Audio);
+    let audio = audio_stream.as_ref().and_then(|stream| {
+        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+        let audio = decoder.decoder().audio().ok()?;
+        (audio.rate() > 0).then(|| AudioStreamInfo { sample_rate: audio.rate(), channels: audio.channels() })
+    });
+
+    if video.is_none() && audio.is_none() {
+        return Err(MediaError::NoStreams(path.to_owned()));
+    }
+
+    // The container duration is in microseconds; fall back to the longest stream.
+    let container = input.duration();
+    let duration = if container > 0 {
+        to_ticks(container, 1, i64::from(ffmpeg::ffi::AV_TIME_BASE))
+    } else {
+        input
+            .streams()
+            .filter(|stream| stream.duration() > 0)
+            .map(|stream| {
+                let base = stream.time_base();
+                to_ticks(stream.duration(), i64::from(base.numerator()), i64::from(base.denominator()))
+            })
+            .max()
+            .unwrap_or(Time::ZERO)
+    };
+
+    Ok(MediaInfo { duration, video, audio })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil;
+
+    #[test]
+    fn durations_convert_exactly() {
+        assert_eq!(to_ticks(2_500_000, 1, 1_000_000), Time::from_millis(2500));
+        assert_eq!(to_ticks(48_000, 1, 48_000), Time::from_secs(1));
+        assert_eq!(to_ticks(1001, 1, 30_000), Time::from_frames(1, FrameRate::NTSC_29_97));
+    }
+
+    #[test]
+    fn probes_a_wav_file() {
+        let path = testutil::temp_path("probe.wav");
+        testutil::write_wav(&path, 44_100, 2, &testutil::sine(44_100, 2, 1.5, 440.0));
+
+        let info = probe(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let info = info.unwrap();
+        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 44_100, channels: 2 }));
+        assert_eq!(info.video, None);
+        assert_eq!(info.duration, Time::from_millis(1500));
+    }
+
+    #[test]
+    fn probes_a_video_file_made_by_ffmpeg() {
+        let Some(path) = testutil::make_test_video("probe.mp4", 2.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+
+        let info = probe(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let info = info.unwrap();
+        let video = info.video.unwrap();
+        assert_eq!((video.width, video.height, video.frame_rate), (320, 180, FrameRate::FPS_25));
+        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }));
+        let seconds = info.duration.as_secs_f64();
+        assert!((seconds - 2.0).abs() < 0.1, "duration was {seconds}");
+    }
+
+    #[test]
+    fn missing_and_invalid_files_are_errors() {
+        assert!(matches!(probe(Path::new("Z:/does/not/exist.mp4")), Err(MediaError::Ffmpeg { .. })));
+
+        let path = testutil::temp_path("not-media.wav");
+        std::fs::write(&path, b"this is not a media file at all").unwrap();
+        let result = probe(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(result.is_err());
+    }
+}

@@ -1,0 +1,11 @@
+[package]
+name = "vegars-media"
+description = "VegaRS media engine: FFmpeg probing and decoding, waveform peaks, real-time audio"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vegars-core = { path = "../vegars-core" }
+ffmpeg-next = { workspace = true }
+thiserror = { workspace = true }

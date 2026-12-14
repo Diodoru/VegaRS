@@ -1,0 +1,28 @@
+//! Errors of the media layer.
+
+use std::path::PathBuf;
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum MediaError {
+    #[error("cannot read {path}: {source}")]
+    Ffmpeg {
+        path: PathBuf,
+        #[source]
+        source: ffmpeg_next::Error,
+    },
+    #[error("{0} contains no video or audio stream")]
+    NoStreams(PathBuf),
+    #[error("{0} contains no audio stream")]
+    NoAudio(PathBuf),
+    #[error("audio output unavailable: {0}")]
+    AudioOutput(String),
+}
+
+impl MediaError {
+    /// Attach the file being read to an FFmpeg error.
+    pub(crate) fn ffmpeg(path: &std::path::Path) -> impl Fn(ffmpeg_next::Error) -> MediaError + '_ {
+        move |source| MediaError::Ffmpeg { path: path.to_owned(), source }
+    }
+}
