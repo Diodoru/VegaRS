@@ -19,19 +19,13 @@ pub fn add_marker(project: &mut Project, time: Time, label: impl Into<String>) -
 }
 
 pub fn remove_marker(project: &mut Project, id: MarkerId) -> EditResult<Marker> {
-    let index =
-        project.markers.iter().position(|m| m.id == id).ok_or(EditError::MarkerNotFound(id))?;
+    let index = project.markers.iter().position(|m| m.id == id).ok_or(EditError::MarkerNotFound(id))?;
     Ok(project.markers.remove(index))
 }
 
 /// Create a region over a time selection (`R`). It receives the lowest free
 /// number.
-pub fn add_region(
-    project: &mut Project,
-    start: Time,
-    end: Time,
-    label: impl Into<String>,
-) -> EditResult<RegionId> {
+pub fn add_region(project: &mut Project, start: Time, end: Time, label: impl Into<String>) -> EditResult<RegionId> {
     if start < Time::ZERO || end <= start {
         return Err(EditError::InvalidRange);
     }
@@ -43,8 +37,7 @@ pub fn add_region(
 }
 
 pub fn remove_region(project: &mut Project, id: RegionId) -> EditResult<Region> {
-    let index =
-        project.regions.iter().position(|r| r.id == id).ok_or(EditError::RegionNotFound(id))?;
+    let index = project.regions.iter().position(|r| r.id == id).ok_or(EditError::RegionNotFound(id))?;
     Ok(project.regions.remove(index))
 }
 
@@ -80,10 +73,7 @@ mod tests {
     #[test]
     fn regions_need_a_positive_range() {
         let mut project = Project::new("test");
-        assert_eq!(
-            add_region(&mut project, secs(5.0), secs(5.0), ""),
-            Err(EditError::InvalidRange)
-        );
+        assert_eq!(add_region(&mut project, secs(5.0), secs(5.0), ""), Err(EditError::InvalidRange));
         let id = add_region(&mut project, secs(5.0), secs(8.0), "chorus").unwrap();
         assert_eq!(project.regions[0].number, 1);
         assert_eq!(remove_region(&mut project, id).unwrap().label, "chorus");

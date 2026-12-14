@@ -122,11 +122,9 @@ impl Project {
     pub fn add_track(&mut self, kind: TrackKind, name: impl Into<String>) -> TrackId {
         let id = TrackId(self.alloc_id());
         let index = match kind {
-            TrackKind::Video => self
-                .tracks
-                .iter()
-                .rposition(|t| t.kind == TrackKind::Video)
-                .map_or(0, |last_video| last_video + 1),
+            TrackKind::Video => {
+                self.tracks.iter().rposition(|t| t.kind == TrackKind::Video).map_or(0, |last_video| last_video + 1)
+            }
             TrackKind::Audio => self.tracks.len(),
         };
         self.tracks.insert(index, Arc::new(Track::new(id, kind, name)));
@@ -147,11 +145,7 @@ impl Project {
     }
 
     pub fn track_mut(&mut self, id: TrackId) -> EditResult<&mut Track> {
-        self.tracks
-            .iter_mut()
-            .find(|t| t.id == id)
-            .map(Arc::make_mut)
-            .ok_or(EditError::TrackNotFound(id))
+        self.tracks.iter_mut().find(|t| t.id == id).map(Arc::make_mut).ok_or(EditError::TrackNotFound(id))
     }
 
     // --- Events -----------------------------------------------------------
@@ -216,8 +210,7 @@ impl Project {
     pub fn expand_groups(&self, ids: &[EventId]) -> Vec<EventId> {
         let mut seen = HashSet::new();
         let mut expanded: Vec<EventId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
-        let groups: HashSet<GroupId> =
-            ids.iter().filter_map(|id| self.event(*id)?.group).collect();
+        let groups: HashSet<GroupId> = ids.iter().filter_map(|id| self.event(*id)?.group).collect();
         if !groups.is_empty() {
             for event in self.all_events() {
                 if event.group.is_some_and(|g| groups.contains(&g)) && seen.insert(event.id) {
@@ -298,10 +291,7 @@ mod tests {
     fn rejects_invalid_events() {
         let (mut project, track) = project_with_track();
         assert_eq!(project.add_event(track, spec(0.0, 0.0)), Err(EditError::InvalidLength));
-        assert_eq!(
-            project.add_event(TrackId(999), spec(0.0, 1.0)),
-            Err(EditError::TrackNotFound(TrackId(999)))
-        );
+        assert_eq!(project.add_event(TrackId(999), spec(0.0, 1.0)), Err(EditError::TrackNotFound(TrackId(999))));
     }
 
     #[test]

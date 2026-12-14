@@ -18,12 +18,7 @@ use crate::time::Time;
 /// Dropping an event over a neighbour needs no extra step: the overlap is
 /// reported as an automatic crossfade by [`crate::crossfade`]. With
 /// auto-ripple on, events downstream of the moved ones follow by `delta`.
-pub fn move_events(
-    project: &mut Project,
-    ids: &[EventId],
-    delta: Time,
-    track_delta: i32,
-) -> EditResult<()> {
+pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_delta: i32) -> EditResult<()> {
     let ids = project.expand_groups(ids);
     if ids.is_empty() {
         return Err(EditError::NothingToDo("no event to move"));
@@ -115,10 +110,8 @@ pub fn stretch_event_start(project: &mut Project, id: EventId, new_start: Time) 
 }
 
 fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
-    let (track_id, event) = project
-        .find_event(id)
-        .map(|(track, event)| (track.id, event))
-        .ok_or(EditError::EventNotFound(id))?;
+    let (track_id, event) =
+        project.find_event(id).map(|(track, event)| (track.id, event)).ok_or(EditError::EventNotFound(id))?;
     let (old_end, old_length) = (event.end(), event.length);
     let new_length = new_end - event.start;
     if new_length <= Time::ZERO {
@@ -224,10 +217,7 @@ mod tests {
         // Both moved by the same clamped amount, keeping their spacing.
         assert_eq!(span(&project, a), (0.0, 2.0));
         assert_eq!(span(&project, b), (4.0, 6.0));
-        assert!(matches!(
-            move_events(&mut project, &[a], secs(-1.0), 0),
-            Err(EditError::NothingToDo(_))
-        ));
+        assert!(matches!(move_events(&mut project, &[a], secs(-1.0), 0), Err(EditError::NothingToDo(_))));
     }
 
     #[test]
@@ -283,10 +273,7 @@ mod tests {
         let trimmed = project.event(event).unwrap();
         assert_eq!(span(&project, event), (12.0, 16.0));
         assert_eq!(trimmed.source_offset, secs(2.0));
-        assert_eq!(
-            trim_event_start(&mut project, event, secs(16.0)),
-            Err(EditError::InvalidLength)
-        );
+        assert_eq!(trim_event_start(&mut project, event, secs(16.0)), Err(EditError::InvalidLength));
     }
 
     #[test]
@@ -343,10 +330,7 @@ mod tests {
         assert_eq!(stretched.rate, 2.0);
         assert_eq!(stretched.source_offset, Time::ZERO);
         assert_eq!(stretched.source_span(), secs(10.0));
-        assert!(matches!(
-            stretch_event_start(&mut project, event, secs(19.5)),
-            Err(EditError::InvalidRate(_))
-        ));
+        assert!(matches!(stretch_event_start(&mut project, event, secs(19.5)), Err(EditError::InvalidRate(_))));
     }
 
     #[test]
@@ -354,14 +338,8 @@ mod tests {
         let (mut project, track) = project_with_track();
         let event = add(&mut project, track, 0.0, 10.0);
 
-        assert!(matches!(
-            stretch_event_end(&mut project, event, secs(1.0)),
-            Err(EditError::InvalidRate(_))
-        ));
-        assert!(matches!(
-            stretch_event_end(&mut project, event, secs(100.0)),
-            Err(EditError::InvalidRate(_))
-        ));
+        assert!(matches!(stretch_event_end(&mut project, event, secs(1.0)), Err(EditError::InvalidRate(_))));
+        assert!(matches!(stretch_event_end(&mut project, event, secs(100.0)), Err(EditError::InvalidRate(_))));
         assert_eq!(span(&project, event), (0.0, 10.0));
     }
 
@@ -388,10 +366,7 @@ mod tests {
 
         let event = project.event(event).unwrap();
         assert_eq!((event.fade_in.curve, event.fade_out.curve), (FadeCurve::Smooth, FadeCurve::Smooth));
-        assert!(matches!(
-            set_fade_curves(&mut project, &[], FadeCurve::Fast),
-            Err(EditError::NothingToDo(_))
-        ));
+        assert!(matches!(set_fade_curves(&mut project, &[], FadeCurve::Fast), Err(EditError::NothingToDo(_))));
     }
 
     #[test]

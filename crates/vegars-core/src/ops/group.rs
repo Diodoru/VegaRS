@@ -16,8 +16,7 @@ pub fn group_events(project: &mut Project, ids: &[EventId]) -> EditResult<GroupI
     if let Some(missing) = ids.iter().find(|id| project.event(**id).is_none()) {
         return Err(EditError::EventNotFound(*missing));
     }
-    let previous: HashSet<GroupId> =
-        ids.iter().filter_map(|id| project.event(*id)?.group).collect();
+    let previous: HashSet<GroupId> = ids.iter().filter_map(|id| project.event(*id)?.group).collect();
 
     let group = GroupId(project.alloc_id());
     for id in &unique {
@@ -33,8 +32,7 @@ pub fn ungroup_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> 
     if let Some(missing) = ids.iter().find(|id| project.event(**id).is_none()) {
         return Err(EditError::EventNotFound(*missing));
     }
-    let groups: HashSet<GroupId> =
-        ids.iter().filter_map(|id| project.event(*id)?.group).collect();
+    let groups: HashSet<GroupId> = ids.iter().filter_map(|id| project.event(*id)?.group).collect();
     if groups.is_empty() {
         return Err(EditError::NothingToDo("no selected event is grouped"));
     }
@@ -84,10 +82,7 @@ mod tests {
         let (mut project, track) = project_with_track();
         let a = add(&mut project, track, 0.0, 5.0);
         assert!(matches!(group_events(&mut project, &[a, a]), Err(EditError::NothingToDo(_))));
-        assert_eq!(
-            group_events(&mut project, &[a, EventId(999)]),
-            Err(EditError::EventNotFound(EventId(999)))
-        );
+        assert_eq!(group_events(&mut project, &[a, EventId(999)]), Err(EditError::EventNotFound(EventId(999))));
     }
 
     #[test]

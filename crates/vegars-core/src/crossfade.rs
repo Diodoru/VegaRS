@@ -142,13 +142,7 @@ mod tests {
 
         assert_eq!(
             overlaps,
-            vec![Overlap {
-                kind: OverlapKind::Crossfade,
-                outgoing: a,
-                incoming: b,
-                start: secs(8.0),
-                end: secs(10.0),
-            }]
+            vec![Overlap { kind: OverlapKind::Crossfade, outgoing: a, incoming: b, start: secs(8.0), end: secs(10.0) }]
         );
         assert_eq!(overlaps[0].length(), secs(2.0));
     }

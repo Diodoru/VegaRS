@@ -20,13 +20,8 @@ pub enum FadeCurve {
 }
 
 impl FadeCurve {
-    pub const ALL: [FadeCurve; 5] = [
-        FadeCurve::Linear,
-        FadeCurve::Fast,
-        FadeCurve::Slow,
-        FadeCurve::Smooth,
-        FadeCurve::Sharp,
-    ];
+    pub const ALL: [FadeCurve; 5] =
+        [FadeCurve::Linear, FadeCurve::Fast, FadeCurve::Slow, FadeCurve::Smooth, FadeCurve::Sharp];
 
     /// Gain of a fade-in at progress `x` (clamped to `0..=1`). Every curve is
     /// monotonic with `eval(0) == 0` and `eval(1) == 1`; a fade-out evaluates

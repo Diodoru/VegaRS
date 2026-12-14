@@ -52,10 +52,8 @@ pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditR
         }
         project.expand_groups(selection)
     };
-    let targets: Vec<EventId> = candidates
-        .into_iter()
-        .filter(|id| project.event(*id).is_some_and(|e| e.start < at && at < e.end()))
-        .collect();
+    let targets: Vec<EventId> =
+        candidates.into_iter().filter(|id| project.event(*id).is_some_and(|e| e.start < at && at < e.end())).collect();
     if targets.is_empty() {
         return Err(EditError::NothingToDo("no event to split at the cursor"));
     }
@@ -151,10 +149,7 @@ mod tests {
         let (mut project, track) = project_with_track();
         let event = add(&mut project, track, 10.0, 6.0);
         for at in [10.0, 16.0, 2.0, 30.0] {
-            assert_eq!(
-                split_event(&mut project, event, secs(at)),
-                Err(EditError::SplitOutsideEvent(event))
-            );
+            assert_eq!(split_event(&mut project, event, secs(at)), Err(EditError::SplitOutsideEvent(event)));
         }
         assert_eq!(project.track(track).unwrap().events.len(), 1);
     }
@@ -212,9 +207,6 @@ mod tests {
         let (mut project, track) = project_with_track();
         let event = add(&mut project, track, 0.0, 10.0);
         assert!(matches!(split_at(&mut project, secs(50.0), &[]), Err(EditError::NothingToDo(_))));
-        assert!(matches!(
-            split_at(&mut project, secs(50.0), &[event]),
-            Err(EditError::NothingToDo(_))
-        ));
+        assert!(matches!(split_at(&mut project, secs(50.0), &[event]), Err(EditError::NothingToDo(_))));
     }
 }
