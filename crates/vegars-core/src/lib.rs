@@ -1,5 +1,6 @@
 //! `vegars-core`: the pure data model of VegaRS.
 
+pub mod crossfade;
 pub mod envelope;
 pub mod error;
 pub mod event;
