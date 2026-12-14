@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vegars-core"]
+members = ["crates/vegars-core", "crates/vegars-ui"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,6 +11,9 @@ publish = false
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 thiserror = "2"
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "wayland", "x11"] }
+egui = "0.38"
+egui_dock = "0.23"
 
 [profile.dev]
 opt-level = 1

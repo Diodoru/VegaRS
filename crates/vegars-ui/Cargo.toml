@@ -1,0 +1,12 @@
+[package]
+name = "vegars-ui"
+description = "VegaRS user interface: Vegas-style docked layout, timeline and transport"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vegars-core = { path = "../vegars-core" }
+eframe = { workspace = true }
+egui = { workspace = true }
+egui_dock = { workspace = true }
