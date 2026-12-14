@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use egui::{pos2, PointerButton, Rect, Sense, Ui};
 
-use self::headers::LevelDrag;
+use self::headers::HeaderState;
 use self::hit::hit_test;
 use self::interaction::Interaction;
 use self::layout::Layout;
@@ -26,7 +26,7 @@ const ZOOM_SPEED: f32 = 0.004;
 #[derive(Default)]
 pub struct TimelinePanel {
     interaction: Interaction,
-    level_drag: LevelDrag,
+    headers: HeaderState,
 }
 
 impl TimelinePanel {
@@ -43,7 +43,7 @@ impl TimelinePanel {
 
         let hover = self.handle_pointer(ui, editor, &layout, now);
         self.paint(ui, editor, &layout, now, hover);
-        headers::show(ui, editor, &layout, &mut self.level_drag);
+        headers::show(ui, editor, &layout, &mut self.headers);
         headers::show_corner(ui, editor, &layout);
         show_scrollbar(ui, editor, &layout);
     }

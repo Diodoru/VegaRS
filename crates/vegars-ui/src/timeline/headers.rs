@@ -1,7 +1,7 @@
-//! Track headers: colour, name, mute/solo, level slider, and the buttons to
-//! add and remove tracks.
+//! Track headers: colour, name, mute/solo, level slider, resize grip and the
+//! context menu to insert, duplicate, rename, recolour and delete tracks.
 
-use egui::{pos2, Align, Button, Color32, Rect, RichText, Slider, Stroke, Ui, UiBuilder};
+use egui::{pos2, Align, Button, Color32, Rect, RichText, Sense, Slider, Stroke, Ui, UiBuilder};
 use vegars_core::{Edit, Track, TrackId, TrackKind};
 
 use super::layout::Layout;
@@ -11,10 +11,41 @@ use crate::theme;
 
 const COLOR_STRIP: f32 = 6.0;
 
-/// A level slider being dragged: the track and its level before the drag.
-/// The level changes live while dragging and becomes one undo step on release.
+/// Colours offered by "Couleur de la piste".
+pub const TRACK_COLORS: [[u8; 3]; 10] = [
+    [0x5B, 0x8F, 0xC7],
+    [0x5F, 0xA8, 0x7A],
+    [0xC7, 0x5B, 0x5B],
+    [0xD0, 0x8A, 0x3C],
+    [0xC9, 0xB8, 0x45],
+    [0x8E, 0x6B, 0xC2],
+    [0xC2, 0x6B, 0xA6],
+    [0x4F, 0xB0, 0xB5],
+    [0x8A, 0x8A, 0x8A],
+    [0x6E, 0x7F, 0x4A],
+];
+
+struct Rename {
+    track: TrackId,
+    text: String,
+    focused: bool,
+}
+
+/// Interaction state of the headers that outlives a frame.
 #[derive(Default)]
-pub struct LevelDrag(Option<(TrackId, f32)>);
+pub struct HeaderState {
+    /// A level slider being dragged: the track and its level before the
+    /// drag. The level changes live and becomes one undo step on release.
+    level_drag: Option<(TrackId, f32)>,
+    /// Inline rename in progress.
+    renaming: Option<Rename>,
+}
+
+impl HeaderState {
+    fn start_rename(&mut self, track: &Track) {
+        self.renaming = Some(Rename { track: track.id, text: track.name.clone(), focused: false });
+    }
+}
 
 /// Buttons adding tracks, in the corner above the headers.
 pub fn show_corner(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
@@ -31,7 +62,7 @@ pub fn show_corner(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
     });
 }
 
-pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, level_drag: &mut LevelDrag) {
+pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, state: &mut HeaderState) {
     ui.painter().rect_filled(layout.headers, 0.0, theme::TIMELINE_BG);
     // Cheap: tracks are reference-counted. Lets the loop mutate the editor.
     let tracks = editor.project.tracks.clone();
@@ -48,6 +79,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, level_drag: &mut 
         painter.rect_filled(strip, 0.0, Color32::from_rgb(r, g, b));
         painter.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
 
+        // Declared before the widgets so that they stay on top of it.
+        let background = ui.interact(visible, ui.scope_id().with(("track_header_bg", track.id.0)), Sense::click());
+
         let inner = Rect::from_min_max(
             pos2(strip.right() + 6.0, rect.top() + 4.0),
             pos2(rect.right() - 6.0, rect.bottom() - 4.0),
@@ -55,43 +89,89 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, level_drag: &mut 
         let builder = UiBuilder::new().id_salt(("track_header", track.id.0)).max_rect(inner);
         ui.scope_builder(builder, |ui| {
             ui.set_clip_rect(visible.intersect(inner));
-            header_contents(ui, editor, track, index, level_drag);
+            header_contents(ui, editor, track, index, state);
         });
+        background.context_menu(|ui| header_menu(ui, editor, track, state));
     }
     resize_grips(ui, editor, layout);
 }
 
-/// Dragging the bottom edge of a header changes the height of its track.
-/// Like scrolling and zooming, this is a view setting and not an undoable edit.
-fn resize_grips(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
-    for index in 0..editor.project.tracks.len().min(layout.track_count()) {
-        let grip = layout.resize_grip(&editor.view, index).intersect(layout.headers);
-        if !grip.is_positive() {
-            continue;
-        }
-        let id = editor.project.tracks[index].id;
-        let response = ui.interact(grip, ui.scope_id().with(("track_resize", id.0)), egui::Sense::drag());
-        if response.hovered() || response.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
-            ui.painter().rect_filled(grip, 0.0, theme::ACCENT.gamma_multiply(0.6));
-        }
-        if response.dragged() {
-            if let Ok(track) = editor.project.track_mut(id) {
-                track.set_height(track.height + response.drag_delta().y);
+/// Right-click menu of a track header.
+fn header_menu(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut HeaderState) {
+    if ui.button("Insérer une piste vidéo").clicked() {
+        editor.add_track(TrackKind::Video);
+        ui.close();
+    }
+    if ui.button("Insérer une piste audio").clicked() {
+        editor.add_track(TrackKind::Audio);
+        ui.close();
+    }
+    ui.separator();
+    if ui.button("Dupliquer la piste").clicked() {
+        editor.apply(Edit::DuplicateTrack { track: track.id });
+        ui.close();
+    }
+    if ui.button("Renommer la piste").clicked() {
+        state.start_rename(track);
+        ui.close();
+    }
+    ui.menu_button("Couleur de la piste", |ui| {
+        ui.horizontal(|ui| {
+            for [r, g, b] in TRACK_COLORS {
+                let swatch = Button::new("").fill(Color32::from_rgb(r, g, b)).min_size(egui::vec2(18.0, 18.0));
+                if ui.add(swatch).clicked() {
+                    editor.apply(Edit::SetTrackColor { track: track.id, color: [r, g, b] });
+                    ui.close();
+                }
             }
+        });
+    });
+    ui.separator();
+    if ui.button("Supprimer la piste").clicked() {
+        editor.remove_track(track.id);
+        ui.close();
+    }
+}
+
+/// The track name: a label, or a text field while it is being renamed.
+fn name_field(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut HeaderState) {
+    let Some(rename) = state.renaming.as_mut().filter(|rename| rename.track == track.id) else {
+        let label = egui::Label::new(RichText::new(&track.name).strong()).sense(Sense::click()).truncate();
+        let response = ui.add(label).on_hover_text("Double-clic pour renommer");
+        if response.double_clicked() {
+            state.start_rename(track);
+        }
+        response.context_menu(|ui| header_menu(ui, editor, track, state));
+        return;
+    };
+
+    let response = ui.add(egui::TextEdit::singleline(&mut rename.text).desired_width(118.0));
+    if !rename.focused {
+        response.request_focus();
+        rename.focused = true;
+        return;
+    }
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.renaming = None;
+    } else if response.lost_focus() {
+        // Enter, or a click elsewhere, validates the new name.
+        let name = rename.text.trim().to_owned();
+        state.renaming = None;
+        if !name.is_empty() && name != track.name {
+            editor.apply(Edit::RenameTrack { track: track.id, name });
         }
     }
 }
 
-fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize, level_drag: &mut LevelDrag) {
+fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize, state: &mut HeaderState) {
     ui.spacing_mut().item_spacing = egui::vec2(4.0, 3.0);
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("{}", index + 1)).color(theme::TEXT_DIM).monospace());
-        ui.label(RichText::new(&track.name).strong());
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if icon_button(ui, Icon::Close, egui::vec2(18.0, 16.0)).on_hover_text("Supprimer la piste").clicked() {
                 editor.remove_track(track.id);
             }
+            ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| name_field(ui, editor, track, state));
         });
     });
 
@@ -115,10 +195,10 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
     ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(40.0);
     let response = ui.add(Slider::new(&mut level, range).show_value(false)).on_hover_text(hint);
     if response.drag_started() {
-        level_drag.0 = Some((track.id, track.level));
+        state.level_drag = Some((track.id, track.level));
     }
     if response.changed() {
-        match level_drag.0 {
+        match state.level_drag {
             // Live feedback during the drag, outside the undo history.
             Some((dragged, _)) if dragged == track.id => {
                 if let Ok(track) = editor.project.track_mut(track.id) {
@@ -131,7 +211,7 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
         }
     }
     if response.drag_stopped() {
-        if let Some((dragged, original)) = level_drag.0.take() {
+        if let Some((dragged, original)) = state.level_drag.take() {
             // Rewind the live changes, then record the whole drag as one edit.
             let released = editor.project.track(dragged).map(|track| track.level);
             if let (Some(released), Ok(track)) = (released, editor.project.track_mut(dragged)) {
@@ -144,12 +224,39 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
     }
 }
 
+/// Dragging the bottom edge of a header changes the height of its track.
+/// Like scrolling and zooming, this is a view setting and not an undoable edit.
+fn resize_grips(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
+    for index in 0..editor.project.tracks.len().min(layout.track_count()) {
+        let grip = layout.resize_grip(&editor.view, index).intersect(layout.headers);
+        if !grip.is_positive() {
+            continue;
+        }
+        let id = editor.project.tracks[index].id;
+        let response = ui.interact(grip, ui.scope_id().with(("track_resize", id.0)), Sense::drag());
+        if response.hovered() || response.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+            ui.painter().rect_filled(grip, 0.0, theme::ACCENT.gamma_multiply(0.6));
+        }
+        if response.dragged() {
+            if let Ok(track) = editor.project.track_mut(id) {
+                track.set_height(track.height + response.drag_delta().y);
+            }
+        }
+    }
+}
+
 /// Level read-out: percentage for video opacity, decibels for audio volume.
 pub fn level_text(track: &Track) -> String {
-    match track.kind {
-        TrackKind::Video => format!("{:.0} %", track.level * 100.0),
-        TrackKind::Audio if track.level <= 0.0 => "-inf dB".to_owned(),
-        TrackKind::Audio => format!("{:+.1} dB", 20.0 * track.level.log10()),
+    format_level(track.kind, track.level)
+}
+
+/// A level as text: percentage for video opacity, decibels for audio volume.
+pub fn format_level(kind: TrackKind, level: f32) -> String {
+    match kind {
+        TrackKind::Video => format!("{:.0} %", level * 100.0),
+        TrackKind::Audio if level <= 0.0 => "-inf dB".to_owned(),
+        TrackKind::Audio => format!("{:+.1} dB", 20.0 * level.log10()),
     }
 }
 
@@ -169,5 +276,12 @@ mod tests {
         assert_eq!(level_text(&audio), "-6.0 dB");
         audio.level = 0.0;
         assert_eq!(level_text(&audio), "-inf dB");
+    }
+
+    #[test]
+    fn track_colours_are_distinct() {
+        for (index, a) in TRACK_COLORS.iter().enumerate() {
+            assert!(!TRACK_COLORS[index + 1..].contains(a));
+        }
     }
 }

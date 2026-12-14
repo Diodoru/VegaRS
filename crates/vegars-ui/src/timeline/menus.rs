@@ -1,0 +1,96 @@
+//! Right-click menus of the time area: on an event, or on an empty spot.
+
+use std::time::Instant;
+
+use egui::{Button, Ui};
+use vegars_core::{Edit, EventId, FadeCurve, Time};
+
+use crate::editor::Editor;
+use crate::shortcuts::{self, Action};
+
+/// What was under the pointer when the context menu was opened.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ContextTarget {
+    Event(EventId),
+    /// An empty spot: the track under the pointer, if any, and the time.
+    Lane { track_index: Option<usize>, time: Time },
+}
+
+/// Fade curves offered by the event menu, with their French names.
+pub const CURVE_CHOICES: [(FadeCurve, &str); 5] = [
+    (FadeCurve::Linear, "Linéaire"),
+    (FadeCurve::Smooth, "Douce"),
+    (FadeCurve::Fast, "Rapide"),
+    (FadeCurve::Slow, "Lente"),
+    (FadeCurve::Sharp, "Nette"),
+];
+
+pub fn show(ui: &mut Ui, editor: &mut Editor, target: ContextTarget, now: Instant) {
+    match target {
+        ContextTarget::Event(_) => event_menu(ui, editor, now),
+        ContextTarget::Lane { track_index, time } => lane_menu(ui, editor, track_index, time),
+    }
+}
+
+/// A menu entry with its keyboard shortcut on the right.
+fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
+    let clicked = ui.add(Button::new(text).shortcut_text(shortcut)).clicked();
+    if clicked {
+        ui.close();
+    }
+    clicked
+}
+
+/// Menu of an event. It acts on the selection, which contains the event
+/// that was right-clicked.
+fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
+    if entry(ui, "Couper au curseur", "S") {
+        shortcuts::run(editor, Action::Split, now);
+    }
+    if entry(ui, "Supprimer", "Suppr") {
+        editor.delete_selection();
+    }
+    ui.separator();
+    if entry(ui, "Grouper", "G") {
+        editor.group_selection();
+    }
+    if entry(ui, "Dégrouper", "U") {
+        editor.ungroup_selection();
+    }
+    ui.separator();
+    if entry(ui, "Inverser le sens de lecture", "") {
+        editor.apply(Edit::ReverseEvents { ids: editor.selection().to_vec() });
+    }
+    if entry(ui, "Réinitialiser la vitesse (1.0x)", "") {
+        editor.apply(Edit::ResetRate { ids: editor.selection().to_vec() });
+    }
+    ui.menu_button("Courbe de fondu", |ui| {
+        for (curve, name) in CURVE_CHOICES {
+            if entry(ui, name, "") {
+                editor.apply(Edit::SetFadeCurves { ids: editor.selection().to_vec(), curve });
+            }
+        }
+    });
+}
+
+/// Menu of an empty spot of the timeline.
+fn lane_menu(ui: &mut Ui, editor: &mut Editor, _track_index: Option<usize>, time: Time) {
+    if entry(ui, "Insérer un marqueur ici", "M") {
+        editor.apply(Edit::AddMarker { time, label: String::new() });
+    }
+    if entry(ui, "Tout sélectionner", "Ctrl+A") {
+        editor.select_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_fade_curve_is_offered_once() {
+        for curve in FadeCurve::ALL {
+            assert_eq!(CURVE_CHOICES.iter().filter(|(choice, _)| *choice == curve).count(), 1);
+        }
+    }
+}
