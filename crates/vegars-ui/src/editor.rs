@@ -29,6 +29,8 @@ pub struct Editor {
     clock: PlaybackClock,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
+    /// Loop playback over the time selection (`Q`).
+    pub loop_playback: bool,
     /// Show the level envelopes on the events (`V`).
     pub show_envelopes: bool,
     pub view: TimelineView,
@@ -56,6 +58,7 @@ impl Editor {
             time_selection: None,
             clock: PlaybackClock::default(),
             snapping: true,
+            loop_playback: false,
             show_envelopes: true,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
@@ -181,6 +184,12 @@ impl Editor {
     pub fn toggle_snapping(&mut self) {
         self.snapping = !self.snapping;
         self.status = on_off("Aimantation", self.snapping);
+    }
+
+    /// `Q`.
+    pub fn toggle_loop(&mut self) {
+        self.loop_playback = !self.loop_playback;
+        self.status = on_off("Lecture en boucle", self.loop_playback);
     }
 
     /// `V`.
@@ -346,6 +355,18 @@ impl Editor {
         };
         let end = self.project.duration();
         let rate = self.clock.rate();
+        if let Some((loop_start, loop_end)) = self.time_selection.filter(|_| self.loop_playback) {
+            // Wrap around only when playback entered the selection: starting
+            // after it (or before it in reverse) plays on normally.
+            if rate > 0.0 && origin < loop_end && position >= loop_end {
+                self.clock.start(now, loop_start, rate);
+                return;
+            }
+            if rate < 0.0 && origin > loop_start && position <= loop_start {
+                self.clock.start(now, loop_end, rate);
+                return;
+            }
+        }
         if rate < 0.0 && position <= Time::ZERO {
             self.clock.stop(now);
             self.cursor = Time::ZERO;
@@ -624,6 +645,48 @@ mod tests {
         editor.tick(after(t0, 5.0));
         assert!(!editor.is_playing());
         assert_eq!(editor.cursor, Time::ZERO);
+    }
+
+    #[test]
+    fn loop_playback_wraps_around_the_time_selection() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.time_selection = Some((secs(2.0), secs(4.0)));
+        editor.toggle_loop();
+        editor.cursor = secs(3.0);
+
+        editor.toggle_play_return(t0);
+        editor.tick(after(t0, 0.5));
+        assert_eq!(editor.playhead(after(t0, 0.5)), secs(3.5));
+        // Reaching the end of the selection jumps back to its start.
+        editor.tick(after(t0, 1.0));
+        assert!(editor.is_playing());
+        assert_eq!(editor.playhead(after(t0, 1.5)), secs(2.5));
+
+        // In reverse the loop wraps the other way.
+        editor.shuttle(after(t0, 1.5), Direction::Reverse);
+        editor.tick(after(t0, 2.0));
+        assert_eq!(editor.playhead(after(t0, 2.5)), secs(3.5));
+
+        // With the loop off, playback runs through the selection.
+        editor.toggle_loop();
+        editor.shuttle(after(t0, 2.5), Direction::Forward);
+        editor.tick(after(t0, 4.0));
+        assert_eq!(editor.playhead(after(t0, 4.0)), secs(5.0));
+    }
+
+    #[test]
+    fn playback_started_after_the_loop_is_not_captured() {
+        let (mut editor, _) = editor_with_clip();
+        let t0 = Instant::now();
+        editor.time_selection = Some((secs(2.0), secs(4.0)));
+        editor.toggle_loop();
+        editor.cursor = secs(6.0);
+
+        editor.toggle_play_return(t0);
+        editor.tick(after(t0, 1.0));
+
+        assert_eq!(editor.playhead(after(t0, 1.0)), secs(7.0));
     }
 
     #[test]

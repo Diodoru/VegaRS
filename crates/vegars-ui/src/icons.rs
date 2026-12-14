@@ -16,6 +16,20 @@ pub enum Icon {
     FastForward,
     Close,
     Up,
+    Loop,
+}
+
+/// A two-state button showing `icon`, highlighted while `selected`.
+pub fn icon_toggle(ui: &mut Ui, icon: Icon, size: Vec2, selected: bool) -> Response {
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let visuals = ui.style().interact(&response);
+        let fill = if selected { theme::ACCENT } else { visuals.weak_bg_fill };
+        let color = if selected { Color32::WHITE } else { visuals.fg_stroke.color };
+        ui.painter().rect_filled(rect, 3.0, fill);
+        paint(ui.painter(), rect, icon, color);
+    }
+    response
 }
 
 /// A button showing `icon`. Honours the enabled state of `ui`.
@@ -72,6 +86,12 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([at(-0.7, 0.7), at(0.7, -0.7)], stroke);
         }
         Icon::Up => triangle([at(-1.0, 0.7), at(0.0, -0.8), at(1.0, 0.7)]),
+        Icon::Loop => {
+            // A rounded track with an arrow head: "go round".
+            let track = Rect::from_two_pos(at(-1.0, -0.6), at(1.0, 0.7));
+            painter.rect_stroke(track, half * 0.6, Stroke::new(1.6, color), egui::StrokeKind::Middle);
+            triangle([at(-0.1, -1.15), at(0.6, -0.6), at(-0.1, -0.05)]);
+        }
     }
 }
 
