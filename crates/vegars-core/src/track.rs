@@ -1,0 +1,110 @@
+//! Tracks: ordered containers of events.
+
+use serde::{Deserialize, Serialize};
+
+use crate::envelope::{Envelope, EnvelopeKind};
+use crate::event::Event;
+use crate::ids::{EventId, TrackId};
+use crate::time::Time;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum TrackKind {
+    Video,
+    Audio,
+}
+
+impl TrackKind {
+    /// Default header colour (soft blue for video, soft green for audio).
+    pub fn default_color(self) -> [u8; 3] {
+        match self {
+            TrackKind::Video => [0x5B, 0x8F, 0xC7],
+            TrackKind::Audio => [0x5F, 0xA8, 0x7A],
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Track {
+    pub id: TrackId,
+    pub kind: TrackKind,
+    pub name: String,
+    pub color: [u8; 3],
+    pub mute: bool,
+    pub solo: bool,
+    /// Track level: composite opacity for video, linear volume for audio.
+    pub level: f32,
+    /// Stereo pan for audio tracks (-1.0 = left, 1.0 = right).
+    pub pan: f32,
+    /// Events sorted by start time. Use [`Track::insert_event`] and
+    /// [`Track::sort_events`] to preserve the ordering.
+    pub events: Vec<Event>,
+    pub envelopes: Vec<Envelope>,
+}
+
+impl Track {
+    pub fn new(id: TrackId, kind: TrackKind, name: impl Into<String>) -> Self {
+        Self {
+            id,
+            kind,
+            name: name.into(),
+            color: kind.default_color(),
+            mute: false,
+            solo: false,
+            level: 1.0,
+            pan: 0.0,
+            events: Vec::new(),
+            envelopes: Vec::new(),
+        }
+    }
+
+    pub fn event(&self, id: EventId) -> Option<&Event> {
+        self.events.iter().find(|e| e.id == id)
+    }
+
+    pub fn event_mut(&mut self, id: EventId) -> Option<&mut Event> {
+        self.events.iter_mut().find(|e| e.id == id)
+    }
+
+    /// Events under `time`, in start order.
+    pub fn events_at(&self, time: Time) -> impl Iterator<Item = &Event> {
+        self.events.iter().filter(move |e| e.contains(time))
+    }
+
+    /// Insert an event at its sorted position.
+    pub fn insert_event(&mut self, event: Event) {
+        let key = (event.start, event.id);
+        let index = self.events.partition_point(|e| (e.start, e.id) < key);
+        self.events.insert(index, event);
+    }
+
+    pub fn remove_event(&mut self, id: EventId) -> Option<Event> {
+        let index = self.events.iter().position(|e| e.id == id)?;
+        Some(self.events.remove(index))
+    }
+
+    /// Restore the start ordering after event positions were changed.
+    pub fn sort_events(&mut self) {
+        self.events.sort_by_key(|e| (e.start, e.id));
+    }
+
+    /// End of the last event, or zero for an empty track.
+    pub fn end(&self) -> Time {
+        self.events.iter().map(Event::end).max().unwrap_or(Time::ZERO)
+    }
+
+    pub fn envelope(&self, kind: EnvelopeKind) -> Option<&Envelope> {
+        self.envelopes.iter().find(|e| e.kind == kind)
+    }
+
+    /// The envelope of the given kind, created empty if missing.
+    pub fn envelope_mut(&mut self, kind: EnvelopeKind) -> &mut Envelope {
+        let index = match self.envelopes.iter().position(|e| e.kind == kind) {
+            Some(index) => index,
+            None => {
+                self.envelopes.push(Envelope::new(kind));
+                self.envelopes.len() - 1
+            }
+        };
+        &mut self.envelopes[index]
+    }
+}

@@ -1,0 +1,144 @@
+//! Events: the clips placed on a track ("events" in Vegas terminology).
+
+use serde::{Deserialize, Serialize};
+
+use crate::fade::Fade;
+use crate::ids::{EventId, GroupId, MediaId};
+use crate::time::Time;
+
+/// Slowest and fastest playback rates reachable by time-stretching.
+pub const MIN_RATE: f64 = 0.25;
+pub const MAX_RATE: f64 = 4.0;
+
+/// What is needed to create an event.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventSpec {
+    pub name: String,
+    /// Source media; `None` for generated/placeholder events.
+    pub media: Option<MediaId>,
+    pub start: Time,
+    pub length: Time,
+    /// Position in the source media shown at the event start.
+    pub source_offset: Time,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Event {
+    pub id: EventId,
+    pub name: String,
+    pub media: Option<MediaId>,
+    /// Timeline position of the event start.
+    pub start: Time,
+    /// Timeline duration (always > 0).
+    pub length: Time,
+    /// Position in the source media shown at the event start.
+    pub source_offset: Time,
+    /// Playback rate: source seconds consumed per timeline second.
+    pub rate: f64,
+    pub fade_in: Fade,
+    pub fade_out: Fade,
+    /// Event level: opacity for video, linear gain for audio.
+    pub gain: f32,
+    pub group: Option<GroupId>,
+}
+
+impl Event {
+    pub fn new(id: EventId, spec: EventSpec) -> Self {
+        Self {
+            id,
+            name: spec.name,
+            media: spec.media,
+            start: spec.start,
+            length: spec.length,
+            source_offset: spec.source_offset,
+            rate: 1.0,
+            fade_in: Fade::default(),
+            fade_out: Fade::default(),
+            gain: 1.0,
+            group: None,
+        }
+    }
+
+    /// Exclusive end position on the timeline.
+    pub fn end(&self) -> Time {
+        self.start + self.length
+    }
+
+    /// Whether `time` falls inside the event (`start <= time < end`).
+    pub fn contains(&self, time: Time) -> bool {
+        self.start <= time && time < self.end()
+    }
+
+    /// Source media position displayed at timeline position `time`.
+    pub fn source_time_at(&self, time: Time) -> Time {
+        self.source_offset + (time - self.start).scale(self.rate)
+    }
+
+    /// Duration of source media covered by the event.
+    pub fn source_span(&self) -> Time {
+        self.length.scale(self.rate)
+    }
+
+    /// Gain contributed by the event's own fade handles at `time`
+    /// (crossfades are handled separately, see [`crate::crossfade`]).
+    pub fn fade_gain_at(&self, time: Time) -> f32 {
+        if !self.contains(time) {
+            return 0.0;
+        }
+        self.fade_in.gain(time - self.start) * self.fade_out.gain(self.end() - time)
+    }
+
+    /// Keep both fades inside the event after a length change.
+    pub(crate) fn clamp_fades(&mut self) {
+        self.fade_in.length = self.fade_in.length.clamp(Time::ZERO, self.length);
+        let room = self.length - self.fade_in.length;
+        self.fade_out.length = self.fade_out.length.clamp(Time::ZERO, room);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(start: i64, length: i64) -> Event {
+        Event::new(
+            EventId(1),
+            EventSpec {
+                name: "clip".into(),
+                media: None,
+                start: Time::from_secs(start),
+                length: Time::from_secs(length),
+                source_offset: Time::from_secs(3),
+            },
+        )
+    }
+
+    #[test]
+    fn bounds_are_half_open() {
+        let e = event(10, 5);
+        assert_eq!(e.end(), Time::from_secs(15));
+        assert!(e.contains(Time::from_secs(10)));
+        assert!(!e.contains(Time::from_secs(15)));
+    }
+
+    #[test]
+    fn source_mapping_honours_rate() {
+        let mut e = event(10, 5);
+        assert_eq!(e.source_time_at(Time::from_secs(12)), Time::from_secs(5));
+        e.rate = 2.0;
+        assert_eq!(e.source_time_at(Time::from_secs(12)), Time::from_secs(7));
+        assert_eq!(e.source_span(), Time::from_secs(10));
+    }
+
+    #[test]
+    fn fade_handles_shape_the_gain() {
+        let mut e = event(0, 10);
+        e.fade_in.length = Time::from_secs(2);
+        e.fade_out.length = Time::from_secs(4);
+        assert_eq!(e.fade_gain_at(Time::ZERO), 0.0);
+        assert!((e.fade_gain_at(Time::from_secs(1)) - 0.5).abs() < 1e-6);
+        assert_eq!(e.fade_gain_at(Time::from_secs(5)), 1.0);
+        assert!((e.fade_gain_at(Time::from_secs(8)) - 0.5).abs() < 1e-6);
+        assert_eq!(e.fade_gain_at(Time::from_secs(10)), 0.0);
+    }
+}
