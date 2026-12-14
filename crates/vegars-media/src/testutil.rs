@@ -1,0 +1,74 @@
+//! Helpers for the tests of this crate: synthetic media files.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// A unique path in the temporary directory.
+pub fn temp_path(name: &str) -> PathBuf {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!("vegars-media-{}-{unique}-{name}", std::process::id()))
+}
+
+/// Interleaved 16-bit sine wave at half scale.
+pub fn sine(sample_rate: u32, channels: u16, seconds: f64, frequency: f64) -> Vec<i16> {
+    let frames = (f64::from(sample_rate) * seconds).round() as usize;
+    let mut samples = Vec::with_capacity(frames * usize::from(channels));
+    for frame in 0..frames {
+        let phase = frame as f64 * frequency * std::f64::consts::TAU / f64::from(sample_rate);
+        let value = (phase.sin() * 16_384.0).round() as i16;
+        samples.extend(std::iter::repeat(value).take(usize::from(channels)));
+    }
+    samples
+}
+
+/// Write interleaved 16-bit PCM samples as a WAV file.
+pub fn write_wav(path: &Path, sample_rate: u32, channels: u16, samples: &[i16]) {
+    let data_len = (samples.len() * 2) as u32;
+    let block_align = channels * 2;
+    let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
+    bytes.extend_from_slice(b"RIFF");
+    bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+    bytes.extend_from_slice(b"WAVEfmt ");
+    bytes.extend_from_slice(&16u32.to_le_bytes());
+    bytes.extend_from_slice(&1u16.to_le_bytes());
+    bytes.extend_from_slice(&channels.to_le_bytes());
+    bytes.extend_from_slice(&sample_rate.to_le_bytes());
+    bytes.extend_from_slice(&(sample_rate * u32::from(block_align)).to_le_bytes());
+    bytes.extend_from_slice(&block_align.to_le_bytes());
+    bytes.extend_from_slice(&16u16.to_le_bytes());
+    bytes.extend_from_slice(b"data");
+    bytes.extend_from_slice(&data_len.to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
+    }
+    std::fs::write(path, bytes).expect("temporary directory is writable");
+}
+
+/// Path of the `ffmpeg` executable, if one can be found.
+fn ffmpeg_executable() -> Option<PathBuf> {
+    let name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let from_dir = std::env::var_os("FFMPEG_DIR").map(|dir| PathBuf::from(dir).join("bin").join(name));
+    let from_path = std::env::var_os("PATH")
+        .map(|paths| std::env::split_paths(&paths).map(|dir| dir.join(name)).collect::<Vec<_>>())
+        .unwrap_or_default();
+    from_dir.into_iter().chain(from_path).find(|candidate| candidate.is_file())
+}
+
+/// Encode a small H.264 + AAC test file (320x180, 25 fps, 48 kHz stereo
+/// 440 Hz tone) with the `ffmpeg` executable. `None` if it is not installed.
+pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {
+    let path = temp_path(name);
+    let duration = format!("{seconds}");
+    let status = Command::new(ffmpeg_executable()?)
+        .args(["-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=size=320x180:rate=25"])
+        .args(["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000"])
+        .args(["-t", &duration, "-ac", "2", "-pix_fmt", "yuv420p"])
+        .args(["-c:v", "libx264", "-c:a", "aac"])
+        .arg(&path)
+        .status()
+        .ok()?;
+    status.success().then_some(path)
+}

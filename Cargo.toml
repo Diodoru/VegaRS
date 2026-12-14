@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vegars-core", "crates/vegars-ui", "crates/vegars"]
+members = ["crates/vegars-core", "crates/vegars-media", "crates/vegars-ui", "crates/vegars"]
 
 [workspace.package]
 version = "0.1.0"
@@ -14,6 +14,10 @@ thiserror = "2"
 eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "accesskit", "clipboard", "wayland", "x11"] }
 egui = "0.38"
 egui_dock = "0.23"
+ffmpeg-next = "9.1"
+cpal = "0.18"
+rtrb = "0.4"
+crossbeam-channel = "0.5"
 
 [profile.dev]
 opt-level = 1
