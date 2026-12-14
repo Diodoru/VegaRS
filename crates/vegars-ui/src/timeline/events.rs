@@ -2,7 +2,7 @@
 //! waveforms, fade handles and automatic crossfades.
 
 use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
-use vegars_core::{Event, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
+use vegars_core::{Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
 
 use super::envelope::{self, TITLE_HEIGHT};
 use super::hit::{draw_order, Hit, Zone};
@@ -78,15 +78,34 @@ fn paint_event(
     selected: bool,
     hovered: Option<Zone>,
 ) {
-    let base = event_color(track);
+    let base = match event.content {
+        EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
+        EventContent::Adjustment => theme::ADJUSTMENT,
+        _ => event_color(track),
+    };
     let visible = rect.intersect(layout.tracks);
     let painter = painter.with_clip_rect(visible);
     painter.rect_filled(rect, 3.0, theme::shade(base, 0.55));
 
     let content = Rect::from_min_max(pos2(rect.left(), rect.top() + TITLE_HEIGHT), rect.max);
-    match track.kind {
-        TrackKind::Video => paint_thumbnails(&painter, layout, view, event, content, visible),
-        TrackKind::Audio => paint_waveform(&painter, layout, view, event, content, visible, base),
+    match (&event.content, track.kind) {
+        (EventContent::Adjustment, _) => paint_hatching(&painter, content.intersect(visible), base),
+        (EventContent::SolidColor { color: [r, g, b, a] }, _) => {
+            painter.rect_filled(content.shrink(2.0), 2.0, Color32::from_rgba_unmultiplied(*r, *g, *b, *a));
+        }
+        (EventContent::Text { text, color: [r, g, b, _], .. }, _) => {
+            painter.with_clip_rect(content.intersect(visible)).text(
+                pos2(content.left().max(visible.left()) + 6.0, content.center().y),
+                Align2::LEFT_CENTER,
+                text,
+                FontId::proportional((content.height() * 0.45).clamp(9.0, 22.0)),
+                Color32::from_rgb(*r, *g, *b),
+            );
+        }
+        (EventContent::Media, TrackKind::Video) => paint_thumbnails(&painter, layout, view, event, content, visible),
+        (EventContent::Media, TrackKind::Audio) => {
+            paint_waveform(&painter, layout, view, event, content, visible, base)
+        }
     }
 
     let title = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + TITLE_HEIGHT));
@@ -118,6 +137,21 @@ fn paint_event(
         Some(Zone::FadeIn) => paint_handle(&painter, layout, view, rect, event.start + event.fade_in.length, true),
         Some(Zone::FadeOut) => paint_handle(&painter, layout, view, rect, event.end() - event.fade_out.length, false),
         _ => {}
+    }
+}
+
+/// Diagonal hatching that sets adjustment events apart from media.
+fn paint_hatching(painter: &Painter, area: Rect, color: Color32) {
+    if !area.is_positive() {
+        return;
+    }
+    const SPACING: f32 = 9.0;
+    let painter = painter.with_clip_rect(area);
+    let stroke = Stroke::new(1.0, theme::shade(color, 1.25));
+    let mut x = area.left() - area.height();
+    while x < area.right() {
+        painter.line_segment([pos2(x, area.bottom()), pos2(x + area.height(), area.top())], stroke);
+        x += SPACING;
     }
 }
 

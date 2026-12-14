@@ -23,6 +23,8 @@ pub const CURSOR: Color32 = Color32::from_rgb(0xF2, 0xF2, 0xF2);
 pub const PLAYHEAD: Color32 = Color32::from_rgb(0xFF, 0xD2, 0x4A);
 pub const MARKER: Color32 = Color32::from_rgb(0xE8, 0x8A, 0x2E);
 pub const REGION: Color32 = Color32::from_rgb(0x3F, 0xB5, 0x78);
+/// Adjustment events.
+pub const ADJUSTMENT: Color32 = Color32::from_rgb(0x8E, 0x6B, 0xC2);
 /// Level envelope line and keyframes.
 pub const ENVELOPE: Color32 = Color32::from_rgb(0x8F, 0xD3, 0xFF);
 pub const SNAP: Color32 = Color32::from_rgb(0xFF, 0xE0, 0x66);

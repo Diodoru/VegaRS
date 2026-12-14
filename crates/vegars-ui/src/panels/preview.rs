@@ -8,7 +8,7 @@
 use std::time::Instant;
 
 use egui::{pos2, vec2, Align, Align2, Color32, FontId, Rect, RichText, Ui, UiBuilder};
-use vegars_core::{event_gain_at, Project, Time, TrackKind};
+use vegars_core::{event_gain_at, EventContent, Project, Time, TrackKind};
 
 use crate::editor::{active_tracks, Editor};
 use crate::icons::{self, icon_button, Icon};
@@ -18,6 +18,18 @@ use crate::transport::Direction;
 
 const CONTROLS_HEIGHT: f32 = 38.0;
 
+/// A title to draw over the composite.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TextOverlay {
+    pub text: String,
+    /// Text height as a fraction of the frame height.
+    pub size: f32,
+    pub color: [u8; 4],
+    /// Centre of the text, from `[0, 0]` (top left) to `[1, 1]`.
+    pub position: [f32; 2],
+    pub opacity: f32,
+}
+
 /// What the placeholder monitor shows at one instant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Composite {
@@ -25,37 +37,74 @@ pub struct Composite {
     pub color: [f32; 3],
     /// Names of the contributing events, top track first.
     pub names: Vec<String>,
+    /// Titles, bottom track first.
+    pub texts: Vec<TextOverlay>,
 }
 
 /// Composite the video tracks at `time`, from the bottom track up.
+///
+/// Media and solid colour events are graded by their own effects. An
+/// adjustment event grades everything composited below it. Titles are
+/// returned separately to be drawn on top.
 pub fn composite(project: &Project, time: Time) -> Composite {
     let mut color = [0.0_f32; 3];
     let mut names = Vec::new();
+    let mut texts = Vec::new();
     let tracks: Vec<_> = active_tracks(project, TrackKind::Video).collect();
     for track in tracks.into_iter().rev() {
+        let track_level = track.level.clamp(0.0, 1.0);
         // Events of one track add up (a crossfade is a weighted sum)...
         let (mut layer, mut alpha) = ([0.0_f32; 3], 0.0_f32);
         for event in track.events_at(time) {
-            let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
+            let mut gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
             if gain <= 0.0 {
                 continue;
             }
-            let picture = placeholder::picture_color(placeholder::content_seed(event));
-            for (channel, value) in layer.iter_mut().zip([picture.r(), picture.g(), picture.b()]) {
-                *channel += f32::from(value) / 255.0 * gain;
+            names.insert(0, event.name.clone());
+            let picture = match &event.content {
+                EventContent::Adjustment => {
+                    let amount = (gain * track_level).min(1.0);
+                    let graded = event.fx.grade(color);
+                    for (below, graded) in color.iter_mut().zip(graded) {
+                        *below += (graded - *below) * amount;
+                    }
+                    continue;
+                }
+                EventContent::Text { text, size, color, position } => {
+                    let opacity = (gain * track_level).min(1.0);
+                    texts.push(TextOverlay {
+                        text: text.clone(),
+                        size: *size,
+                        color: *color,
+                        position: *position,
+                        opacity,
+                    });
+                    continue;
+                }
+                EventContent::SolidColor { color: [r, g, b, a] } => {
+                    gain *= f32::from(*a) / 255.0;
+                    [*r, *g, *b]
+                }
+                EventContent::Media => {
+                    let picture = placeholder::picture_color(placeholder::content_seed(event));
+                    [picture.r(), picture.g(), picture.b()]
+                }
+            };
+            let graded = event.fx.grade(picture.map(|channel| f32::from(channel) / 255.0));
+            for (channel, value) in layer.iter_mut().zip(graded) {
+                *channel += value * gain;
             }
             alpha += gain;
-            names.insert(0, event.name.clone());
         }
         // ...and the track is then laid over the tracks below it.
-        let coverage = alpha.min(1.0) * track.level.clamp(0.0, 1.0);
+        let coverage = alpha.min(1.0) * track_level;
         if alpha > 0.0 {
             for (below, layer) in color.iter_mut().zip(layer) {
-                *below = *below * (1.0 - coverage) + (layer / alpha.max(1.0)) * track.level.clamp(0.0, 1.0);
+                *below = *below * (1.0 - coverage) + (layer / alpha.max(1.0)) * track_level;
             }
         }
     }
-    Composite { color: color.map(|channel| channel.clamp(0.0, 1.0)), names }
+    Composite { color: color.map(|channel| channel.clamp(0.0, 1.0)), names, texts }
 }
 
 pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
@@ -96,8 +145,26 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant) {
     painter.rect_filled(frame, 0.0, Color32::from_rgb(r, g, b));
     painter.rect_stroke(frame, 0.0, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Outside);
 
+    let clipped = painter.with_clip_rect(frame);
+    for title in &composite.texts {
+        let [r, g, b, a] = title.color;
+        let alpha = (f32::from(a) * title.opacity).round() as u8;
+        clipped.text(
+            frame.min + vec2(frame.width() * title.position[0], frame.height() * title.position[1]),
+            Align2::CENTER_CENTER,
+            &title.text,
+            FontId::proportional((frame.height() * title.size).max(4.0)),
+            Color32::from_rgba_unmultiplied(r, g, b, alpha),
+        );
+    }
     let text = if composite.names.is_empty() { "—".to_owned() } else { composite.names.join("  +  ") };
-    painter.text(frame.center(), Align2::CENTER_CENTER, text, FontId::proportional(16.0), Color32::WHITE);
+    painter.text(
+        frame.center_top() + vec2(0.0, 6.0),
+        Align2::CENTER_TOP,
+        text,
+        FontId::proportional(11.0),
+        Color32::from_white_alpha(170),
+    );
     painter.text(
         frame.left_bottom() + vec2(6.0, -6.0),
         Align2::LEFT_BOTTOM,
@@ -180,7 +247,7 @@ mod tests {
         let mut project = Project::new("test");
         project.add_track(TrackKind::Video, "V");
         add(&mut project, 0, "a", 5.0, 5.0);
-        assert_eq!(composite(&project, secs(1.0)), Composite { color: [0.0; 3], names: vec![] });
+        assert_eq!(composite(&project, secs(1.0)), Composite { color: [0.0; 3], names: vec![], texts: vec![] });
     }
 
     #[test]
@@ -197,6 +264,32 @@ mod tests {
         let expected = [0, 1, 2].map(|i| (a[i] + b[i]) / 2.0);
         assert!(close(middle.color, expected));
         assert_eq!(middle.names.len(), 2);
+    }
+
+    #[test]
+    fn generated_media_and_adjustment_events_take_part_in_the_composite() {
+        use vegars_core::{ops, VideoFx};
+        let mut project = Project::new("test");
+        let upper = project.add_track(TrackKind::Video, "V1");
+        let lower = project.add_track(TrackKind::Video, "V2");
+        let red = EventContent::SolidColor { color: [255, 0, 0, 255] };
+        ops::insert_generated(&mut project, lower, "rouge", secs(0.0), secs(10.0), red).unwrap();
+        assert!(close(composite(&project, secs(1.0)).color, [1.0, 0.0, 0.0]));
+
+        // An adjustment event above desaturates what is below it, for its duration only.
+        let adjustment =
+            ops::insert_generated(&mut project, upper, "nb", secs(2.0), secs(4.0), EventContent::Adjustment).unwrap();
+        ops::set_event_fx(&mut project, &[adjustment], VideoFx { saturation: 0.0, ..Default::default() }).unwrap();
+        assert!(close(composite(&project, secs(3.0)).color, [0.2126; 3]));
+        assert!(close(composite(&project, secs(8.0)).color, [1.0, 0.0, 0.0]));
+
+        // A title does not change the picture: it is returned as an overlay.
+        ops::insert_generated(&mut project, upper, "titre", secs(7.0), secs(2.0), EventContent::default_text())
+            .unwrap();
+        let with_title = composite(&project, secs(8.0));
+        assert!(close(with_title.color, [1.0, 0.0, 0.0]));
+        assert_eq!(with_title.texts.len(), 1);
+        assert_eq!(with_title.texts[0].text, "Titre");
     }
 
     #[test]

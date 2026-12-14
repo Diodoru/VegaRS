@@ -5,7 +5,8 @@ use std::collections::HashSet;
 use std::time::Instant;
 
 use vegars_core::{
-    event_gain_at, Edit, EditError, EditResult, EventId, FrameRate, History, Project, Time, Track, TrackId, TrackKind,
+    event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, Project, Time, Track,
+    TrackId, TrackKind,
 };
 
 use crate::demo;
@@ -198,6 +199,28 @@ impl Editor {
 
     pub fn remove_track(&mut self, track: TrackId) {
         self.apply(Edit::RemoveTrack { track });
+    }
+
+    /// Insert an adjustment event or a generated media event. It goes on the
+    /// video track at `track_index` if there is one there, on the first video
+    /// track otherwise; at `at` or at the cursor; and lasts as long as the
+    /// time selection, or five seconds without one.
+    pub fn insert_generated(&mut self, content: EventContent, track_index: Option<usize>, at: Option<Time>) {
+        let is_video = |track: &&std::sync::Arc<Track>| track.kind == TrackKind::Video;
+        let wanted = track_index.and_then(|index| self.project.tracks.get(index)).filter(is_video);
+        let Some(track) = wanted.or_else(|| self.project.tracks.iter().find(is_video)).map(|track| track.id) else {
+            self.status = "Aucune piste vidéo : ajoutez-en une d'abord".to_owned();
+            return;
+        };
+        let name = match &content {
+            EventContent::Adjustment => "Réglage",
+            EventContent::SolidColor { .. } => "Couleur unie",
+            EventContent::Text { .. } => "Titre",
+            EventContent::Media => "Média",
+        };
+        let length = self.time_selection.map_or(Time::from_secs(5), |(start, end)| end - start);
+        let start = at.unwrap_or(self.cursor);
+        self.apply(Edit::InsertGenerated { track, name: name.to_owned(), start, length, content });
     }
 
     /// Add a few grouped video/audio placeholder clips after the last event.

@@ -80,6 +80,17 @@ impl VegarsApp {
                     ui.close();
                 }
                 ui.separator();
+                for (label, content) in [
+                    ("Événement de réglage", vegars_core::EventContent::Adjustment),
+                    ("Couleur unie", vegars_core::EventContent::default_solid_color()),
+                    ("Texte / titre", vegars_core::EventContent::default_text()),
+                ] {
+                    if ui.button(label).clicked() {
+                        editor.insert_generated(content, None, None);
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button("Clips de test").clicked() {
                     editor.generate_test_clips();
                     ui.close();
