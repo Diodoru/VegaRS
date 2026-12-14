@@ -10,6 +10,7 @@
 pub mod decode;
 pub mod error;
 pub mod library;
+pub mod mixer;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;
