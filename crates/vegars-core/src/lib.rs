@@ -1,4 +1,8 @@
 //! `vegars-core`: the pure data model of VegaRS.
+//!
+//! No I/O beyond project files, no threads, no GPU: only the timeline model,
+//! the editing operations and their undo history, so everything here is unit
+//! testable and shared as-is by the UI, media and render crates.
 
 pub mod crossfade;
 pub mod envelope;
@@ -14,3 +18,17 @@ pub mod persist;
 pub mod project;
 pub mod time;
 pub mod track;
+
+pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};
+pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
+pub use error::{EditError, EditResult};
+pub use event::{Event, EventSpec};
+pub use fade::{Fade, FadeCurve};
+pub use history::{Command, Edit, EditCommand, History};
+pub use ids::{EventId, GroupId, MarkerId, MediaId, RegionId, TrackId};
+pub use marker::{Marker, Region};
+pub use media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
+pub use persist::PersistError;
+pub use project::{Project, ProjectSettings, RippleScope};
+pub use time::{FrameRate, Time, TICKS_PER_SECOND};
+pub use track::{Track, TrackKind};
