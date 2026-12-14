@@ -1,0 +1,9 @@
+[package]
+name = "vegars"
+description = "VegaRS: a non-linear video editor in the spirit of Vegas Pro"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vegars-ui = { path = "../vegars-ui" }
