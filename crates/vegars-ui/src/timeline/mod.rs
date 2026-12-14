@@ -115,10 +115,14 @@ impl TimelinePanel {
         } else {
             response.hover_pos().and_then(|pos| hit_at(editor, layout, pos))
         };
-        if self.interaction.is_moving_events() {
+        if self.interaction.is_slipping() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
+        } else if self.interaction.is_moving_events() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         } else if response.hovered() && !self.interaction.is_dragging() {
-            ui.ctx().set_cursor_icon(interaction::cursor_for(hover));
+            let slip = modifiers.alt && hover.is_some_and(|hit| hit.zone == Zone::Body);
+            let icon = if slip { egui::CursorIcon::AllScroll } else { interaction::cursor_for(hover) };
+            ui.ctx().set_cursor_icon(icon);
         }
         hover
     }
