@@ -114,6 +114,17 @@ pub enum Edit {
         ids: Vec<EventId>,
         curve: FadeCurve,
     },
+    ReverseEvents {
+        ids: Vec<EventId>,
+    },
+    ResetRate {
+        ids: Vec<EventId>,
+    },
+    /// `Alt` + drag: move the content inside the events.
+    Slip {
+        ids: Vec<EventId>,
+        delta: Time,
+    },
     /// `G`.
     Group {
         ids: Vec<EventId>,
@@ -161,6 +172,9 @@ impl Edit {
             Edit::SetFadeIn { .. } => "Fade In",
             Edit::SetFadeOut { .. } => "Fade Out",
             Edit::SetFadeCurves { .. } => "Fade Curve",
+            Edit::ReverseEvents { .. } => "Reverse",
+            Edit::ResetRate { .. } => "Reset Rate",
+            Edit::Slip { .. } => "Slip",
             Edit::Group { .. } => "Group",
             Edit::Ungroup { .. } => "Remove From Group",
             Edit::AddMarker { .. } => "Insert Marker",
@@ -208,6 +222,9 @@ impl Edit {
             Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
             Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
             Edit::SetFadeCurves { ids, curve } => ops::set_fade_curves(project, ids, *curve)?,
+            Edit::ReverseEvents { ids } => ops::reverse_events(project, ids)?,
+            Edit::ResetRate { ids } => ops::reset_rate(project, ids)?,
+            Edit::Slip { ids, delta } => ops::slip_events(project, ids, *delta)?,
             Edit::Group { ids } => {
                 ops::group_events(project, ids)?;
             }
@@ -575,6 +592,9 @@ mod tests {
             Edit::SetFadeIn { id: a, length: secs(1.0) },
             Edit::SetFadeOut { id: a, length: secs(1.0) },
             Edit::SetFadeCurves { ids: vec![a], curve: FadeCurve::Sharp },
+            Edit::ReverseEvents { ids: vec![a] },
+            Edit::Slip { ids: vec![a], delta: secs(1.0) },
+            Edit::ResetRate { ids: vec![b] },
             Edit::AddMarker { time: secs(3.0), label: "intro".into() },
             Edit::AddRegion { start: secs(3.0), end: secs(6.0), label: "verse".into() },
             Edit::DeleteEvents { ids: vec![b] },

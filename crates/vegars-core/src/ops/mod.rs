@@ -10,8 +10,8 @@ pub mod split;
 pub mod track;
 
 pub use edit::{
-    move_events, set_fade_curves, set_fade_in, set_fade_out, stretch_event_end, stretch_event_start, trim_event_end,
-    trim_event_start,
+    move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, slip_events,
+    stretch_event_end, stretch_event_start, trim_event_end, trim_event_start,
 };
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};

@@ -40,6 +40,9 @@ pub struct Event {
     /// Event level: opacity for video, linear gain for audio.
     pub gain: f32,
     pub group: Option<GroupId>,
+    /// Play the covered source range backwards.
+    #[serde(default)]
+    pub reversed: bool,
 }
 
 impl Event {
@@ -56,6 +59,7 @@ impl Event {
             fade_out: Fade::default(),
             gain: 1.0,
             group: None,
+            reversed: false,
         }
     }
 
@@ -70,8 +74,12 @@ impl Event {
     }
 
     /// Source media position displayed at timeline position `time`.
+    ///
+    /// `source_offset` is always the lowest source position the event covers:
+    /// a reversed event starts at the far end of its range and walks back to it.
     pub fn source_time_at(&self, time: Time) -> Time {
-        self.source_offset + (time - self.start).scale(self.rate)
+        let elapsed = if self.reversed { self.end() - time } else { time - self.start };
+        self.source_offset + elapsed.scale(self.rate)
     }
 
     /// Duration of source media covered by the event.
@@ -128,6 +136,15 @@ mod tests {
         e.rate = 2.0;
         assert_eq!(e.source_time_at(Time::from_secs(12)), Time::from_secs(7));
         assert_eq!(e.source_span(), Time::from_secs(10));
+    }
+
+    #[test]
+    fn reversed_events_walk_the_source_backwards() {
+        let mut e = event(10, 5);
+        e.reversed = true;
+        assert_eq!(e.source_time_at(Time::from_secs(10)), Time::from_secs(8));
+        assert_eq!(e.source_time_at(Time::from_secs(14)), Time::from_secs(4));
+        assert_eq!(e.source_span(), Time::from_secs(5));
     }
 
     #[test]
