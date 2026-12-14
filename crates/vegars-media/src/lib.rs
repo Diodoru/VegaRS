@@ -9,6 +9,7 @@
 
 pub mod decode;
 pub mod error;
+pub mod library;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;
@@ -17,6 +18,7 @@ pub mod probe;
 pub(crate) mod testutil;
 
 pub use error::MediaError;
+pub use library::{LibraryEvent, MediaAsset, MediaLibrary};
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 pub use peaks::Peaks;
 pub use probe::{probe, MediaInfo};

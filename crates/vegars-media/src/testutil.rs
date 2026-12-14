@@ -18,7 +18,7 @@ pub fn sine(sample_rate: u32, channels: u16, seconds: f64, frequency: f64) -> Ve
     for frame in 0..frames {
         let phase = frame as f64 * frequency * std::f64::consts::TAU / f64::from(sample_rate);
         let value = (phase.sin() * 16_384.0).round() as i16;
-        samples.extend(std::iter::repeat(value).take(usize::from(channels)));
+        samples.extend(std::iter::repeat_n(value, usize::from(channels)));
     }
     samples
 }

@@ -8,4 +8,5 @@ publish.workspace = true
 [dependencies]
 vegars-core = { path = "../vegars-core" }
 ffmpeg-next = { workspace = true }
+crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
