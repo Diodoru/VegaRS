@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::event::{MAX_RATE, MIN_RATE};
+use crate::fade::FadeCurve;
 use crate::ids::{EventId, TrackId};
 use crate::ops::ripple;
 use crate::project::Project;
@@ -152,6 +153,23 @@ pub fn set_fade_in(project: &mut Project, id: EventId, length: Time) -> EditResu
 pub fn set_fade_out(project: &mut Project, id: EventId, length: Time) -> EditResult<()> {
     let event = project.event_mut(id)?;
     event.fade_out.length = length.clamp(Time::ZERO, event.length - event.fade_in.length);
+    Ok(())
+}
+
+/// Give both fades of the given events the same curve. The curves also shape
+/// the automatic crossfades the events take part in.
+pub fn set_fade_curves(project: &mut Project, ids: &[EventId], curve: FadeCurve) -> EditResult<()> {
+    if ids.is_empty() {
+        return Err(EditError::NothingToDo("no event selected"));
+    }
+    if let Some(missing) = ids.iter().find(|id| project.event(**id).is_none()) {
+        return Err(EditError::EventNotFound(*missing));
+    }
+    for id in ids {
+        let event = project.event_mut(*id)?;
+        event.fade_in.curve = curve;
+        event.fade_out.curve = curve;
+    }
     Ok(())
 }
 
@@ -359,6 +377,21 @@ mod tests {
 
         set_fade_in(&mut project, event, secs(-1.0)).unwrap();
         assert_eq!(project.event(event).unwrap().fade_in.length, Time::ZERO);
+    }
+
+    #[test]
+    fn fade_curves_apply_to_both_ends() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+
+        set_fade_curves(&mut project, &[event], FadeCurve::Smooth).unwrap();
+
+        let event = project.event(event).unwrap();
+        assert_eq!((event.fade_in.curve, event.fade_out.curve), (FadeCurve::Smooth, FadeCurve::Smooth));
+        assert!(matches!(
+            set_fade_curves(&mut project, &[], FadeCurve::Fast),
+            Err(EditError::NothingToDo(_))
+        ));
     }
 
     #[test]
