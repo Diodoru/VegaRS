@@ -2,6 +2,7 @@
 //! editing gesture can be unit tested without a window.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,9 +11,10 @@ use vegars_core::{
     TrackId, TrackKind,
 };
 
-use vegars_media::MediaLibrary;
+use vegars_media::{LibraryEvent, MediaLibrary};
 
 use crate::demo;
+use crate::import::{self, Placement};
 use crate::placeholder;
 use crate::snap;
 use crate::timeline::view::TimelineView;
@@ -32,6 +34,9 @@ pub struct Editor {
     clock: Box<dyn Clock>,
     /// Imported media: decoded audio and waveform peaks.
     pub library: Arc<MediaLibrary>,
+    /// Files being imported, and where to place each on the timeline
+    /// (`None`: only add it to the project media).
+    pending_imports: Vec<(PathBuf, Option<Placement>)>,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
@@ -63,6 +68,7 @@ impl Editor {
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
             library: Arc::new(MediaLibrary::new()),
+            pending_imports: Vec::new(),
             snapping: true,
             loop_playback: false,
             show_envelopes: true,
@@ -272,6 +278,59 @@ impl Editor {
     /// Add a few grouped video/audio placeholder clips after the last event.
     pub fn generate_test_clips(&mut self) {
         self.apply_with("Générer des clips de test", demo::generate_test_clips);
+    }
+
+    // --- Media ------------------------------------------------------------
+
+    /// Import a media file in the background. Once it has been recognised
+    /// it is added to the project media and, with a `placement`, placed on
+    /// the timeline (see [`Editor::poll_media`]).
+    pub fn import_media(&mut self, path: PathBuf, placement: Option<Placement>) {
+        let name =
+            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
+        self.status = format!("Import de {name}...");
+        self.pending_imports.push((path.clone(), placement));
+        self.library.import(path);
+    }
+
+    /// Handle what the media library finished since the last call; call
+    /// once per frame.
+    pub fn poll_media(&mut self) {
+        for event in self.library.poll() {
+            match event {
+                LibraryEvent::Probed(asset) => {
+                    let (mine, others) = std::mem::take(&mut self.pending_imports)
+                        .into_iter()
+                        .partition(|(path, _)| *path == asset.path);
+                    self.pending_imports = others;
+                    let requests: Vec<(PathBuf, Option<Placement>)> = mine;
+                    for (path, placement) in requests {
+                        let info = asset.info;
+                        match placement {
+                            Some(placement) => {
+                                self.apply_with("Insérer un média", move |project| {
+                                    import::place_media(project, &path, &info, placement).map(|_| ())
+                                });
+                            }
+                            None if self.project.media.iter().any(|media| media.path == path) => {
+                                self.status = "Ce média est déjà dans le projet".to_owned();
+                            }
+                            None => {
+                                self.apply_with("Importer un média", move |project| {
+                                    import::register_media(project, &path, &info);
+                                    Ok(())
+                                });
+                            }
+                        }
+                    }
+                }
+                LibraryEvent::AudioReady(_) => {}
+                LibraryEvent::Failed { path, error } => {
+                    self.pending_imports.retain(|(pending, _)| *pending != path);
+                    self.status = format!("Import impossible : {error}");
+                }
+            }
+        }
     }
 
     // --- Selection --------------------------------------------------------
@@ -595,6 +654,25 @@ mod tests {
         assert!(editor.selection().is_empty());
         assert_eq!(editor.undo_label(), None);
         assert_eq!(editor.project.tracks.len(), 2);
+    }
+
+    #[test]
+    fn a_failed_import_is_reported_and_forgotten() {
+        let mut editor = Editor::default();
+        let placement = Placement { at: Time::ZERO, track_index: None };
+
+        editor.import_media(PathBuf::from("Z:/vegars/missing.mp4"), Some(placement));
+        assert!(editor.status.starts_with("Import de missing.mp4"));
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !editor.status.starts_with("Import impossible") {
+            assert!(Instant::now() < deadline, "the import never failed");
+            editor.poll_media();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(editor.pending_imports.is_empty());
+        assert!(editor.project.media.is_empty());
+        assert_eq!(editor.undo_label(), None);
     }
 
     #[test]

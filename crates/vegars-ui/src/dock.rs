@@ -16,7 +16,8 @@ use egui::{Id, Ui, WidgetText};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 
 use crate::editor::Editor;
-use crate::panels::explorer::ExplorerState;
+use crate::import::Placement;
+use crate::panels::explorer::{ExplorerAction, ExplorerState};
 use crate::panels::meter::MeterState;
 use crate::panels::{explorer, media, meter, preview, transitions, video_fx};
 use crate::theme;
@@ -89,7 +90,13 @@ impl TabViewer for Viewer<'_> {
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         match tab {
-            Tab::Explorer => explorer::show(ui, &mut self.panels.explorer),
+            Tab::Explorer => match explorer::show(ui, &mut self.panels.explorer) {
+                Some(ExplorerAction::Import(path)) => {
+                    let placement = Placement { at: self.editor.cursor, track_index: None };
+                    self.editor.import_media(path, Some(placement));
+                }
+                None => {}
+            },
             Tab::ProjectMedia => media::show(ui, self.editor),
             Tab::Transitions => transitions::show(ui, self.editor),
             Tab::VideoFx => video_fx::show(ui, self.editor),

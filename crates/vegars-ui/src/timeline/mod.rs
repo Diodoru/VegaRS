@@ -21,6 +21,7 @@ use self::interaction::Interaction;
 use self::layout::Layout;
 use self::menus::ContextTarget;
 use crate::editor::Editor;
+use crate::import::{MediaDrag, Placement};
 use crate::theme;
 
 /// Mouse-wheel zoom speed: zoom factor per scrolled point, as an exponent.
@@ -32,6 +33,8 @@ pub struct TimelinePanel {
     headers: HeaderState,
     /// What the open context menu is about.
     context: Option<ContextTarget>,
+    /// Where a media file being dragged over the timeline would land.
+    drop_line: Option<vegars_core::Time>,
 }
 
 impl TimelinePanel {
@@ -99,6 +102,22 @@ impl TimelinePanel {
         if response.double_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 double_click(editor, layout, pos);
+            }
+        }
+
+        // Media dragged from the explorer or the project media.
+        self.drop_line = None;
+        let hovering = response.dnd_hover_payload::<MediaDrag>().is_some();
+        let dropped = response.dnd_release_payload::<MediaDrag>();
+        if hovering || dropped.is_some() {
+            if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
+                let targets = editor.snap_targets(&Default::default(), true);
+                let (time, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
+                self.drop_line = hovering.then_some(time);
+                if let Some(drag) = dropped {
+                    let placement = Placement { at: time, track_index: layout.track_at(&editor.view, pos.y) };
+                    editor.import_media(drag.0.clone(), Some(placement));
+                }
             }
         }
 
@@ -185,6 +204,9 @@ impl TimelinePanel {
             ruler::paint_time_selection(painter, layout, view, selection, editor.loop_playback);
         }
         ruler::paint_markers(painter, layout, view, project);
+        if let Some(time) = self.drop_line {
+            ruler::paint_snap_line(painter, layout, view, time);
+        }
         if let Some(time) = self.interaction.snap_line {
             ruler::paint_snap_line(painter, layout, view, time);
         }

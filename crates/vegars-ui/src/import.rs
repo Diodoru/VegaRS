@@ -42,7 +42,8 @@ pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> M
 /// The track of `kind` to place an event on: the one at `preferred` if it
 /// has the right kind, else the first one of that kind, else a new one.
 fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<usize>) -> TrackId {
-    let of_kind = |project: &Project, index: usize| project.tracks.get(index).filter(|track| track.kind == kind).map(|t| t.id);
+    let of_kind =
+        |project: &Project, index: usize| project.tracks.get(index).filter(|track| track.kind == kind).map(|t| t.id);
     if let Some(id) = preferred.and_then(|index| of_kind(project, index)) {
         return id;
     }
@@ -58,11 +59,17 @@ fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<usize>
 
 /// Place a media file on the timeline: a video event and an audio event,
 /// grouped, for a file that has both streams. Returns the created events.
-pub fn place_media(project: &mut Project, path: &Path, info: &MediaInfo, placement: Placement) -> EditResult<Vec<EventId>> {
+pub fn place_media(
+    project: &mut Project,
+    path: &Path,
+    info: &MediaInfo,
+    placement: Placement,
+) -> EditResult<Vec<EventId>> {
     let media = register_media(project, path, info);
     let name = path.file_stem().map_or_else(|| "Média".to_owned(), |stem| stem.to_string_lossy().into_owned());
     let length = if info.duration > Time::ZERO { info.duration } else { STILL_LENGTH };
-    let spec = EventSpec { name, media: Some(media), start: placement.at.max(Time::ZERO), length, source_offset: Time::ZERO };
+    let spec =
+        EventSpec { name, media: Some(media), start: placement.at.max(Time::ZERO), length, source_offset: Time::ZERO };
 
     let mut created = Vec::new();
     let kinds = [(TrackKind::Video, info.video.is_some()), (TrackKind::Audio, info.audio.is_some())];

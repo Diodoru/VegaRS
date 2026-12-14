@@ -11,6 +11,7 @@ pub mod demo;
 pub mod dock;
 pub mod editor;
 pub mod icons;
+pub mod import;
 pub mod panels;
 pub mod placeholder;
 pub mod shortcuts;

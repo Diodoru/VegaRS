@@ -9,6 +9,7 @@ use vegars_core::{RippleScope, TrackKind};
 use crate::audio::AudioClock;
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
+use crate::import::{MediaDrag, Placement};
 use crate::shortcuts::{self, Action};
 use crate::theme;
 
@@ -140,6 +141,30 @@ impl VegarsApp {
         });
     }
 
+    /// Files dropped on the window from the system: import them and place
+    /// them one after the other from the cursor.
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        let placement = Placement { at: self.editor.cursor, track_index: None };
+        for path in dropped.iter().map(|file| file.path().to_owned()) {
+            self.editor.import_media(path, Some(placement));
+        }
+    }
+
+    /// Name of the media file being dragged, next to the pointer.
+    fn paint_drag_ghost(ctx: &egui::Context) {
+        let Some(drag) = egui::DragAndDrop::payload::<MediaDrag>(ctx) else { return };
+        let Some(pos) = ctx.input(|input| input.pointer.latest_pos()) else { return };
+        let name = drag.0.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("media_drag_ghost"));
+        let painter = ctx.layer_painter(layer);
+        let galley = painter.layout_no_wrap(name, egui::FontId::proportional(12.0), egui::Color32::WHITE);
+        let rect = egui::Rect::from_min_size(pos + egui::vec2(14.0, 10.0), galley.size()).expand(4.0);
+        painter.rect_filled(rect, 3.0, theme::ACCENT.gamma_multiply(0.9));
+        painter.galley(rect.min + egui::vec2(4.0, 4.0), galley, egui::Color32::WHITE);
+        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+    }
+
     fn toolbar(&mut self, ui: &mut Ui) {
         let editor = &mut self.editor;
         ui.horizontal(|ui| {
@@ -191,8 +216,10 @@ impl eframe::App for VegarsApp {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        self.editor.poll_media();
         self.editor.tick(now);
         shortcuts::handle(&ctx, &mut self.editor, now);
+        self.handle_dropped_files(&ctx);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -202,6 +229,7 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        Self::paint_drag_ghost(&ctx);
         if self.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.
             ctx.request_repaint();
