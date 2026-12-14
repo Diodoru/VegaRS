@@ -39,6 +39,12 @@ enum Drag {
     TimeSelect {
         anchor: Time,
     },
+    /// `Alt` + drag: slip the content inside the selected events.
+    Slip {
+        ids: Vec<EventId>,
+        /// Time under the pointer when the drag started.
+        grab_time: Time,
+    },
     /// Rubber-band selection of every event the rectangle touches.
     Marquee {
         origin: Pos2,
@@ -84,6 +90,10 @@ impl Interaction {
         matches!(self.drag, Some(Drag::Move { .. }))
     }
 
+    pub fn is_slipping(&self) -> bool {
+        matches!(self.drag, Some(Drag::Slip { .. }))
+    }
+
     /// The project to paint: the drag preview if there is one.
     pub fn project<'a>(&'a self, editor: &'a Editor) -> &'a Project {
         self.preview.as_ref().unwrap_or(&editor.project)
@@ -121,14 +131,19 @@ impl Interaction {
                     }
                 }
                 let ids = editor.selection().to_vec();
-                let moving = editor.project.expand_groups(&ids).into_iter().collect();
-                Drag::Move {
-                    ids,
-                    moving,
-                    origin_start: start,
-                    origin_track: hit.track_index,
-                    length,
-                    grab_offset: layout.x_to_time(&editor.view, pos.x) - start,
+                let grab_time = layout.x_to_time(&editor.view, pos.x);
+                if modifiers.alt {
+                    Drag::Slip { ids, grab_time }
+                } else {
+                    let moving = editor.project.expand_groups(&ids).into_iter().collect();
+                    Drag::Move {
+                        ids,
+                        moving,
+                        origin_start: start,
+                        origin_track: hit.track_index,
+                        length,
+                        grab_offset: grab_time - start,
+                    }
                 }
             }
             Zone::LeftEdge => Drag::Edge { id: hit.event, left: true },
@@ -170,6 +185,10 @@ impl Interaction {
                 let value = envelope::y_to_level(area, pos.y, max_level);
                 self.level_readout = Some((value, editor.project.tracks[track_index].kind));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+            }
+            Drag::Slip { ids, grab_time } => {
+                let rate = editor.project.settings.frame_rate;
+                Edit::Slip { ids, delta: (pointer_time - grab_time).snap_to_frame(rate) }
             }
             Drag::Marquee { origin, base } => {
                 let rect = egui::Rect::from_two_pos(origin, pos);
@@ -556,6 +575,25 @@ mod tests {
 
         assert_eq!(editor.project.event(id).unwrap().gain, 1.0);
         assert_eq!(span(&editor.project, id), (12.0, 22.0));
+    }
+
+    #[test]
+    fn alt_drag_slips_the_content_without_moving_the_event() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        editor.project.event_mut(id).unwrap().source_offset = secs(8.0);
+        let mut interaction = Interaction::default();
+
+        begin(&mut interaction, &mut editor, &layout, (15.0, 0, 40.0), Modifiers::ALT);
+        update(&mut interaction, &mut editor, &layout, (18.0, 0, 40.0), Modifiers::ALT);
+        assert!(interaction.is_slipping());
+        interaction.finish(&mut editor);
+
+        let event = editor.project.event(id).unwrap();
+        assert_eq!(event.source_offset, secs(5.0));
+        assert_eq!(span(&editor.project, id), (10.0, 20.0));
+        assert_eq!(editor.undo_label().as_deref(), Some("Glisser le contenu"));
     }
 
     #[test]
