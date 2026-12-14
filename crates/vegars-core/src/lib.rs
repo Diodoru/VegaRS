@@ -24,7 +24,7 @@ pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
 pub use error::{EditError, EditResult};
 pub use event::{Event, EventSpec};
 pub use fade::{Fade, FadeCurve};
-pub use history::{Command, Edit, EditCommand, History};
+pub use history::{Command, Edit, EditCommand, FnCommand, History};
 pub use ids::{EventId, GroupId, MarkerId, MediaId, RegionId, TrackId};
 pub use marker::{Marker, Region};
 pub use media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
