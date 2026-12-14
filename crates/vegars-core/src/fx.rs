@@ -119,7 +119,8 @@ mod tests {
     #[test]
     fn clamping_keeps_parameters_in_range() {
         let wild = VideoFx { exposure: 9.0, contrast: -4.0, saturation: 5.0, temperature: 2.0, tint: -2.0, blur: -1.0 };
-        let expected = VideoFx { exposure: 3.0, contrast: -1.0, saturation: 2.0, temperature: 1.0, tint: -1.0, blur: 0.0 };
+        let expected =
+            VideoFx { exposure: 3.0, contrast: -1.0, saturation: 2.0, temperature: 1.0, tint: -1.0, blur: 0.0 };
         assert_eq!(wild.clamped(), expected);
     }
 }
