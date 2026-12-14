@@ -8,6 +8,7 @@
 //!   sample counter is the master clock of playback.
 
 pub mod decode;
+pub mod engine;
 pub mod error;
 pub mod library;
 pub mod mixer;
@@ -18,6 +19,7 @@ pub mod probe;
 #[cfg(test)]
 pub(crate) mod testutil;
 
+pub use engine::AudioEngine;
 pub use error::MediaError;
 pub use library::{LibraryEvent, MediaAsset, MediaLibrary};
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
