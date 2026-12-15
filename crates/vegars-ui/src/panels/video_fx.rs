@@ -164,6 +164,27 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId
     });
 }
 
+/// Properties of the selected audio events: their speed and whether they
+/// keep their pitch when stretched.
+fn audio_properties(ui: &mut Ui, editor: &mut Editor) {
+    let sounds = editor.selected_of_kind(TrackKind::Audio);
+    let Some(first) = sounds.first().and_then(|id| editor.project.event(*id)).cloned() else { return };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(&first.name).strong());
+        ui.label(RichText::new("Événement audio").color(theme::TEXT_DIM));
+        if sounds.len() > 1 {
+            ui.label(RichText::new(format!("+ {} autre(s)", sounds.len() - 1)).color(theme::TEXT_DIM));
+        }
+    });
+    ui.label(RichText::new(format!("Vitesse : {:.2}x", first.rate)).color(theme::TEXT_DIM).small());
+    let mut kept = sounds.iter().all(|id| editor.project.event(*id).is_some_and(|event| event.preserve_pitch));
+    let hint = "Quand l'événement est étiré (Ctrl + glisser un bord), le son garde sa hauteur au lieu de monter ou descendre avec la vitesse";
+    if ui.checkbox(&mut kept, "Conserver la hauteur (Pitch)").on_hover_text(hint).changed() {
+        editor.toggle_preserve_pitch();
+    }
+    ui.separator();
+}
+
 /// The selected events that live on video tracks, in selection order.
 pub fn selected_video_events(editor: &Editor) -> Vec<EventId> {
     editor
@@ -183,7 +204,11 @@ fn gesture_key(control: &str, id: EventId) -> u64 {
 
 pub fn show(ui: &mut Ui, editor: &mut Editor) {
     let ids = selected_video_events(editor);
+    audio_properties(ui, editor);
     let Some(first) = ids.first().and_then(|id| editor.project.event(*id)).cloned() else {
+        if !editor.selected_of_kind(TrackKind::Audio).is_empty() {
+            return;
+        }
         ui.weak("Sélectionnez un clip vidéo, un média généré ou un événement de réglage.");
         ui.weak("Ses effets (étalonnage, flou) s'affichent ici.");
         return;
