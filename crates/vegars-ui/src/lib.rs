@@ -7,6 +7,7 @@
 
 pub mod app;
 pub mod audio;
+pub mod autosave;
 pub mod config;
 pub mod demo;
 pub mod dock;
