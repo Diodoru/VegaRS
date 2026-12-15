@@ -18,6 +18,7 @@ use crate::demo;
 use crate::import::{self, Placement};
 use crate::placeholder;
 use crate::snap;
+use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
 use crate::transport::{Clock, Direction, PlaybackClock};
 
@@ -35,6 +36,8 @@ pub struct Editor {
     clock: Box<dyn Clock>,
     /// Imported media: decoded audio and waveform peaks.
     pub library: Arc<MediaLibrary>,
+    /// Thumbnails of videos and images, as textures.
+    pub thumbnails: Thumbnails,
     /// File the project was opened from or last saved to.
     pub project_path: Option<PathBuf>,
     /// Files being imported, and where to place each on the timeline
@@ -71,6 +74,7 @@ impl Editor {
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
             library: Arc::new(MediaLibrary::new()),
+            thumbnails: Thumbnails::default(),
             project_path: None,
             pending_imports: Vec::new(),
             snapping: true,
@@ -380,6 +384,21 @@ impl Editor {
                 }
             }
         }
+    }
+
+    /// Thumbnail of the media of `event` at a position in its source, for
+    /// the filmstrip of the timeline. `None` until it has been extracted.
+    pub fn event_thumbnail(
+        &self,
+        ctx: &egui::Context,
+        event: &vegars_core::Event,
+        source: Time,
+    ) -> Option<egui::TextureHandle> {
+        let media = self.project.media(event.media?)?;
+        media.video?;
+        // A still image has a single picture, whatever the position.
+        let source = if media.duration == Time::ZERO { Time::ZERO } else { source };
+        self.thumbnails.texture(ctx, &media.path, source)
     }
 
     /// Waveform peaks of the media of `event`, if it has been imported.

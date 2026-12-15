@@ -17,6 +17,7 @@ pub mod placeholder;
 pub mod shortcuts;
 pub mod snap;
 pub mod theme;
+pub mod thumbs;
 pub mod timeline;
 pub mod transport;
 
