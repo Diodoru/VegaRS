@@ -1,7 +1,16 @@
 //! Titles: text rasterised on the CPU into a frame-sized RGBA picture, which
 //! the compositor then treats like any other picture.
+//!
+//! A title is drawn in three layers, bottom to top: its drop shadow, its
+//! outline and its fill. The outline comes from an exact distance transform
+//! of the glyphs, so it stays round and even at any thickness.
 
-use ab_glyph::{point, Font, FontRef, PxScale, ScaleFont};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use vegars_core::{TextAlign, TextStyle};
 use vegars_media::RgbaImage;
 
 /// What fully determines the picture of a title.
@@ -11,20 +20,125 @@ pub struct TextSpec {
     /// Text height as a fraction of the frame height.
     pub size: f32,
     pub color: [u8; 4],
-    /// Centre of the text, from `[0, 0]` (top left) to `[1, 1]`.
+    /// Anchor of the text, from `[0, 0]` (top left) to `[1, 1]`: its centre,
+    /// or its left or right edge depending on the alignment.
     pub position: [f32; 2],
+    pub style: TextStyle,
     pub frame: (u32, u32),
 }
 
+/// The font bundled with the application.
+fn default_font() -> Option<FontArc> {
+    FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()
+}
+
+/// The font in the file at `path`, read once and kept. `None` if the file
+/// cannot be read as a font.
+fn font_file(path: &Path) -> Option<FontArc> {
+    static FONTS: OnceLock<Mutex<HashMap<PathBuf, Option<FontArc>>>> = OnceLock::new();
+    let mut fonts = FONTS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    fonts
+        .entry(path.to_owned())
+        .or_insert_with(|| std::fs::read(path).ok().and_then(|bytes| FontArc::try_from_vec(bytes).ok()))
+        .clone()
+}
+
+/// A rectangle of pixels, `left..right` by `top..bottom`.
+#[derive(Clone, Copy)]
+struct Region {
+    left: usize,
+    top: usize,
+    right: usize,
+    bottom: usize,
+}
+
+impl Region {
+    fn width(&self) -> usize {
+        self.right - self.left
+    }
+
+    fn height(&self) -> usize {
+        self.bottom - self.top
+    }
+}
+
+/// One pass of the squared Euclidean distance transform (Felzenszwalb and
+/// Huttenlocher): `values` holds squared distances along the other axis.
+fn distance_pass(values: &mut [f32], hull: &mut Vec<usize>, bounds: &mut Vec<f32>) {
+    let n = values.len();
+    let source = values.to_vec();
+    hull.clear();
+    bounds.clear();
+    hull.push(0);
+    bounds.extend([f32::NEG_INFINITY, f32::INFINITY]);
+    for q in 1..n {
+        loop {
+            let p = hull[hull.len() - 1];
+            let meet = ((source[q] + (q * q) as f32) - (source[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+            if meet <= bounds[hull.len() - 1] && hull.len() > 1 {
+                hull.pop();
+                bounds.pop();
+                continue;
+            }
+            let last = bounds.len() - 1;
+            bounds[last] = meet;
+            bounds.push(f32::INFINITY);
+            hull.push(q);
+            break;
+        }
+    }
+    let mut k = 0;
+    for (q, value) in values.iter_mut().enumerate() {
+        while bounds[k + 1] < q as f32 {
+            k += 1;
+        }
+        let p = hull[k];
+        let distance = q as f32 - p as f32;
+        *value = distance * distance + source[p];
+    }
+}
+
+/// Distance of every pixel of `region` to the nearest glyph pixel (zero
+/// inside the glyphs).
+fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
+    /// Larger than any squared distance in a frame, small enough to add up.
+    const FAR: f32 = 1e12;
+    let (w, h) = (region.width(), region.height());
+    let mut field = vec![FAR; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            if coverage[(region.top + y) * width + region.left + x] >= 0.5 {
+                field[y * w + x] = 0.0;
+            }
+        }
+    }
+    let (mut hull, mut bounds) = (Vec::new(), Vec::new());
+    let mut column = vec![0.0; h];
+    for x in 0..w {
+        for y in 0..h {
+            column[y] = field[y * w + x];
+        }
+        distance_pass(&mut column, &mut hull, &mut bounds);
+        for y in 0..h {
+            field[y * w + x] = column[y];
+        }
+    }
+    for row in field.chunks_mut(w) {
+        distance_pass(row, &mut hull, &mut bounds);
+    }
+    field.iter().map(|squared| squared.sqrt()).collect()
+}
+
 /// Rasterise a title into a transparent picture of the frame size. Lines are
-/// separated by `\n` and centred on the position.
+/// separated by `\n`.
 pub fn rasterize(spec: &TextSpec) -> RgbaImage {
-    let (width, height) = (spec.frame.0.max(1), spec.frame.1.max(1));
-    let mut pixels = vec![0_u8; (width * height * 4) as usize];
-    let Ok(font) = FontRef::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT) else {
-        // The bundled font always parses; without it the title stays empty.
-        return RgbaImage { width, height, pixels };
-    };
+    let (width, height) = (spec.frame.0.max(1) as usize, spec.frame.1.max(1) as usize);
+    let mut pixels = vec![0_u8; width * height * 4];
+    let image = |pixels| RgbaImage { width: width as u32, height: height as u32, pixels };
+    // A font that cannot be read (file moved, project opened elsewhere)
+    // falls back to the bundled one; that one always parses.
+    let chosen = spec.style.font.as_deref().and_then(font_file);
+    let Some(font) = chosen.or_else(default_font) else { return image(pixels) };
     let pixel_size = (spec.size * height as f32).clamp(4.0, 4096.0);
     let scaled = font.as_scaled(PxScale::from(pixel_size));
     let line_height = scaled.height() + scaled.line_gap();
@@ -41,12 +155,18 @@ pub fn rasterize(spec: &TextSpec) -> RgbaImage {
         width
     };
     let block_height = line_height * lines.len() as f32;
-    let centre = (spec.position[0] * width as f32, spec.position[1] * height as f32);
-    let [red, green, blue, alpha] = spec.color;
+    let anchor = (spec.position[0] * width as f32, spec.position[1] * height as f32);
 
+    // Coverage of the glyphs, and the box that holds them.
+    let mut coverage = vec![0.0_f32; width * height];
+    let mut ink: Option<Region> = None;
     for (index, line) in lines.iter().enumerate() {
-        let mut x = centre.0 - line_width(line) / 2.0;
-        let baseline = centre.1 - block_height / 2.0 + line_height * index as f32 + scaled.ascent();
+        let mut x = match spec.style.align {
+            TextAlign::Left => anchor.0,
+            TextAlign::Center => anchor.0 - line_width(line) / 2.0,
+            TextAlign::Right => anchor.0 - line_width(line),
+        };
+        let baseline = anchor.1 - block_height / 2.0 + line_height * index as f32 + scaled.ascent();
         let mut previous = None;
         for character in line.chars() {
             let id = scaled.glyph_id(character);
@@ -56,21 +176,114 @@ pub fn rasterize(spec: &TextSpec) -> RgbaImage {
             previous = Some(id);
             let Some(outline) = font.outline_glyph(glyph) else { continue };
             let bounds = outline.px_bounds();
-            outline.draw(|dx, dy, coverage| {
+            outline.draw(|dx, dy, value| {
                 let (px, py) = (bounds.min.x as i64 + i64::from(dx), bounds.min.y as i64 + i64::from(dy));
-                if px < 0 || py < 0 || px >= i64::from(width) || py >= i64::from(height) {
+                if px < 0 || py < 0 || px >= width as i64 || py >= height as i64 {
                     return;
                 }
-                let at = ((py as u32 * width + px as u32) * 4) as usize;
-                let value = (coverage.clamp(0.0, 1.0) * f32::from(alpha)).round() as u8;
+                let (px, py) = (px as usize, py as usize);
                 // Glyphs of a line may touch: keep the strongest coverage.
-                if value > pixels[at + 3] {
-                    pixels[at..at + 4].copy_from_slice(&[red, green, blue, value]);
-                }
+                let cell = &mut coverage[py * width + px];
+                *cell = cell.max(value.clamp(0.0, 1.0));
+                let region = ink.get_or_insert(Region { left: px, top: py, right: px + 1, bottom: py + 1 });
+                *region = Region {
+                    left: region.left.min(px),
+                    top: region.top.min(py),
+                    right: region.right.max(px + 1),
+                    bottom: region.bottom.max(py + 1),
+                };
             });
         }
     }
-    RgbaImage { width, height, pixels }
+    let Some(ink) = ink else { return image(pixels) };
+
+    // Outline and shadow sizes follow the text size.
+    let style = &spec.style;
+    let outline_radius = (style.outline_width.clamp(0.0, 0.5) * pixel_size).max(0.0);
+    let has_outline = outline_radius >= 0.25 && style.outline_color[3] > 0;
+    let shadow_opacity = style.shadow_opacity.clamp(0.0, 1.0);
+    let shadow =
+        ((style.shadow_offset[0] * pixel_size).round() as i64, (style.shadow_offset[1] * pixel_size).round() as i64);
+    let has_shadow = shadow_opacity > 0.0;
+
+    // The shape (glyphs and outline) is computed on the ink box grown by the outline.
+    let grow = if has_outline { outline_radius.ceil() as usize + 2 } else { 0 };
+    let shape_region = Region {
+        left: ink.left.saturating_sub(grow),
+        top: ink.top.saturating_sub(grow),
+        right: (ink.right + grow).min(width),
+        bottom: (ink.bottom + grow).min(height),
+    };
+    let outline_alpha: Vec<f32> = if has_outline {
+        distances(&coverage, width, shape_region)
+            .into_iter()
+            // Distances are measured from the centre of the outermost glyph
+            // pixels, half a pixel inside the true edge.
+            .map(|distance| (outline_radius + 1.0 - distance).clamp(0.0, 1.0))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    // Coverage of the outline at a frame pixel, zero outside its region.
+    let outline_at = |x: i64, y: i64| -> f32 {
+        let inside = x >= shape_region.left as i64
+            && y >= shape_region.top as i64
+            && x < shape_region.right as i64
+            && y < shape_region.bottom as i64;
+        if !has_outline || !inside {
+            return 0.0;
+        }
+        outline_alpha[(y as usize - shape_region.top) * shape_region.width() + (x as usize - shape_region.left)]
+    };
+    let fill_at = |x: i64, y: i64| -> f32 {
+        if x < 0 || y < 0 || x >= width as i64 || y >= height as i64 {
+            return 0.0;
+        }
+        coverage[y as usize * width + x as usize]
+    };
+
+    // Everything drawn lies in the shape region and its shifted copy, the shadow.
+    let reach = |low: usize, high: usize, offset: i64, limit: usize| {
+        let (low, high) = (low as i64, high as i64);
+        let (from, to) = if has_shadow { (low.min(low + offset), high.max(high + offset)) } else { (low, high) };
+        (from.clamp(0, limit as i64) as usize, to.clamp(0, limit as i64) as usize)
+    };
+    let (left, right) = reach(shape_region.left, shape_region.right, shadow.0, width);
+    let (top, bottom) = reach(shape_region.top, shape_region.bottom, shadow.1, height);
+
+    let channel = |color: [u8; 4], index: usize| f32::from(color[index]) / 255.0;
+    for y in top..bottom {
+        for x in left..right {
+            let (xi, yi) = (x as i64, y as i64);
+            // Premultiplied "over", from the bottom layer up.
+            let mut rgba = [0.0_f32; 4];
+            let mut over = |color: [f32; 3], alpha: f32| {
+                for (index, value) in color.iter().enumerate() {
+                    rgba[index] = value * alpha + rgba[index] * (1.0 - alpha);
+                }
+                rgba[3] = alpha + rgba[3] * (1.0 - alpha);
+            };
+            if has_shadow {
+                let (sx, sy) = (xi - shadow.0, yi - shadow.1);
+                let shape = fill_at(sx, sy).max(outline_at(sx, sy));
+                over([0.0; 3], shape * shadow_opacity * channel(spec.color, 3));
+            }
+            if has_outline {
+                let color = [0, 1, 2].map(|index| channel(style.outline_color, index));
+                over(color, outline_at(xi, yi) * channel(style.outline_color, 3));
+            }
+            over([0, 1, 2].map(|index| channel(spec.color, index)), fill_at(xi, yi) * channel(spec.color, 3));
+            if rgba[3] > 0.0 {
+                // The picture holds straight alpha.
+                let at = (y * width + x) * 4;
+                for index in 0..3 {
+                    pixels[at + index] = (rgba[index] / rgba[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+                pixels[at + 3] = (rgba[3] * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+    image(pixels)
 }
 
 #[cfg(test)]
@@ -78,21 +291,37 @@ mod tests {
     use super::*;
 
     fn spec(text: &str, position: [f32; 2]) -> TextSpec {
-        TextSpec { text: text.into(), size: 0.2, color: [255, 200, 0, 255], position, frame: (320, 180) }
+        TextSpec {
+            text: text.into(),
+            size: 0.2,
+            color: [255, 200, 0, 255],
+            position,
+            style: TextStyle::default(),
+            frame: (320, 180),
+        }
     }
 
-    /// Bounding box `(left, top, right, bottom)` of the visible pixels.
-    fn ink_bounds(image: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+    fn pixel(image: &RgbaImage, x: u32, y: u32) -> [u8; 4] {
+        let at = ((y * image.width + x) * 4) as usize;
+        [image.pixels[at], image.pixels[at + 1], image.pixels[at + 2], image.pixels[at + 3]]
+    }
+
+    /// Bounding box `(left, top, right, bottom)` of the pixels `keep` accepts.
+    fn bounds_of(image: &RgbaImage, keep: impl Fn([u8; 4]) -> bool) -> Option<(u32, u32, u32, u32)> {
         let mut bounds: Option<(u32, u32, u32, u32)> = None;
         for y in 0..image.height {
             for x in 0..image.width {
-                if image.pixels[((y * image.width + x) * 4 + 3) as usize] > 32 {
+                if keep(pixel(image, x, y)) {
                     let (l, t, r, b) = bounds.unwrap_or((x, y, x, y));
                     bounds = Some((l.min(x), t.min(y), r.max(x), b.max(y)));
                 }
             }
         }
         bounds
+    }
+
+    fn ink_bounds(image: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
+        bounds_of(image, |pixel| pixel[3] > 32)
     }
 
     #[test]
@@ -125,5 +354,104 @@ mod tests {
         let one = ink_bounds(&rasterize(&spec("Ligne", [0.5, 0.5]))).unwrap();
         let two = ink_bounds(&rasterize(&spec("Ligne\nLigne", [0.5, 0.5]))).unwrap();
         assert!(two.3 - two.1 > (one.3 - one.1) * 2 - 4);
+    }
+
+    #[test]
+    fn alignment_anchors_the_text_by_its_left_centre_or_right() {
+        let aligned = |align| {
+            let mut spec = spec("Titre", [0.5, 0.5]);
+            spec.style.align = align;
+            ink_bounds(&rasterize(&spec)).unwrap()
+        };
+        let (left, centre, right) = (aligned(TextAlign::Left), aligned(TextAlign::Center), aligned(TextAlign::Right));
+        // Left aligned text starts at the anchor, right aligned text ends there.
+        assert!((left.0 as i32 - 160).abs() <= 4, "left starts at {}", left.0);
+        assert!((right.2 as i32 - 160).abs() <= 4, "right ends at {}", right.2);
+        assert!(((centre.0 + centre.2) as i32 / 2 - 160).abs() <= 4);
+        // The same letters, give or take the rounding of their position.
+        assert!((left.2 - left.0).abs_diff(right.2 - right.0) <= 1);
+    }
+
+    #[test]
+    fn the_outline_surrounds_the_glyphs_evenly_in_its_colour() {
+        let plain = rasterize(&spec("O", [0.5, 0.5]));
+        let mut outlined = spec("O", [0.5, 0.5]);
+        // A tenth of 36 px: 3.6 px of red around the letter.
+        outlined.style.outline_width = 0.1;
+        outlined.style.outline_color = [255, 0, 0, 255];
+        let outlined = rasterize(&outlined);
+
+        let (a, b) = (ink_bounds(&plain).unwrap(), ink_bounds(&outlined).unwrap());
+        let growth = [a.0 - b.0, a.1 - b.1, b.2 - a.2, b.3 - a.3];
+        assert!(growth.iter().all(|side| (3..=5).contains(side)), "grew by {growth:?}");
+        // Just outside the letter the outline colour shows; inside, the fill.
+        assert_eq!(pixel(&outlined, b.0 + 1, (b.1 + b.3) / 2), [255, 0, 0, 255]);
+        let filled = bounds_of(&outlined, |pixel| pixel == [255, 200, 0, 255]).unwrap();
+        assert!(filled.0 > b.0 + 2 && filled.2 < b.2 - 2);
+        // The fill itself has not moved.
+        assert_eq!(bounds_of(&plain, |pixel| pixel == [255, 200, 0, 255]), Some(filled));
+    }
+
+    #[test]
+    fn the_shadow_is_a_dark_offset_copy_under_the_text() {
+        let plain = ink_bounds(&rasterize(&spec("T", [0.5, 0.5]))).unwrap();
+        let mut shadowed = spec("T", [0.5, 0.5]);
+        // A quarter of 36 px: 9 px right and down, at 50 %.
+        shadowed.style.shadow_offset = [0.25, 0.25];
+        shadowed.style.shadow_opacity = 0.5;
+        let shadowed = rasterize(&shadowed);
+
+        // Half as opaque as the text: the same edge pixels count at half the alpha.
+        let dark = bounds_of(&shadowed, |pixel| pixel[..3] == [0, 0, 0] && pixel[3] > 16).unwrap();
+        assert_eq!((dark.2, dark.3), (plain.2 + 9, plain.3 + 9));
+        let darkest = shadowed
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|pixel| pixel[..3] == [0, 0, 0])
+            .map(|pixel| pixel[3])
+            .max();
+        assert_eq!(darkest, Some(128));
+        // The text still covers its shadow.
+        let all = ink_bounds(&shadowed).unwrap();
+        assert_eq!((all.0, all.1), (plain.0, plain.1));
+        assert_eq!(pixel(&shadowed, plain.0 + 2, plain.1 + 1), [255, 200, 0, 255]);
+
+        // Without opacity there is no shadow, whatever the offset.
+        let mut hidden = spec("T", [0.5, 0.5]);
+        hidden.style.shadow_offset = [0.25, 0.25];
+        assert_eq!(ink_bounds(&rasterize(&hidden)), Some(plain));
+    }
+
+    #[test]
+    fn a_font_file_changes_the_letters_and_a_missing_one_falls_back() {
+        let reference = rasterize(&spec("Wagon", [0.5, 0.5]));
+        let mut missing = spec("Wagon", [0.5, 0.5]);
+        missing.style.font = Some(PathBuf::from("Z:/vegars/no-such-font.ttf"));
+        assert_eq!(rasterize(&missing), reference);
+
+        // Any font of the system will do; skipped where none is installed.
+        let Some(font) = crate::fonts::system_fonts().into_iter().next() else {
+            eprintln!("no system font found: skipped");
+            return;
+        };
+        let mut other = spec("Wagon", [0.5, 0.5]);
+        other.style.font = Some(font.path.clone());
+        let drawn = rasterize(&other);
+        assert!(ink_bounds(&drawn).is_some(), "{} drew nothing", font.path.display());
+    }
+
+    #[test]
+    fn distances_are_exact() {
+        // One glyph pixel in the middle of a 7x5 field.
+        let mut coverage = vec![0.0; 35];
+        coverage[2 * 7 + 3] = 1.0;
+        let field = distances(&coverage, 7, Region { left: 0, top: 0, right: 7, bottom: 5 });
+        assert_eq!(field[2 * 7 + 3], 0.0);
+        assert_eq!(field[2 * 7], 3.0);
+        assert_eq!(field[3], 2.0);
+        assert!((field[0] - 13.0_f32.sqrt()).abs() < 1e-5);
+        assert!((field[4 * 7 + 6] - 13.0_f32.sqrt()).abs() < 1e-5);
     }
 }

@@ -25,6 +25,44 @@ pub struct EventSpec {
     pub source_offset: Time,
 }
 
+/// How the lines of a title sit on its anchor point.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TextAlign {
+    Left,
+    #[default]
+    Center,
+    Right,
+}
+
+/// Look of a title beyond its size and colour.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TextStyle {
+    /// Font file; `None` for the bundled font.
+    pub font: Option<std::path::PathBuf>,
+    pub align: TextAlign,
+    /// Thickness of the outline, as a fraction of the text height; 0 for none.
+    pub outline_width: f32,
+    pub outline_color: [u8; 4],
+    /// Offset of the drop shadow, as a fraction of the text height.
+    pub shadow_offset: [f32; 2],
+    /// Opacity of the drop shadow; 0 for none.
+    pub shadow_opacity: f32,
+}
+
+impl Default for TextStyle {
+    fn default() -> Self {
+        Self {
+            font: None,
+            align: TextAlign::Center,
+            outline_width: 0.0,
+            outline_color: [0, 0, 0, 255],
+            shadow_offset: [0.06, 0.06],
+            shadow_opacity: 0.0,
+        }
+    }
+}
+
 /// What an event shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub enum EventContent {
@@ -42,8 +80,12 @@ pub enum EventContent {
         /// Text height as a fraction of the frame height.
         size: f32,
         color: [u8; 4],
-        /// Centre of the text in the frame, from `[0, 0]` (top left) to `[1, 1]`.
+        /// Anchor of the text in the frame, from `[0, 0]` (top left) to `[1, 1]`.
         position: [f32; 2],
+        /// Font, alignment, outline and shadow. Titles saved before these
+        /// existed load with the plain style.
+        #[serde(default)]
+        style: TextStyle,
     },
 }
 
@@ -53,7 +95,13 @@ impl EventContent {
     }
 
     pub fn default_text() -> Self {
-        EventContent::Text { text: "Titre".to_owned(), size: 0.12, color: [0xFF; 4], position: [0.5, 0.5] }
+        EventContent::Text {
+            text: "Titre".to_owned(),
+            size: 0.12,
+            color: [0xFF; 4],
+            position: [0.5, 0.5],
+            style: TextStyle::default(),
+        }
     }
 
     /// Whether the event is generated rather than read from a media file.
@@ -253,6 +301,21 @@ mod tests {
         assert_eq!(e.level_at(Time::from_secs(10)), 1.0);
         assert_eq!(e.level_at(Time::from_secs(12)), 0.5);
         assert_eq!(e.level_at(Time::from_secs(13)), 0.25);
+    }
+
+    #[test]
+    fn titles_saved_without_a_style_load_with_the_plain_one() {
+        let json = r#"{"Text":{"text":"Fin","size":0.1,"color":[255,255,255,255],"position":[0.5,0.5]}}"#;
+        let EventContent::Text { text, style, .. } = serde_json::from_str::<EventContent>(json).unwrap() else {
+            panic!("not a title");
+        };
+        assert_eq!((text.as_str(), style), ("Fin", TextStyle::default()));
+
+        // A style round-trips, and a partial one is completed.
+        let partial: TextStyle = serde_json::from_str(r#"{"align":"Right","outline_width":0.05}"#).unwrap();
+        assert_eq!(partial, TextStyle { align: TextAlign::Right, outline_width: 0.05, ..Default::default() });
+        let json = serde_json::to_string(&partial).unwrap();
+        assert_eq!(serde_json::from_str::<TextStyle>(&json).unwrap(), partial);
     }
 
     #[test]

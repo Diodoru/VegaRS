@@ -410,7 +410,7 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: 
             });
             "solid"
         }
-        EventContent::Text { text, size, color, position } => {
+        EventContent::Text { text, size, color, position, .. } => {
             ui.separator();
             Grid::new("title_properties").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Texte");
