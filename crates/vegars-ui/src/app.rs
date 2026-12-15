@@ -8,9 +8,12 @@ use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
 use crate::audio::AudioClock;
+use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
+use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
+use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
@@ -29,6 +32,11 @@ pub struct VegarsApp {
     dock: DockState<Tab>,
     panels: Panels,
     render: RenderDialog,
+    /// User preferences, mirrored to `config.json`.
+    config: UserConfig,
+    config_store: ConfigStore,
+    /// Periodic `.vrs.bak` backup of unsaved work.
+    autosave: Autosave,
     /// The "unsaved changes" question is on screen.
     confirm_close: bool,
     /// The user decided: the window may close without asking again.
@@ -55,13 +63,44 @@ impl VegarsApp {
             let ctx = creation.egui_ctx.clone();
             preview.set_waker(move || ctx.request_repaint());
         }
+        let (config_store, config) = ConfigStore::open(config::config_path(), Instant::now());
+        let mut panels = panels;
+        panels.explorer = ExplorerState::starting_in(config.default_dir.clone());
+        panels.explorer.view = config.explorer_view;
+        panels.media.view = config.media_view;
+        let mut render = RenderDialog::default();
+        if let Some(preset) = &config.export_preset {
+            render.select_preset(preset);
+        }
+        // Restore the panels as they were left, if that layout is still valid.
+        let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
             editor,
-            dock: dock::default_layout(),
+            dock: layout.unwrap_or_else(dock::default_layout),
             panels,
-            render: RenderDialog::default(),
+            render,
+            config,
+            config_store,
+            autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
             confirm_close: false,
             allow_close: false,
+        }
+    }
+
+    /// Bring the configuration up to date with the state of the interface.
+    fn collect_config(&mut self) {
+        self.config.explorer_view = self.panels.explorer.view;
+        self.config.default_dir = self.panels.explorer.default_dir.clone();
+        self.config.media_view = self.panels.media.view;
+        self.config.layout = dock::layout_to_text(&self.dock);
+        self.config.export_preset = Some(self.render.preset_name().to_owned());
+    }
+
+    /// Write the configuration when it changed; checked every few seconds.
+    fn sync_config(&mut self, now: Instant, force: bool) {
+        if force || self.config_store.is_due(now) {
+            self.collect_config();
+            self.config_store.save_if_changed(&self.config, now);
         }
     }
 
@@ -121,10 +160,12 @@ impl VegarsApp {
     /// Run a file command, asking for a file when one is needed.
     fn file_action(&mut self, action: FileAction, now: Instant) {
         let dialog = || rfd::FileDialog::new().add_filter("Projet VegaRS", &[PROJECT_EXTENSION]);
+        // Backups are ordinary project files: they open like any other.
+        let with_backups = || dialog().add_filter("Sauvegarde automatique VegaRS", &[BACKUP_SUFFIX]);
         match action {
             FileAction::Render => self.render.show_window(&self.editor),
             FileAction::Open => {
-                if let Some(path) = dialog().set_title("Ouvrir un projet").pick_file() {
+                if let Some(path) = with_backups().set_title("Ouvrir un projet").pick_file() {
                     self.editor.open_project(&path, now);
                 }
             }
@@ -263,6 +304,26 @@ impl VegarsApp {
             });
 
             ui.menu_button("Affichage", |ui| {
+                // Three layouts of the user's own, like the Vegas window layouts.
+                for slot in 0..LAYOUT_SLOTS {
+                    if ui.button(format!("Enregistrer la disposition {}", slot + 1)).clicked() {
+                        self.config.saved_layouts[slot] = dock::layout_to_text(&self.dock);
+                        editor.status = format!("Disposition {} enregistrée", slot + 1);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for slot in 0..LAYOUT_SLOTS {
+                    let saved = self.config.saved_layouts[slot].as_deref().and_then(dock::layout_from_text);
+                    let button = egui::Button::new(format!("Charger la disposition {}", slot + 1));
+                    if ui.add_enabled(saved.is_some(), button).clicked() {
+                        if let Some(saved) = saved {
+                            self.dock = saved;
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button("Réinitialiser la disposition").clicked() {
                     self.dock = dock::default_layout();
                     ui.close();
@@ -375,10 +436,23 @@ impl eframe::App for VegarsApp {
             }
         }
         Self::paint_drag_ghost(&ctx);
+        self.sync_config(now, false);
+        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         if self.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.
             ctx.request_repaint();
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_on_exit();
+    }
+}
+
+impl VegarsApp {
+    /// Last chance to save the preferences, when the window closes.
+    fn save_on_exit(&mut self) {
+        self.sync_config(Instant::now(), true);
     }
 }
 

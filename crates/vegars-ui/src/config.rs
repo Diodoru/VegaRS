@@ -1,0 +1,207 @@
+//! User preferences and working environment, kept in `config.json` in the
+//! user's configuration folder (`%APPDATA%\VegaRS` on Windows).
+//!
+//! This is about the person and the machine, not about a project: the
+//! explorer's default folder, view modes, the last export preset and the
+//! arrangement of the panels. Projects are `.vrs` files (see
+//! [`vegars_core::persist`]).
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use crate::panels::explorer::ExplorerView;
+use crate::panels::media::ViewMode;
+use serde::{Deserialize, Serialize};
+
+/// Number of panel layouts the user can save and recall.
+pub const LAYOUT_SLOTS: usize = 3;
+/// How often the configuration is checked for changes to write.
+const CHECK_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserConfig {
+    /// Folder the explorer starts in.
+    pub default_dir: Option<PathBuf>,
+    /// How the explorer shows folders.
+    pub explorer_view: ExplorerView,
+    /// How the project media are shown.
+    pub media_view: ViewMode,
+    /// Name of the last export preset used.
+    pub export_preset: Option<String>,
+    /// Arrangement of the panels when the application was last used, as
+    /// written by `dock::layout_to_text`.
+    pub layout: Option<String>,
+    /// Arrangements saved by the user from the View menu.
+    pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
+}
+
+/// Environment variable that moves the configuration folder, for a portable
+/// installation or to try things without touching the usual settings.
+pub const CONFIG_DIR_VARIABLE: &str = "VEGARS_CONFIG_DIR";
+
+/// The configuration folder: `explicit` if given, the platform's otherwise.
+fn resolve_config_dir(explicit: Option<std::ffi::OsString>, platform: Option<PathBuf>) -> Option<PathBuf> {
+    match explicit.filter(|value| !value.is_empty()) {
+        Some(explicit) => Some(PathBuf::from(explicit)),
+        None => platform.map(|dir| dir.join("VegaRS")),
+    }
+}
+
+/// Folder holding the files VegaRS keeps for the user.
+pub fn config_dir() -> Option<PathBuf> {
+    resolve_config_dir(std::env::var_os(CONFIG_DIR_VARIABLE), dirs::config_dir())
+}
+
+/// Location of the configuration file.
+pub fn config_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join("config.json"))
+}
+
+impl UserConfig {
+    /// Read the configuration. A missing or unreadable file gives the
+    /// defaults: preferences must never prevent the application from starting.
+    pub fn load(path: &Path) -> Self {
+        std::fs::read_to_string(path).ok().and_then(|json| serde_json::from_str(&json).ok()).unwrap_or_default()
+    }
+
+    pub fn to_json(&self) -> String {
+        // Serialising plain data to a string cannot fail.
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+}
+
+/// Write `contents` to `path` through a temporary file, creating the folder.
+pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut temporary = path.as_os_str().to_owned();
+    temporary.push(".tmp");
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Keeps the configuration file up to date: it is rewritten when the
+/// configuration has changed, checked at most every [`CHECK_INTERVAL`].
+pub struct ConfigStore {
+    path: Option<PathBuf>,
+    /// What the file currently contains.
+    written: String,
+    last_check: Instant,
+}
+
+impl ConfigStore {
+    /// Load the configuration at `path` (`None`: nothing is read or written).
+    pub fn open(path: Option<PathBuf>, now: Instant) -> (Self, UserConfig) {
+        let config = path.as_deref().map(UserConfig::load).unwrap_or_default();
+        (Self { path, written: config.to_json(), last_check: now }, config)
+    }
+
+    /// Whether it is time to look for changes again.
+    pub fn is_due(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.last_check) >= CHECK_INTERVAL
+    }
+
+    /// Write `config` if it differs from the file. Returns whether it was written.
+    pub fn save_if_changed(&mut self, config: &UserConfig, now: Instant) -> bool {
+        self.last_check = now;
+        let json = config.to_json();
+        let Some(path) = self.path.as_deref().filter(|_| json != self.written) else { return false };
+        // A failed write (read-only folder...) is retried at the next change.
+        if write_atomically(path, &json).is_err() {
+            return false;
+        }
+        self.written = json;
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_file(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vegars-config-{}-{name}", std::process::id())).join("config.json")
+    }
+
+    fn sample() -> UserConfig {
+        UserConfig {
+            default_dir: Some(PathBuf::from("D:/captures OBS")),
+            explorer_view: ExplorerView::Small,
+            media_view: ViewMode::List,
+            export_preset: Some("720p".to_owned()),
+            layout: Some("(tabs: [1, 2, 3])".to_owned()),
+            saved_layouts: [None, Some("slot 2".to_owned()), None],
+        }
+    }
+
+    #[test]
+    fn the_configuration_survives_a_round_trip() {
+        let path = temp_file("roundtrip");
+        write_atomically(&path, &sample().to_json()).unwrap();
+        let loaded = UserConfig::load(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(loaded, sample());
+    }
+
+    #[test]
+    fn missing_broken_or_partial_files_fall_back_to_defaults() {
+        assert_eq!(UserConfig::load(Path::new("Z:/vegars/none/config.json")), UserConfig::default());
+
+        let path = temp_file("broken");
+        write_atomically(&path, "{ not json").unwrap();
+        assert_eq!(UserConfig::load(&path), UserConfig::default());
+
+        // A file from another version: unknown fields are ignored, missing ones take their default.
+        write_atomically(&path, r#"{ "export_preset": "Source", "from_the_future": 42 }"#).unwrap();
+        let partial = UserConfig::load(&path);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(partial, UserConfig { export_preset: Some("Source".to_owned()), ..Default::default() });
+    }
+
+    #[test]
+    fn the_store_writes_only_what_changed_and_not_too_often() {
+        let path = temp_file("store");
+        let start = Instant::now();
+        let (mut store, mut config) = ConfigStore::open(Some(path.clone()), start);
+        assert_eq!(config, UserConfig::default());
+        assert!(!store.is_due(start + Duration::from_millis(500)));
+        assert!(store.is_due(start + CHECK_INTERVAL));
+
+        // Nothing changed: nothing is written, not even the file.
+        assert!(!store.save_if_changed(&config, start));
+        assert!(!path.exists());
+
+        config.default_dir = Some(PathBuf::from("C:/videos"));
+        assert!(store.save_if_changed(&config, start));
+        assert!(!store.save_if_changed(&config, start));
+        assert_eq!(UserConfig::load(&path), config);
+
+        // Reopening gives back what was saved.
+        let (_, reloaded) = ConfigStore::open(Some(path.clone()), start);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+        assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn the_configuration_folder_can_be_moved() {
+        let platform = Some(PathBuf::from("C:/Users/moi/AppData/Roaming"));
+        let usual = Some(PathBuf::from("C:/Users/moi/AppData/Roaming").join("VegaRS"));
+        assert_eq!(resolve_config_dir(None, platform.clone()), usual);
+        assert_eq!(
+            resolve_config_dir(Some("E:/portable".into()), platform.clone()),
+            Some(PathBuf::from("E:/portable"))
+        );
+        // An empty variable is as good as none.
+        assert_eq!(resolve_config_dir(Some("".into()), platform), usual);
+        assert_eq!(resolve_config_dir(None, None), None);
+    }
+
+    #[test]
+    fn without_a_path_nothing_is_written() {
+        let (mut store, config) = ConfigStore::open(None, Instant::now());
+        let changed = UserConfig { export_preset: Some("720p".to_owned()), ..config };
+        assert!(!store.save_if_changed(&changed, Instant::now()));
+    }
+}

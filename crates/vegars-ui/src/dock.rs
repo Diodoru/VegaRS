@@ -25,7 +25,7 @@ use crate::preview_gpu::PreviewRenderer;
 use crate::theme;
 use crate::timeline::TimelinePanel;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
     Explorer,
     ProjectMedia,
@@ -63,6 +63,28 @@ pub fn default_layout() -> DockState<Tab> {
     let [_tabs, preview] = surface.split_right(top, 0.36, vec![Tab::Preview]);
     surface.split_right(preview, 0.9, vec![Tab::MasterBus]);
     state
+}
+
+impl Tab {
+    pub const ALL: [Tab; 7] =
+        [Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx, Tab::Preview, Tab::MasterBus, Tab::Timeline];
+}
+
+/// A layout as text, to keep in the user configuration. The format is RON
+/// rather than JSON because a layout holds infinite rectangles until it has
+/// been shown once, which JSON cannot represent.
+pub fn layout_to_text(dock: &DockState<Tab>) -> Option<String> {
+    ron::to_string(dock).ok()
+}
+
+/// Rebuild a layout saved by [`layout_to_text`]. `None` if it cannot be
+/// read or does not hold every tab exactly once (a layout from another
+/// version must not make a panel unreachable).
+pub fn layout_from_text(text: &str) -> Option<DockState<Tab>> {
+    let dock: DockState<Tab> = ron::from_str(text).ok()?;
+    let tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, tab)| *tab).collect();
+    let complete = tabs.len() == Tab::ALL.len() && Tab::ALL.iter().all(|tab| tabs.contains(tab));
+    complete.then_some(dock)
 }
 
 /// State owned by the tabs themselves.
@@ -153,6 +175,30 @@ pub fn show(ui: &mut Ui, dock: &mut DockState<Tab>, editor: &mut Editor, panels:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn layouts_survive_a_round_trip_through_the_configuration() {
+        let mut dock = default_layout();
+        // Something the user did: bring another tab to the front.
+        let tab = dock.find_tab(&Tab::Transitions).unwrap();
+        dock.set_active_tab(tab).unwrap();
+
+        let text = layout_to_text(&dock).unwrap();
+        let restored = layout_from_text(&text).unwrap();
+
+        assert_eq!(layout_to_text(&restored), Some(text));
+        assert_eq!(restored.iter_all_tabs().count(), Tab::ALL.len());
+        assert_eq!(restored.find_tab(&Tab::Transitions), dock.find_tab(&Tab::Transitions));
+    }
+
+    #[test]
+    fn incomplete_or_foreign_layouts_are_refused() {
+        assert!(layout_from_text("(not: \"a layout\")").is_none());
+        assert!(layout_from_text("").is_none());
+        // A layout missing panels would leave them unreachable.
+        let partial: DockState<Tab> = DockState::new(vec![Tab::Timeline, Tab::Preview]);
+        assert!(layout_from_text(&layout_to_text(&partial).unwrap()).is_none());
+    }
 
     #[test]
     fn default_layout_contains_every_tab_once() {
