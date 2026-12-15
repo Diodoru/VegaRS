@@ -7,13 +7,16 @@
 //! read the same parameters.
 
 use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Once, OnceLock};
 
 use egui::{Grid, RichText, Slider, Ui};
 use std::time::Instant;
 
 use vegars_core::{
-    Edit, Event, EventContent, EventId, Interpolation, Time, TrackKind, Transform2D, TransformKey, VideoFx,
+    Edit, Event, EventContent, EventId, Interpolation, TextAlign, Time, TrackKind, Transform2D, TransformKey, VideoFx,
 };
+use vegars_render::FontEntry;
 
 use crate::icons;
 
@@ -396,6 +399,55 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     });
 }
 
+/// Alignments offered for titles, with their French names.
+const ALIGNMENTS: [(TextAlign, &str); 3] =
+    [(TextAlign::Left, "Gauche"), (TextAlign::Center, "Centre"), (TextAlign::Right, "Droite")];
+
+/// The fonts installed on the system, listed once on a background thread.
+/// `None` until the list is ready.
+fn system_fonts() -> Option<&'static [FontEntry]> {
+    static FONTS: OnceLock<Vec<FontEntry>> = OnceLock::new();
+    static STARTED: Once = Once::new();
+    STARTED.call_once(|| {
+        std::thread::spawn(|| {
+            // Set once, by this thread only.
+            let _ = FONTS.set(vegars_render::system_fonts());
+        });
+    });
+    FONTS.get().map(Vec::as_slice)
+}
+
+/// Name shown for a title font: the file name without its extension.
+pub fn font_label(font: Option<&Path>) -> String {
+    match font {
+        None => "Par défaut (Ubuntu Light)".to_owned(),
+        Some(path) => {
+            path.file_stem().map_or_else(|| path.display().to_string(), |stem| stem.to_string_lossy().into_owned())
+        }
+    }
+}
+
+/// Drop-down listing the bundled font and the fonts of the system.
+fn font_picker(ui: &mut Ui, font: &mut Option<PathBuf>) {
+    egui::ComboBox::from_id_salt("title_font").selected_text(font_label(font.as_deref())).width(220.0).show_ui(
+        ui,
+        |ui| {
+            ui.selectable_value(font, None, font_label(None));
+            match system_fonts() {
+                Some(fonts) => {
+                    for entry in fonts {
+                        ui.selectable_value(font, Some(entry.path.clone()), &entry.name);
+                    }
+                }
+                None => {
+                    ui.weak("Recherche des polices du système...");
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+                }
+            }
+        },
+    );
+}
+
 /// Colour and text properties of generated media.
 fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: &EventContent) {
     let mut edited = content.clone();
@@ -410,11 +462,14 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: 
             });
             "solid"
         }
-        EventContent::Text { text, size, color, position, .. } => {
+        EventContent::Text { text, size, color, position, style } => {
             ui.separator();
             Grid::new("title_properties").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Texte");
                 finished |= ui.text_edit_singleline(text).lost_focus();
+                ui.end_row();
+                ui.label("Police");
+                font_picker(ui, &mut style.font);
                 ui.end_row();
                 ui.label("Taille");
                 finished |= ui.add(Slider::new(size, 0.02..=0.6).max_decimals(2)).drag_stopped();
@@ -422,11 +477,36 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: 
                 ui.label("Couleur");
                 ui.color_edit_button_srgba_unmultiplied(color);
                 ui.end_row();
+                ui.label("Alignement");
+                ui.horizontal(|ui| {
+                    for (align, label) in ALIGNMENTS {
+                        ui.selectable_value(&mut style.align, align, label);
+                    }
+                });
+                ui.end_row();
                 ui.label("Position X");
                 finished |= ui.add(Slider::new(&mut position[0], 0.0..=1.0).max_decimals(2)).drag_stopped();
                 ui.end_row();
                 ui.label("Position Y");
                 finished |= ui.add(Slider::new(&mut position[1], 0.0..=1.0).max_decimals(2)).drag_stopped();
+                ui.end_row();
+                ui.label("Contour");
+                ui.horizontal(|ui| {
+                    let width = Slider::new(&mut style.outline_width, 0.0..=0.25).max_decimals(3);
+                    finished |=
+                        ui.add(width).on_hover_text("Épaisseur, en fraction de la hauteur du texte").drag_stopped();
+                    ui.color_edit_button_srgba_unmultiplied(&mut style.outline_color);
+                });
+                ui.end_row();
+                ui.label("Ombre portée");
+                let opacity = Slider::new(&mut style.shadow_opacity, 0.0..=1.0).max_decimals(2);
+                finished |= ui.add(opacity).on_hover_text("Opacité ; 0 pour aucune ombre").drag_stopped();
+                ui.end_row();
+                ui.label("Décalage X");
+                finished |= ui.add(Slider::new(&mut style.shadow_offset[0], -0.5..=0.5).max_decimals(2)).drag_stopped();
+                ui.end_row();
+                ui.label("Décalage Y");
+                finished |= ui.add(Slider::new(&mut style.shadow_offset[1], -0.5..=0.5).max_decimals(2)).drag_stopped();
                 ui.end_row();
             });
             "title"
@@ -476,6 +556,15 @@ mod tests {
         }
         assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: [5.0, 5.0], rotation: 180.0 });
         assert_eq!(transform, transform.clamped());
+    }
+
+    #[test]
+    fn fonts_are_named_after_their_file_and_every_alignment_is_offered() {
+        assert_eq!(font_label(None), "Par défaut (Ubuntu Light)");
+        assert_eq!(font_label(Some(Path::new("C:/Windows/Fonts/Bahnschrift.ttf"))), "Bahnschrift");
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            assert_eq!(ALIGNMENTS.iter().filter(|(offered, _)| *offered == align).count(), 1);
+        }
     }
 
     #[test]
