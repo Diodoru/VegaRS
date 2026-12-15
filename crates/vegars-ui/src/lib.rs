@@ -14,6 +14,7 @@ pub mod icons;
 pub mod import;
 pub mod panels;
 pub mod placeholder;
+pub mod preview_gpu;
 pub mod shortcuts;
 pub mod snap;
 pub mod theme;

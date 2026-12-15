@@ -1,5 +1,5 @@
-//! Synthetic content standing in for real media until the media layer is
-//! connected (phase 3): a deterministic waveform and a colour per event.
+//! Synthetic content of events that have no media (the test clips): a
+//! deterministic waveform and a colour per event.
 //!
 //! Both are functions of the *source* time, so splitting, trimming and
 //! time-stretching an event visibly transform its content the way they will
@@ -19,10 +19,7 @@ fn hash(mut value: u64) -> u64 {
 /// Stable identity of an event's content: its media when it has one, its
 /// name otherwise. The two halves of a split share it.
 pub fn content_seed(event: &Event) -> u64 {
-    match event.media {
-        Some(media) => hash(media.0),
-        None => event.name.bytes().fold(0xCBF2_9CE4_8422_2325, |acc, byte| hash(acc ^ u64::from(byte))),
-    }
+    vegars_render::content_seed(event)
 }
 
 /// Peak amplitude (0..=1) of the synthetic waveform at a source position.
@@ -36,10 +33,11 @@ pub fn amplitude(seed: u64, source: Time) -> f32 {
     (phrase * (0.25 + 0.45 * beat + 0.30 * grain)).clamp(0.0, 1.0) as f32
 }
 
-/// Colour standing in for the picture of a video event.
-pub fn picture_color(id_seed: u64) -> Color32 {
-    let hue = (id_seed % 360) as f32 / 360.0;
-    egui::ecolor::Hsva::new(hue, 0.55, 0.75, 1.0).into()
+/// Colour standing in for the picture of a video event: the one the
+/// compositor shows in the preview.
+pub fn picture_color(seed: u64) -> Color32 {
+    let [r, g, b] = vegars_render::placeholder_rgb(seed).map(|channel| (channel * 255.0).round() as u8);
+    Color32::from_rgb(r, g, b)
 }
 
 /// Per-event colour seed that differs between events sharing content.

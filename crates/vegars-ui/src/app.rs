@@ -11,6 +11,7 @@ use crate::audio::AudioClock;
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
+use crate::preview_gpu::PreviewRenderer;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
 
@@ -34,7 +35,13 @@ impl VegarsApp {
         editor.library.set_waker(move || ctx.request_repaint());
         let ctx = creation.egui_ctx.clone();
         editor.thumbnails.set_waker(move || ctx.request_repaint());
-        Self { editor, dock: dock::default_layout(), panels: Panels::default() }
+        let preview = creation.wgpu_render_state.as_ref().map(PreviewRenderer::new);
+        let panels = Panels { preview, ..Default::default() };
+        if let Some(preview) = &panels.preview {
+            let ctx = creation.egui_ctx.clone();
+            preview.set_waker(move || ctx.request_repaint());
+        }
+        Self { editor, dock: dock::default_layout(), panels }
     }
 
     /// Run a file command, asking for a file when one is needed.
