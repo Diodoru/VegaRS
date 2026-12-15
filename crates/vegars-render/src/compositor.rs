@@ -476,9 +476,15 @@ impl Compositor {
                 params.color = *color;
                 Some((params, None, frame_aspect))
             }
-            LayerContent::Text { text, size, color, position } => {
-                let spec =
-                    TextSpec { text: text.clone(), size: *size, color: *color, position: *position, frame: frame_size };
+            LayerContent::Text { text, size, color, position, style } => {
+                let spec = TextSpec {
+                    text: text.clone(),
+                    size: *size,
+                    color: *color,
+                    position: *position,
+                    style: style.clone(),
+                    frame: frame_size,
+                };
                 let picture = self.text_picture(spec);
                 params.row0[3] = picture.mode;
                 Some((params, Some(picture), frame_aspect))
