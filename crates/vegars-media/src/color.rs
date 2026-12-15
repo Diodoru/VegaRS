@@ -61,6 +61,44 @@ pub fn yuv_to_rgb(y: u8, u: u8, v: u8, matrix: ColorMatrix, full_range: bool) ->
     [luma + r_v * cr, luma + g_u * cb + g_v * cr, luma + b_u * cb].map(|channel| channel.clamp(0.0, 1.0))
 }
 
+/// Convert tightly packed RGBA to video-range planar Y'CbCr 4:2:0 (the
+/// inverse of [`yuv_to_rgb`]); alpha is ignored. Returns the Y, U and V
+/// planes, or `None` if the size is odd or does not match the data.
+pub fn rgba_to_yuv420(rgba: &[u8], width: u32, height: u32, matrix: ColorMatrix) -> Option<[Vec<u8>; 3]> {
+    let (width, height) = (width as usize, height as usize);
+    if width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0 || rgba.len() != width * height * 4 {
+        return None;
+    }
+    let [kr, kb] = matrix.luma_weights();
+    let kg = 1.0 - kr - kb;
+    let luma_of =
+        |pixel: &[u8]| (kr * f32::from(pixel[0]) + kg * f32::from(pixel[1]) + kb * f32::from(pixel[2])) / 255.0;
+
+    let mut y_plane = Vec::with_capacity(width * height);
+    for pixel in rgba.as_chunks::<4>().0 {
+        y_plane.push((16.0 + 219.0 * luma_of(pixel)).round() as u8);
+    }
+    let (mut u_plane, mut v_plane) = (Vec::with_capacity(width * height / 4), Vec::with_capacity(width * height / 4));
+    for row in (0..height).step_by(2) {
+        for column in (0..width).step_by(2) {
+            // Chroma is shared by a block of four pixels: average them.
+            let (mut red, mut blue, mut luma) = (0.0, 0.0, 0.0);
+            for (dy, dx) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                let pixel = &rgba[((row + dy) * width + column + dx) * 4..][..4];
+                red += f32::from(pixel[0]) / 255.0;
+                blue += f32::from(pixel[2]) / 255.0;
+                luma += luma_of(pixel);
+            }
+            let (red, blue, luma) = (red / 4.0, blue / 4.0, luma / 4.0);
+            let cb = (blue - luma) / (2.0 * (1.0 - kb));
+            let cr = (red - luma) / (2.0 * (1.0 - kr));
+            u_plane.push((128.0 + 224.0 * cb).round().clamp(0.0, 255.0) as u8);
+            v_plane.push((128.0 + 224.0 * cr).round().clamp(0.0, 255.0) as u8);
+        }
+    }
+    Some([y_plane, u_plane, v_plane])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,6 +125,29 @@ mod tests {
         assert!(close(yuv_to_rgb(81, 90, 240, ColorMatrix::Bt601, false), [1.0, 0.0, 0.0]));
         // Pure blue in BT.709.
         assert!(close(yuv_to_rgb(32, 240, 118, ColorMatrix::Bt709, false), [0.0, 0.0, 1.0]));
+    }
+
+    #[test]
+    fn rgb_survives_a_round_trip_through_yuv() {
+        for matrix in [ColorMatrix::Bt601, ColorMatrix::Bt709] {
+            for color in [[255_u8, 0, 0], [0, 255, 0], [0, 0, 255], [230, 120, 20], [12, 200, 180], [128, 128, 128]] {
+                let rgba: Vec<u8> = [color[0], color[1], color[2], 255].repeat(4);
+                let [y, u, v] = rgba_to_yuv420(&rgba, 2, 2, matrix).unwrap();
+                assert_eq!((y.len(), u.len(), v.len()), (4, 1, 1));
+                let back = yuv_to_rgb(y[0], u[0], v[0], matrix, false);
+                assert!(close(back, color.map(|channel| f32::from(channel) / 255.0)), "{color:?} -> {back:?}");
+            }
+        }
+        // Standard code values of pure red in BT.709.
+        let red = rgba_to_yuv420(&[255, 0, 0, 255].repeat(4), 2, 2, ColorMatrix::Bt709).unwrap();
+        assert_eq!((red[0][0], red[1][0], red[2][0]), (63, 102, 240));
+    }
+
+    #[test]
+    fn conversion_rejects_sizes_that_do_not_fit() {
+        assert!(rgba_to_yuv420(&[0; 16], 2, 2, ColorMatrix::Bt709).is_some());
+        assert!(rgba_to_yuv420(&[0; 12], 3, 1, ColorMatrix::Bt709).is_none());
+        assert!(rgba_to_yuv420(&[0; 15], 2, 2, ColorMatrix::Bt709).is_none());
     }
 
     #[test]

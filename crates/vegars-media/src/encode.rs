@@ -1,0 +1,315 @@
+//! MP4 export: H.264 video and AAC audio muxed with FFmpeg.
+
+use std::path::{Path, PathBuf};
+
+use ffmpeg_next as ffmpeg;
+use ffmpeg_next::format::sample::{Sample, Type as SampleType};
+use ffmpeg_next::format::Pixel;
+use ffmpeg_next::util::color;
+use ffmpeg_next::{codec, encoder, frame, ChannelLayout, Dictionary, Packet, Rational};
+use vegars_core::FrameRate;
+
+use crate::color::{rgba_to_yuv420, ColorMatrix};
+use crate::error::MediaError;
+use crate::probe;
+
+/// Sample rate of the exported audio, which is also the rate of the mixer.
+pub const EXPORT_AUDIO_RATE: u32 = crate::pcm::PCM_RATE;
+
+/// What to encode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExportSettings {
+    /// Frame size in pixels; both must be even.
+    pub width: u32,
+    pub height: u32,
+    pub frame_rate: FrameRate,
+    /// Video bit rate, in bits per second.
+    pub video_bitrate: usize,
+    /// Audio bit rate, in bits per second.
+    pub audio_bitrate: usize,
+}
+
+/// Writes the packets an encoder has ready to the output file.
+macro_rules! drain {
+    ($encoder:expr, $output:expr, $stream:expr, $from:expr, $to:expr, $duration:expr) => {{
+        let mut packet = Packet::empty();
+        let mut result = Ok(());
+        while $encoder.receive_packet(&mut packet).is_ok() {
+            packet.set_stream($stream);
+            // Encoders do not all say how long a packet lasts; players need
+            // it to know the frame rate and the length of the last frame.
+            if let Some(duration) = $duration {
+                packet.set_duration(duration);
+            }
+            packet.rescale_ts($from, $to);
+            if let Err(error) = packet.write_interleaved(&mut $output) {
+                result = Err(error);
+                break;
+            }
+        }
+        result
+    }};
+}
+
+pub struct Mp4Encoder {
+    path: PathBuf,
+    settings: ExportSettings,
+    output: ffmpeg::format::context::Output,
+    video: encoder::video::Encoder,
+    audio: encoder::audio::Encoder,
+    /// Time bases of the encoders and of their streams in the file.
+    video_bases: (Rational, Rational),
+    audio_bases: (Rational, Rational),
+    video_frames: i64,
+    audio_samples: i64,
+    /// Audio waiting for a full encoder frame, interleaved stereo.
+    pending_audio: Vec<f32>,
+    /// Frames per audio packet, imposed by the AAC encoder.
+    audio_frame_size: usize,
+}
+
+// The FFmpeg contexts are only ever used through `&mut self`.
+unsafe impl Send for Mp4Encoder {}
+
+impl Mp4Encoder {
+    /// Create `path` and write the file header.
+    pub fn create(path: &Path, settings: &ExportSettings) -> Result<Self, MediaError> {
+        probe::init();
+        let on_error = MediaError::ffmpeg(path);
+        if settings.width == 0
+            || settings.height == 0
+            || !settings.width.is_multiple_of(2)
+            || !settings.height.is_multiple_of(2)
+        {
+            return Err(MediaError::Encoder(format!("frame size {}x{} must be even", settings.width, settings.height)));
+        }
+        let mut output = ffmpeg::format::output(path).map_err(&on_error)?;
+        let global_header = output.format().flags().contains(ffmpeg::format::Flags::GLOBAL_HEADER);
+
+        // Video: H.264, tagged BT.709 like the pixels it is given.
+        let h264 = encoder::find_by_name("libx264")
+            .or_else(|| encoder::find(codec::Id::H264))
+            .ok_or_else(|| MediaError::Encoder("no H.264 encoder in this FFmpeg build".to_owned()))?;
+        let rate = Rational::new(settings.frame_rate.num as i32, settings.frame_rate.den as i32);
+        let mut video = codec::context::Context::new_with_codec(h264).encoder().video().map_err(&on_error)?;
+        video.set_width(settings.width);
+        video.set_height(settings.height);
+        video.set_format(Pixel::YUV420P);
+        video.set_time_base(rate.invert());
+        video.set_frame_rate(Some(rate));
+        video.set_bit_rate(settings.video_bitrate);
+        video.set_gop((settings.frame_rate.as_f64() * 2.0).round().max(1.0) as u32);
+        video.set_colorspace(color::Space::BT709);
+        video.set_color_range(color::Range::MPEG);
+        if global_header {
+            video.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let mut options = Dictionary::new();
+        options.set("preset", "veryfast");
+        let video = video.open_with(options).map_err(&on_error)?;
+        let video_stream = {
+            let mut stream = output.add_stream(h264).map_err(&on_error)?;
+            stream.set_parameters(&video);
+            stream.set_time_base(rate.invert());
+            stream.index()
+        };
+
+        // Audio: AAC, stereo.
+        let aac = encoder::find(codec::Id::AAC)
+            .ok_or_else(|| MediaError::Encoder("no AAC encoder in this FFmpeg build".to_owned()))?;
+        let audio_base = Rational::new(1, EXPORT_AUDIO_RATE as i32);
+        let mut audio = codec::context::Context::new_with_codec(aac).encoder().audio().map_err(&on_error)?;
+        audio.set_rate(EXPORT_AUDIO_RATE as i32);
+        audio.set_channel_layout(ChannelLayout::STEREO);
+        audio.set_format(Sample::F32(SampleType::Planar));
+        audio.set_bit_rate(settings.audio_bitrate);
+        audio.set_time_base(audio_base);
+        if global_header {
+            audio.set_flags(codec::Flags::GLOBAL_HEADER);
+        }
+        let audio = audio.open_as(aac).map_err(&on_error)?;
+        let audio_stream = {
+            let mut stream = output.add_stream(aac).map_err(&on_error)?;
+            stream.set_parameters(&audio);
+            stream.set_time_base(audio_base);
+            stream.index()
+        };
+        debug_assert_eq!((video_stream, audio_stream), (0, 1));
+
+        output.write_header().map_err(&on_error)?;
+        // The muxer may have changed the stream time bases while writing the header.
+        let stream_base =
+            |index: usize, fallback: Rational| output.stream(index).map_or(fallback, |stream| stream.time_base());
+        let video_bases = (rate.invert(), stream_base(0, rate.invert()));
+        let audio_bases = (audio_base, stream_base(1, audio_base));
+        let audio_frame_size = (audio.frame_size() as usize).max(1);
+        Ok(Self {
+            path: path.to_owned(),
+            settings: *settings,
+            output,
+            video,
+            audio,
+            video_bases,
+            audio_bases,
+            video_frames: 0,
+            audio_samples: 0,
+            pending_audio: Vec::new(),
+            audio_frame_size,
+        })
+    }
+
+    fn error(&self) -> impl Fn(ffmpeg::Error) -> MediaError + '_ {
+        MediaError::ffmpeg(&self.path)
+    }
+
+    /// Encode the next video frame, given as tightly packed opaque RGBA.
+    pub fn write_video(&mut self, rgba: &[u8]) -> Result<(), MediaError> {
+        let (width, height) = (self.settings.width, self.settings.height);
+        let Some(planes) = rgba_to_yuv420(rgba, width, height, ColorMatrix::Bt709) else {
+            return Err(MediaError::Encoder(format!(
+                "a {width}x{height} frame needs {} bytes of RGBA",
+                width * height * 4
+            )));
+        };
+        let mut picture = frame::Video::new(Pixel::YUV420P, width, height);
+        for (plane, data) in planes.iter().enumerate() {
+            let row_bytes = if plane == 0 { width } else { width / 2 } as usize;
+            let stride = picture.stride(plane);
+            let target = picture.data_mut(plane);
+            for (row, line) in data.chunks_exact(row_bytes).enumerate() {
+                target[row * stride..row * stride + row_bytes].copy_from_slice(line);
+            }
+        }
+        picture.set_pts(Some(self.video_frames));
+        self.video_frames += 1;
+        self.video.send_frame(&picture).map_err(self.error())?;
+        drain!(self.video, self.output, 0, self.video_bases.0, self.video_bases.1, Some(1)).map_err(self.error())
+    }
+
+    /// Encode audio that follows what was already written: interleaved
+    /// stereo floats at [`EXPORT_AUDIO_RATE`].
+    pub fn write_audio(&mut self, interleaved: &[f32]) -> Result<(), MediaError> {
+        self.pending_audio.extend_from_slice(interleaved);
+        while self.pending_audio.len() >= self.audio_frame_size * 2 {
+            let rest = self.pending_audio.split_off(self.audio_frame_size * 2);
+            let block = std::mem::replace(&mut self.pending_audio, rest);
+            self.encode_audio_block(&block)?;
+        }
+        Ok(())
+    }
+
+    /// Encode exactly one encoder frame of interleaved stereo samples.
+    fn encode_audio_block(&mut self, block: &[f32]) -> Result<(), MediaError> {
+        let frames = block.len() / 2;
+        let mut samples = frame::Audio::new(Sample::F32(SampleType::Planar), frames, ChannelLayout::STEREO);
+        samples.set_rate(EXPORT_AUDIO_RATE);
+        for channel in 0..2 {
+            let plane = samples.plane_mut::<f32>(channel);
+            for (target, source) in plane.iter_mut().zip(block.iter().skip(channel).step_by(2)) {
+                *target = *source;
+            }
+        }
+        samples.set_pts(Some(self.audio_samples));
+        self.audio_samples += frames as i64;
+        self.audio.send_frame(&samples).map_err(self.error())?;
+        drain!(self.audio, self.output, 1, self.audio_bases.0, self.audio_bases.1, None::<i64>).map_err(self.error())
+    }
+
+    /// Flush both encoders and finish the file.
+    pub fn finish(mut self) -> Result<(), MediaError> {
+        if !self.pending_audio.is_empty() {
+            // The encoder takes whole frames: complete the last one with silence.
+            let mut block = std::mem::take(&mut self.pending_audio);
+            block.resize(self.audio_frame_size * 2, 0.0);
+            self.encode_audio_block(&block)?;
+        }
+        self.video.send_eof().map_err(self.error())?;
+        drain!(self.video, self.output, 0, self.video_bases.0, self.video_bases.1, Some(1)).map_err(self.error())?;
+        self.audio.send_eof().map_err(self.error())?;
+        drain!(self.audio, self.output, 1, self.audio_bases.0, self.audio_bases.1, None::<i64>)
+            .map_err(self.error())?;
+        self.output.write_trailer().map_err(self.error())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vegars_core::{AudioStreamInfo, Time};
+
+    use super::*;
+    use crate::decode::decode_audio;
+    use crate::testutil;
+    use crate::video::VideoReader;
+
+    fn settings() -> ExportSettings {
+        ExportSettings {
+            width: 320,
+            height: 180,
+            frame_rate: FrameRate::FPS_25,
+            video_bitrate: 2_000_000,
+            audio_bitrate: 128_000,
+        }
+    }
+
+    #[test]
+    fn an_encoded_file_reads_back_with_the_same_picture_and_sound() {
+        let path = testutil::temp_path("encoded.mp4");
+        let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
+        // Two seconds: orange picture, 440 Hz tone at half scale.
+        let frame: Vec<u8> = [230, 120, 20, 255].repeat(320 * 180);
+        let samples_per_frame = (EXPORT_AUDIO_RATE / 25) as usize;
+        for index in 0..50 {
+            encoder.write_video(&frame).unwrap();
+            let audio: Vec<f32> = (0..samples_per_frame)
+                .flat_map(|sample| {
+                    let time = (index * samples_per_frame + sample) as f32 / EXPORT_AUDIO_RATE as f32;
+                    [(time * 440.0 * std::f32::consts::TAU).sin() * 0.5; 2]
+                })
+                .collect();
+            encoder.write_audio(&audio).unwrap();
+        }
+        encoder.finish().unwrap();
+
+        let info = probe::probe(&path).unwrap();
+        let video = info.video.unwrap();
+        assert_eq!((video.width, video.height, video.frame_rate), (320, 180, FrameRate::FPS_25));
+        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }));
+        assert!((info.duration.as_secs_f64() - 2.0).abs() < 0.1, "duration {:?}", info.duration);
+
+        let mut reader = VideoReader::open(&path).unwrap();
+        let decoded = reader.frame_at(reader.frame_index_at(Time::from_secs(1))).unwrap().unwrap();
+        let [r, g, b, _] = decoded.rgba_at(160, 90);
+        let expected = [230.0 / 255.0, 120.0 / 255.0, 20.0 / 255.0];
+        assert!(
+            (r - expected[0]).abs() < 0.04 && (g - expected[1]).abs() < 0.04 && (b - expected[2]).abs() < 0.04,
+            "({r}, {g}, {b})"
+        );
+        // The last frame is there too.
+        assert_eq!(reader.frame_at(10_000).unwrap().unwrap().index, 49);
+        drop(reader);
+
+        let mut peak = 0.0_f32;
+        let mut frames = 0;
+        decode_audio(&path, |samples| {
+            frames += samples.len() / 2;
+            peak = samples.iter().fold(peak, |peak, sample| peak.max(f32::from(*sample).abs() / 32_768.0));
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&path).ok();
+        assert!((frames as f64 / 48_000.0 - 2.0).abs() < 0.1, "{frames} audio frames");
+        assert!((0.4..0.6).contains(&peak), "peak {peak}");
+    }
+
+    #[test]
+    fn odd_sizes_and_wrong_frames_are_rejected() {
+        let path = testutil::temp_path("odd.mp4");
+        let odd = ExportSettings { width: 321, ..settings() };
+        assert!(matches!(Mp4Encoder::create(&path, &odd), Err(MediaError::Encoder(_))));
+
+        let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
+        assert!(matches!(encoder.write_video(&[0; 16]), Err(MediaError::Encoder(_))));
+        drop(encoder);
+        std::fs::remove_file(&path).ok();
+    }
+}
