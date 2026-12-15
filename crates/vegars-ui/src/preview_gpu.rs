@@ -1,0 +1,105 @@
+//! The preview monitor's renderer: composites the project on the GPU and
+//! exposes the result as an egui texture.
+//!
+//! The compositor shares the `wgpu` device of the window, so the finished
+//! picture goes from the compositor to the screen without leaving the GPU.
+
+use std::sync::Arc;
+
+use eframe::egui_wgpu::RenderState;
+use eframe::wgpu;
+use vegars_core::{MediaId, Project, Time};
+use vegars_media::{FrameCache, VideoFrame};
+use vegars_render::{build_scene, Compositor, FrameSource};
+
+/// Smallest side of the rendered picture, in pixels.
+const MIN_SIDE: u32 = 16;
+
+/// Frames for the compositor, from the cache that follows the playhead.
+struct CachedFrames<'a> {
+    project: &'a Project,
+    cache: &'a FrameCache,
+    reverse: bool,
+}
+
+impl FrameSource for CachedFrames<'_> {
+    fn frame(&mut self, media: MediaId, source: Time) -> Option<Arc<VideoFrame>> {
+        self.cache.frame(&self.project.media(media)?.path, source, self.reverse)
+    }
+}
+
+/// Size to render at: the project frame scaled down to fit the monitor,
+/// never scaled up, with even dimensions.
+pub fn output_size(project: (u32, u32), available: (f32, f32)) -> (u32, u32) {
+    let (width, height) = (project.0.max(1) as f32, project.1.max(1) as f32);
+    let scale = (available.0 / width).min(available.1 / height).clamp(0.0, 1.0);
+    let even = |value: f32| ((value.round() as u32).max(MIN_SIDE) / 2) * 2;
+    (even(width * scale), even(height * scale))
+}
+
+pub struct PreviewRenderer {
+    state: RenderState,
+    compositor: Compositor,
+    frames: FrameCache,
+    texture: Option<egui::TextureId>,
+}
+
+impl PreviewRenderer {
+    /// A renderer drawing with the device of the window.
+    pub fn new(state: &RenderState) -> Self {
+        let compositor = Compositor::new(state.device.clone(), state.queue.clone());
+        Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None }
+    }
+
+    /// Function called when decoded frames arrive, typically a repaint request.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.frames.set_waker(waker);
+    }
+
+    /// Composite `project` at `time` for a monitor of `available` physical
+    /// pixels and return the texture to display. `reverse` tells which way
+    /// playback is going, so that the right frames are decoded ahead.
+    pub fn render(
+        &mut self,
+        project: &Project,
+        time: Time,
+        reverse: bool,
+        available: (f32, f32),
+    ) -> Option<egui::TextureId> {
+        let settings = project.settings;
+        let size = output_size((settings.width, settings.height), available);
+        let recreated = self.compositor.resize(size.0, size.1);
+        let scene = build_scene(project, time);
+        let mut frames = CachedFrames { project, cache: &self.frames, reverse };
+        self.compositor.render(&scene, &mut frames, size.1 as f32 / settings.height.max(1) as f32);
+
+        let view = self.compositor.output_view()?;
+        let mut renderer = self.state.renderer.write();
+        let filter = wgpu::FilterMode::Linear;
+        match self.texture {
+            Some(id) if recreated => {
+                renderer.update_egui_texture_from_wgpu_texture(&self.state.device, view, filter, id)
+            }
+            Some(_) => {}
+            None => self.texture = Some(renderer.register_native_texture(&self.state.device, view, filter)),
+        }
+        self.texture
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_picture_fits_the_monitor_without_being_enlarged() {
+        // A monitor smaller than the project: scaled down, same shape.
+        assert_eq!(output_size((1920, 1080), (960.0, 800.0)), (960, 540));
+        assert_eq!(output_size((1920, 1080), (4000.0, 500.0)), (888, 500));
+        // A monitor larger than the project: rendered at project size.
+        assert_eq!(output_size((1280, 720), (3000.0, 2000.0)), (1280, 720));
+        // Dimensions are even and never collapse.
+        assert_eq!(output_size((1920, 1080), (333.0, 333.0)), (332, 186));
+        assert_eq!(output_size((1920, 1080), (0.0, 0.0)), (16, 16));
+    }
+}

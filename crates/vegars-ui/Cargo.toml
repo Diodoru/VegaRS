@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 vegars-core = { path = "../vegars-core" }
 vegars-media = { path = "../vegars-media" }
+vegars-render = { path = "../vegars-render" }
 eframe = { workspace = true }
 egui = { workspace = true }
 egui_dock = { workspace = true }
