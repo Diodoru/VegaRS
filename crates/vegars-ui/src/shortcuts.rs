@@ -29,6 +29,10 @@ pub enum Action {
     ToggleEnvelopes,
     ToggleLoop,
     Split,
+    /// `Alt+[`: trim the start of the selected events to the cursor.
+    TrimStart,
+    /// `Alt+]`: trim their end to the cursor.
+    TrimEnd,
     Delete,
     Group,
     Ungroup,
@@ -48,7 +52,9 @@ pub enum Action {
 
 /// Shortcuts in matching order. Combinations with modifiers come first:
 /// egui matches modifiers loosely, so `Ctrl+L` would otherwise also be `L`.
-const BINDINGS: [(Modifiers, Key, Action); 38] = [
+const BINDINGS: [(Modifiers, Key, Action); 40] = [
+    (Modifiers::ALT, Key::OpenBracket, Action::TrimStart),
+    (Modifiers::ALT, Key::CloseBracket, Action::TrimEnd),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, Action::File(FileAction::SaveAs)),
     (Modifiers::COMMAND, Key::S, Action::File(FileAction::Save)),
     (Modifiers::COMMAND, Key::O, Action::File(FileAction::Open)),
@@ -124,6 +130,8 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::ToggleEnvelopes => editor.toggle_envelopes(),
         Action::ToggleLoop => editor.toggle_loop(),
         Action::Split => editor.split(now),
+        Action::TrimStart => editor.trim_to_cursor(now, true),
+        Action::TrimEnd => editor.trim_to_cursor(now, false),
         Action::Delete => editor.delete_selection(),
         Action::Group => editor.group_selection(),
         Action::Ungroup => editor.ungroup_selection(),
