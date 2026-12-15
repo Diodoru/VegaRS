@@ -7,7 +7,7 @@ use crate::fade::Fade;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, GroupId, MediaId};
 use crate::time::Time;
-use crate::transform::Transform2D;
+use crate::transform::{self, Transform2D, TransformKey};
 
 /// Slowest and fastest playback rates reachable by time-stretching.
 pub const MIN_RATE: f64 = 0.25;
@@ -96,6 +96,10 @@ pub struct Event {
     /// Pan/crop: position, zoom and rotation of the picture in the frame.
     #[serde(default)]
     pub transform: Transform2D,
+    /// Pan/crop keyframes, sorted, with times from the event start. When not
+    /// empty they animate the pan/crop instead of `transform`.
+    #[serde(default)]
+    pub transform_keys: Vec<TransformKey>,
 }
 
 impl Event {
@@ -117,6 +121,7 @@ impl Event {
             content: EventContent::Media,
             fx: VideoFx::default(),
             transform: Transform2D::default(),
+            transform_keys: Vec::new(),
         }
     }
 
@@ -163,13 +168,27 @@ impl Event {
     /// start, which becomes the new time origin.
     pub(crate) fn slice_envelope(&mut self, from: Time, to: Time) {
         self.envelope = envelope::slice(&self.envelope, from, to);
+        // Keyframes keep their place on the timeline: only their origin moves.
+        // Those now outside the event still shape the motion inside it.
+        for key in &mut self.transform_keys {
+            key.time -= from;
+        }
     }
 
-    /// Stretch the envelope in time along with the event.
+    /// Stretch the envelope and the keyframes in time along with the event.
     pub(crate) fn scale_envelope(&mut self, factor: f64) {
         for point in &mut self.envelope {
             point.time = point.time.scale(factor);
         }
+        for key in &mut self.transform_keys {
+            key.time = key.time.scale(factor);
+        }
+    }
+
+    /// Pan/crop of the event at timeline position `time`: animated by its
+    /// keyframes if it has any, its fixed transform otherwise.
+    pub fn transform_at(&self, time: Time) -> Transform2D {
+        transform::transform_at(&self.transform_keys, time - self.start).unwrap_or(self.transform)
     }
 
     /// Keep both fades inside the event after a length change.

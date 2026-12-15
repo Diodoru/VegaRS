@@ -35,4 +35,4 @@ pub use persist::PersistError;
 pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};
 pub use track::{Track, TrackKind};
-pub use transform::Transform2D;
+pub use transform::{Interpolation, Transform2D, TransformKey};

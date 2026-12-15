@@ -10,7 +10,7 @@ use crate::ops::ripple::insert_event;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
-use crate::transform::Transform2D;
+use crate::transform::{self, Transform2D, TransformKey};
 
 /// Insert an adjustment event or a generated media event on a video track.
 pub fn insert_generated(
@@ -54,6 +54,30 @@ pub fn set_event_fx(project: &mut Project, ids: &[EventId], fx: VideoFx) -> Edit
 pub fn set_event_transform(project: &mut Project, ids: &[EventId], transform: Transform2D) -> EditResult<()> {
     let transform = transform.clamped();
     for_each_event(project, ids, |event| event.transform = transform)
+}
+
+/// Add a pan/crop keyframe, or replace the one at the same time. The time is
+/// kept inside the event.
+pub fn set_transform_key(project: &mut Project, id: EventId, key: TransformKey) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    let key =
+        TransformKey { time: key.time.clamp(Time::ZERO, event.length), transform: key.transform.clamped(), ..key };
+    transform::insert_key(&mut event.transform_keys, key);
+    Ok(())
+}
+
+/// Remove a pan/crop keyframe. Removing the last one leaves the event with
+/// the fixed transform that keyframe held.
+pub fn remove_transform_key(project: &mut Project, id: EventId, index: usize) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    if index >= event.transform_keys.len() {
+        return Err(EditError::NothingToDo("no such keyframe"));
+    }
+    let removed = event.transform_keys.remove(index);
+    if event.transform_keys.is_empty() {
+        event.transform = removed.transform;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -105,10 +129,58 @@ mod tests {
         let id = add(&mut project, video, 0.0, 5.0);
         assert!(project.event(id).unwrap().transform.is_identity());
 
-        let wanted = Transform2D { position: [0.25, 0.0], scale: 50.0, rotation: 45.0 };
+        let wanted = Transform2D { position: [0.25, 0.0], scale: [50.0, 2.0], rotation: 45.0 };
         set_event_transform(&mut project, &[id], wanted).unwrap();
 
-        assert_eq!(project.event(id).unwrap().transform, Transform2D { scale: 10.0, ..wanted });
+        assert_eq!(project.event(id).unwrap().transform, Transform2D { scale: [10.0, 2.0], ..wanted });
+    }
+
+    #[test]
+    fn keyframes_animate_the_pan_crop_and_follow_edits() {
+        use crate::ops::{split_event, stretch_event_end, trim_event_start};
+        use crate::transform::Interpolation;
+        let (mut project, video) = project_with_track();
+        let id = add(&mut project, video, 10.0, 10.0);
+        let key = |at: f64, x: f32| TransformKey {
+            time: secs(at),
+            transform: Transform2D { position: [x, 0.0], ..Default::default() },
+            interpolation: Interpolation::Linear,
+        };
+        set_transform_key(&mut project, id, key(0.0, 0.0)).unwrap();
+        set_transform_key(&mut project, id, key(10.0, 1.0)).unwrap();
+        // Out of range: brought back inside the event and the parameter ranges.
+        set_transform_key(&mut project, id, key(99.0, 7.0)).unwrap();
+        assert_eq!(project.event(id).unwrap().transform_keys.len(), 2);
+        assert_eq!(project.event(id).unwrap().transform_keys[1].transform.position[0], 2.0);
+        set_transform_key(&mut project, id, key(10.0, 1.0)).unwrap();
+        let x = |project: &Project, id, at: f64| project.event(id).unwrap().transform_at(secs(at)).position[0];
+        assert_eq!(x(&project, id, 15.0), 0.5);
+
+        // The motion stays where it was on the timeline through trims and splits.
+        trim_event_start(&mut project, id, secs(12.0)).unwrap();
+        assert_eq!(x(&project, id, 15.0), 0.5);
+        let right = split_event(&mut project, id, secs(16.0)).unwrap();
+        assert_eq!(x(&project, id, 15.0), 0.5);
+        assert!((x(&project, right, 18.0) - 0.8).abs() < 1e-6);
+        // Stretched to half its length, the right part moves twice as fast.
+        stretch_event_end(&mut project, right, secs(18.0)).unwrap();
+        assert!((x(&project, right, 17.0) - 0.8).abs() < 1e-6);
+    }
+
+    #[test]
+    fn removing_the_last_keyframe_keeps_its_transform() {
+        let (mut project, video) = project_with_track();
+        let id = add(&mut project, video, 0.0, 5.0);
+        let transform = Transform2D { rotation: 30.0, ..Default::default() };
+        let key = TransformKey { time: secs(1.0), transform, interpolation: Default::default() };
+        set_transform_key(&mut project, id, key).unwrap();
+
+        remove_transform_key(&mut project, id, 0).unwrap();
+
+        let event = project.event(id).unwrap();
+        assert!(event.transform_keys.is_empty());
+        assert_eq!(event.transform_at(secs(3.0)), transform);
+        assert!(matches!(remove_transform_key(&mut project, id, 0), Err(EditError::NothingToDo(_))));
     }
 
     #[test]

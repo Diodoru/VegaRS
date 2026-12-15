@@ -696,6 +696,8 @@ fn label_fr(label: &str) -> &str {
         "Generated Media Properties" => "Propriétés du média généré",
         "Event FX" => "Effets de l'événement",
         "Pan/Crop" => "Recadrage (Pan/Crop)",
+        "Pan/Crop Keyframe" => "Point clé de recadrage",
+        "Delete Pan/Crop Keyframe" => "Supprimer le point clé de recadrage",
         "Mute Track" => "Muet",
         "Solo Track" => "Solo",
         "Track Level" => "Niveau de piste",

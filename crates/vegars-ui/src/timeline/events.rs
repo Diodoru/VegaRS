@@ -153,8 +153,17 @@ fn paint_event(
     if track.kind == TrackKind::Video && event.content != EventContent::Adjustment {
         if let Some(button) = pan_crop_button(rect) {
             // Highlighted when the event is panned, zoomed or rotated.
-            let color = if event.transform.is_identity() { Color32::from_white_alpha(170) } else { theme::SNAP };
+            let untouched = event.transform.is_identity() && event.transform_keys.is_empty();
+            let color = if untouched { Color32::from_white_alpha(170) } else { theme::SNAP };
             crate::icons::paint(&painter, button, crate::icons::Icon::Transform, color);
+        }
+    }
+
+    // Pan/crop keyframes, along the bottom of the event.
+    for key in &event.transform_keys {
+        let x = layout.time_to_x(view, event.start + key.time);
+        if x >= rect.left() && x <= rect.right() {
+            crate::icons::paint_diamond(&painter, pos2(x, rect.bottom() - 6.0), 4.0, theme::SNAP);
         }
     }
 
