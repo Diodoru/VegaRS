@@ -10,6 +10,7 @@ use crate::ops::ripple::insert_event;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
+use crate::transform::Transform2D;
 
 /// Insert an adjustment event or a generated media event on a video track.
 pub fn insert_generated(
@@ -47,6 +48,12 @@ pub fn set_event_content(project: &mut Project, id: EventId, content: EventConte
 pub fn set_event_fx(project: &mut Project, ids: &[EventId], fx: VideoFx) -> EditResult<()> {
     let fx = fx.clamped();
     for_each_event(project, ids, |event| event.fx = fx)
+}
+
+/// Set the pan/crop of the given events.
+pub fn set_event_transform(project: &mut Project, ids: &[EventId], transform: Transform2D) -> EditResult<()> {
+    let transform = transform.clamped();
+    for_each_event(project, ids, |event| event.transform = transform)
 }
 
 #[cfg(test)]
@@ -90,6 +97,18 @@ mod tests {
             set_event_content(&mut project, id, EventContent::Adjustment),
             Err(EditError::NothingToDo(_))
         ));
+    }
+
+    #[test]
+    fn transforms_are_stored_clamped() {
+        let (mut project, video) = project_with_track();
+        let id = add(&mut project, video, 0.0, 5.0);
+        assert!(project.event(id).unwrap().transform.is_identity());
+
+        let wanted = Transform2D { position: [0.25, 0.0], scale: 50.0, rotation: 45.0 };
+        set_event_transform(&mut project, &[id], wanted).unwrap();
+
+        assert_eq!(project.event(id).unwrap().transform, Transform2D { scale: 10.0, ..wanted });
     }
 
     #[test]

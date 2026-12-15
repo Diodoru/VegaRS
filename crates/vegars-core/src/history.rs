@@ -20,6 +20,7 @@ use crate::ops;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
+use crate::transform::Transform2D;
 
 /// An undoable change to a project.
 pub trait Command: fmt::Debug + Send {
@@ -88,6 +89,11 @@ pub enum Edit {
     SetEventFx {
         ids: Vec<EventId>,
         fx: VideoFx,
+    },
+    /// Pan/crop.
+    SetEventTransform {
+        ids: Vec<EventId>,
+        transform: Transform2D,
     },
     DeleteEvents {
         ids: Vec<EventId>,
@@ -208,6 +214,7 @@ impl Edit {
             Edit::InsertGenerated { .. } => "Insert Generated Media",
             Edit::SetEventContent { .. } => "Generated Media Properties",
             Edit::SetEventFx { .. } => "Event FX",
+            Edit::SetEventTransform { .. } => "Pan/Crop",
             Edit::DeleteEvents { .. } => "Delete Events",
             Edit::Split { .. } => "Split",
             Edit::MoveEvents { .. } => "Move Events",
@@ -259,6 +266,7 @@ impl Edit {
             }
             Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
             Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
+            Edit::SetEventTransform { ids, transform } => ops::set_event_transform(project, ids, *transform)?,
             Edit::DeleteEvents { ids } => ops::delete_events(project, ids)?,
             Edit::Split { at, selection } => {
                 ops::split_at(project, *at, selection)?;
@@ -718,6 +726,7 @@ mod tests {
                 content: EventContent::default_solid_color(),
             },
             Edit::SetEventFx { ids: vec![a], fx: VideoFx { contrast: 0.5, ..Default::default() } },
+            Edit::SetEventTransform { ids: vec![a], transform: Transform2D { scale: 2.0, ..Default::default() } },
             Edit::Group { ids: vec![a, b] },
             Edit::Ungroup { ids: vec![a] },
             Edit::TrimStart { id: a, new_start: secs(1.0) },

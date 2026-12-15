@@ -19,6 +19,7 @@ pub mod persist;
 pub mod project;
 pub mod time;
 pub mod track;
+pub mod transform;
 
 pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};
 pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
@@ -34,3 +35,4 @@ pub use persist::PersistError;
 pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};
 pub use track::{Track, TrackKind};
+pub use transform::Transform2D;
