@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 
 use vegars_core::{FrameRate, MediaId, Project, Time};
-use vegars_media::mixer::{mix_block, Sources};
+use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
 use vegars_media::{ExportSettings, Mp4Encoder, PcmStore, VideoFrame, VideoReader, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
@@ -164,6 +164,9 @@ fn render_to_file(
     compositor.resize(settings.width, settings.height);
     let mut frames = BlockingFrames { project: &request.project, readers: HashMap::new() };
     let sources: Sources = request.audio.iter().map(|(media, store)| (*media, store.snapshot())).collect();
+    // The export waits for every stretched sound: nothing is approximated.
+    let mut stretched = StretchCache::default();
+    stretched.prepare(&request.project, &sources, true);
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
     let audio_rate = f64::from(EXPORT_AUDIO_RATE);
@@ -184,7 +187,8 @@ fn render_to_file(
         let samples = audio_due.saturating_sub(audio_written) as usize;
         audio_block.resize(samples * 2, 0.0);
         let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
-        mix_block(&request.project, &sources, block_start, 1.0 / audio_rate, &mut audio_block);
+        let step = 1.0 / audio_rate;
+        mix_block_with(&request.project, &sources, Some(&stretched), block_start, step, &mut audio_block);
         encoder.write_audio(&audio_block).map_err(|error| error.to_string())?;
         audio_written = audio_due;
 
