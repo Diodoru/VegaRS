@@ -235,6 +235,11 @@ pub fn reset_rate(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
     for_each_event(project, ids, |event| event.rate = 1.0)
 }
 
+/// Choose whether the given events keep their pitch when time-stretched.
+pub fn set_preserve_pitch(project: &mut Project, ids: &[EventId], preserve: bool) -> EditResult<()> {
+    for_each_event(project, ids, |event| event.preserve_pitch = preserve)
+}
+
 /// Slip: move the content of the events (and of their group members) by
 /// `delta` on the timeline without moving or resizing the events. The source
 /// never slips before its beginning or, when the media is known, past its end.
@@ -521,6 +526,25 @@ mod tests {
         slip_events(&mut project, &[event], secs(-60.0)).unwrap();
 
         assert_eq!(project.event(event).unwrap().source_offset, secs(7.0));
+    }
+
+    #[test]
+    fn pitch_is_preserved_by_default_and_can_be_released() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 10.0);
+        assert!(project.event(event).unwrap().preserve_pitch);
+
+        set_preserve_pitch(&mut project, &[event], false).unwrap();
+        assert!(!project.event(event).unwrap().preserve_pitch);
+        // The setting follows the event through a split.
+        let right = crate::ops::split_event(&mut project, event, secs(4.0)).unwrap();
+        assert!(!project.event(right).unwrap().preserve_pitch);
+
+        // Events saved before the option existed keep their pitch.
+        let mut json = serde_json::to_value(project.event(event).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("preserve_pitch");
+        let old: Event = serde_json::from_value(json).unwrap();
+        assert!(old.preserve_pitch);
     }
 
     #[test]
