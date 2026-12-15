@@ -8,5 +8,7 @@ publish.workspace = true
 [dependencies]
 vegars-core = { path = "../vegars-core" }
 vegars-media = { path = "../vegars-media" }
+wgpu = { workspace = true }
+pollster = { workspace = true }
 ab_glyph = { workspace = true }
 epaint_default_fonts = { workspace = true }

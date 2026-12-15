@@ -1,6 +1,19 @@
 //! `vegars-render`: the GPU compositor of VegaRS.
+//!
+//! - [`scene`]: the project at one instant, flattened into tracks of layers
+//!   (pure, no GPU);
+//! - [`compositor`]: the `wgpu` passes that draw a scene — YUV conversion,
+//!   colour grading, blur, pan/crop, crossfades, track opacity, adjustment
+//!   events;
+//! - [`text`]: titles rasterised into pictures.
 
+pub mod compositor;
 pub mod scene;
 pub mod text;
 
+pub use compositor::{headless_device, Compositor, FrameSource, OUTPUT_FORMAT};
 pub use scene::{build_scene, content_seed, placeholder_rgb, Scene};
+pub use wgpu;
+
+#[cfg(test)]
+mod compositor_tests;
