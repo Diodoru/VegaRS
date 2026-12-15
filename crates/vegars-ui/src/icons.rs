@@ -165,6 +165,17 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
     }
 }
 
+/// A keyframe marker: a diamond centred on `center`.
+pub fn paint_diamond(painter: &Painter, center: Pos2, half: f32, fill: Color32) {
+    let points = vec![
+        pos2(center.x, center.y - half),
+        pos2(center.x + half, center.y),
+        pos2(center.x, center.y + half),
+        pos2(center.x - half, center.y),
+    ];
+    painter.add(Shape::convex_polygon(points, fill, Stroke::new(1.0, Color32::BLACK)));
+}
+
 /// Convenience for a square-ish transport button.
 pub fn transport_size() -> Vec2 {
     vec2(30.0, 24.0)
