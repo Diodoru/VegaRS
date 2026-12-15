@@ -14,6 +14,8 @@ pub enum FileAction {
     Open,
     Save,
     SaveAs,
+    /// "Rendre en tant que...": export the project to a video file.
+    Render,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

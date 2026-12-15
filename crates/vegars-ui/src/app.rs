@@ -12,6 +12,7 @@ use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
 use crate::preview_gpu::PreviewRenderer;
+use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
 
@@ -19,6 +20,7 @@ pub struct VegarsApp {
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
+    render: RenderDialog,
 }
 
 impl VegarsApp {
@@ -41,13 +43,14 @@ impl VegarsApp {
             let ctx = creation.egui_ctx.clone();
             preview.set_waker(move || ctx.request_repaint());
         }
-        Self { editor, dock: dock::default_layout(), panels }
+        Self { editor, dock: dock::default_layout(), panels, render: RenderDialog::default() }
     }
 
     /// Run a file command, asking for a file when one is needed.
     fn file_action(&mut self, action: FileAction, now: Instant) {
         let dialog = || rfd::FileDialog::new().add_filter("Projet VegaRS", &[PROJECT_EXTENSION]);
         match action {
+            FileAction::Render => self.render.show_window(&self.editor),
             FileAction::Open => {
                 if let Some(path) = dialog().set_title("Ouvrir un projet").pick_file() {
                     self.editor.open_project(&path, now);
@@ -91,6 +94,11 @@ impl VegarsApp {
                         *file_action = Some(action);
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui.button("Rendre en tant que...").clicked() {
+                    *file_action = Some(FileAction::Render);
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Quitter").clicked() {
@@ -285,6 +293,8 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
+        self.render.ui(&ctx, &mut self.editor, gpu);
         if std::mem::take(&mut self.editor.focus_fx) {
             if let Some(tab) = self.dock.find_tab(&Tab::VideoFx) {
                 // The tab was just found: it exists.

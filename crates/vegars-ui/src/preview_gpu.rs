@@ -51,6 +51,11 @@ impl PreviewRenderer {
         Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None }
     }
 
+    /// The device and queue of the window, for work that shares them (export).
+    pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.state.device.clone(), self.state.queue.clone())
+    }
+
     /// Function called when decoded frames arrive, typically a repaint request.
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
         self.frames.set_waker(waker);
