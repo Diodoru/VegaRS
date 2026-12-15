@@ -12,6 +12,7 @@ use crate::config::{self, ConfigStore, UserConfig};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
+use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
@@ -61,6 +62,7 @@ impl VegarsApp {
         }
         let (config_store, config) = ConfigStore::open(config::config_path(), Instant::now());
         let mut panels = panels;
+        panels.explorer = ExplorerState::starting_in(config.default_dir.clone());
         panels.explorer.view = config.explorer_view;
         Self {
             editor,
@@ -77,6 +79,7 @@ impl VegarsApp {
     /// Bring the configuration up to date with the state of the interface.
     fn collect_config(&mut self) {
         self.config.explorer_view = self.panels.explorer.view;
+        self.config.default_dir = self.panels.explorer.default_dir.clone();
     }
 
     /// Write the configuration when it changed; checked every few seconds.

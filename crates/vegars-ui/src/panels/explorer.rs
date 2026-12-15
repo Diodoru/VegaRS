@@ -200,12 +200,33 @@ pub struct ExplorerState {
     pending: Option<Receiver<Listing>>,
     pub filter: Filter,
     pub view: ExplorerView,
+    /// Folder the explorer starts in, chosen with "Définir comme dossier par défaut".
+    pub default_dir: Option<PathBuf>,
+}
+
+/// The user's home folder, or the current folder when it is not known.
+pub fn home_dir() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+    home.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Folder the explorer opens in: the default folder chosen by the user if
+/// it still exists (an unplugged drive must not leave the explorer empty),
+/// the home folder otherwise.
+pub fn start_dir(default_dir: Option<&Path>) -> PathBuf {
+    default_dir.filter(|dir| dir.is_dir()).map_or_else(home_dir, Path::to_path_buf)
 }
 
 impl Default for ExplorerState {
     fn default() -> Self {
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
-        let dir = home.or_else(|| std::env::current_dir().ok()).unwrap_or_else(|| PathBuf::from("."));
+        Self::starting_in(None)
+    }
+}
+
+impl ExplorerState {
+    /// An explorer opening in the user's default folder, if there is one.
+    pub fn starting_in(default_dir: Option<PathBuf>) -> Self {
+        let dir = start_dir(default_dir.as_deref());
         let mut state = Self {
             dir: dir.clone(),
             entries: Vec::new(),
@@ -215,13 +236,12 @@ impl Default for ExplorerState {
             pending: None,
             filter: Filter::default(),
             view: ExplorerView::default(),
+            default_dir,
         };
         state.navigate(dir, None);
         state
     }
-}
 
-impl ExplorerState {
     /// Start listing `dir` in the background.
     fn navigate(&mut self, dir: PathBuf, ctx: Option<&egui::Context>) {
         let (sender, receiver) = mpsc::channel();
@@ -381,6 +401,12 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> 
         if icon_button(ui, Icon::Up, egui::vec2(20.0, 18.0)).on_hover_text("Dossier parent").clicked() {
             target = state.dir.parent().map(Path::to_path_buf);
         }
+        if icon_button(ui, Icon::Home, egui::vec2(20.0, 18.0))
+            .on_hover_text("Dossier d'accueil : le dossier par défaut, sinon le dossier personnel")
+            .clicked()
+        {
+            target = Some(start_dir(state.default_dir.as_deref()));
+        }
         for root in &state.roots {
             let label = root.display().to_string();
             if ui.small_button(label.trim_end_matches('\\')).clicked() {
@@ -409,7 +435,15 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> 
             },
         );
     });
-    ui.label(RichText::new(state.dir.display().to_string()).color(theme::TEXT_DIM).small());
+    ui.horizontal(|ui| {
+        let is_default = state.default_dir.as_deref() == Some(state.dir.as_path());
+        let label = if is_default { "Dossier par défaut" } else { "Définir comme dossier par défaut" };
+        let button = ui.add_enabled(!is_default, egui::Button::new(label).small());
+        if button.on_hover_text("VegaRS ouvrira l'explorateur dans ce dossier à chaque lancement").clicked() {
+            state.default_dir = Some(state.dir.clone());
+        }
+        ui.label(RichText::new(state.dir.display().to_string()).color(theme::TEXT_DIM).small());
+    });
     if let Some(error) = &state.error {
         ui.colored_label(theme::METER_HIGH, error);
     }
@@ -526,6 +560,19 @@ mod tests {
         // A cell holds a 16:9 picture and its title.
         let cell = cell_size(168.0);
         assert_eq!((cell.x, cell.y), (168.0, 90.0 + CELL_TITLE_HEIGHT + 8.0));
+    }
+
+    #[test]
+    fn the_explorer_starts_in_the_default_folder_when_it_exists() {
+        let existing = std::env::temp_dir();
+        assert_eq!(start_dir(Some(&existing)), existing);
+        // A default folder that is gone (unplugged drive) falls back to the home folder.
+        assert_eq!(start_dir(Some(Path::new("Z:/vegars/unplugged"))), home_dir());
+        assert_eq!(start_dir(None), home_dir());
+
+        let state = ExplorerState::starting_in(Some(existing.clone()));
+        assert_eq!((state.dir.clone(), state.default_dir.clone()), (existing.clone(), Some(existing)));
+        assert_eq!(ExplorerState::default().dir, home_dir());
     }
 
     #[test]
