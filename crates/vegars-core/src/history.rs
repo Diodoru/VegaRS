@@ -176,6 +176,10 @@ pub enum Edit {
     ResetRate {
         ids: Vec<EventId>,
     },
+    SetPreservePitch {
+        ids: Vec<EventId>,
+        preserve: bool,
+    },
     /// `Alt` + drag: move the content inside the events.
     Slip {
         ids: Vec<EventId>,
@@ -241,6 +245,7 @@ impl Edit {
             Edit::ResetLevel { .. } => "Reset Level",
             Edit::ReverseEvents { .. } => "Reverse",
             Edit::ResetRate { .. } => "Reset Rate",
+            Edit::SetPreservePitch { .. } => "Preserve Pitch",
             Edit::Slip { .. } => "Slip",
             Edit::Group { .. } => "Group",
             Edit::Ungroup { .. } => "Remove From Group",
@@ -304,6 +309,7 @@ impl Edit {
             Edit::ResetLevel { ids } => ops::reset_level(project, ids)?,
             Edit::ReverseEvents { ids } => ops::reverse_events(project, ids)?,
             Edit::ResetRate { ids } => ops::reset_rate(project, ids)?,
+            Edit::SetPreservePitch { ids, preserve } => ops::set_preserve_pitch(project, ids, *preserve)?,
             Edit::Slip { ids, delta } => ops::slip_events(project, ids, *delta)?,
             Edit::Group { ids } => {
                 ops::group_events(project, ids)?;
@@ -764,6 +770,7 @@ mod tests {
             Edit::ReverseEvents { ids: vec![a] },
             Edit::Slip { ids: vec![a], delta: secs(1.0) },
             Edit::ResetRate { ids: vec![b] },
+            Edit::SetPreservePitch { ids: vec![b], preserve: false },
             Edit::AddMarker { time: secs(3.0), label: "intro".into() },
             Edit::AddRegion { start: secs(3.0), end: secs(6.0), label: "verse".into() },
             Edit::DeleteEvents { ids: vec![b] },
