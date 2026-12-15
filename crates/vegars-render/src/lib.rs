@@ -8,10 +8,12 @@
 //! - [`text`]: titles rasterised into pictures.
 
 pub mod compositor;
+pub mod export;
 pub mod scene;
 pub mod text;
 
 pub use compositor::{headless_device, Compositor, FrameSource, OUTPUT_FORMAT};
+pub use export::{ExportJob, ExportRequest, Outcome, Preset, PRESETS};
 pub use scene::{build_scene, content_seed, placeholder_rgb, Scene};
 pub use wgpu;
 
