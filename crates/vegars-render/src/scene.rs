@@ -262,7 +262,7 @@ mod tests {
         let solid = EventContent::SolidColor { color: [255, 0, 0, 128] };
         let id = ops::insert_generated(&mut project, upper, "rouge", secs(0.0), secs(5.0), solid).unwrap();
         let fx = VideoFx { exposure: 1.0, blur: 4.0, ..Default::default() };
-        let transform = Transform2D { scale: 0.5, ..Default::default() };
+        let transform = Transform2D { scale: [0.5, 0.5], ..Default::default() };
         ops::set_event_fx(&mut project, &[id], fx).unwrap();
         ops::set_event_transform(&mut project, &[id], transform).unwrap();
         ops::insert_generated(&mut project, upper, "titre", secs(6.0), secs(2.0), EventContent::default_text())

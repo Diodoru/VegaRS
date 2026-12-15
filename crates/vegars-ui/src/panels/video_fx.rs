@@ -87,7 +87,7 @@ struct PanCropControl {
 }
 
 /// Position is shown in percent of the frame and rotation in degrees.
-const PAN_CROP_CONTROLS: [PanCropControl; 4] = [
+const PAN_CROP_CONTROLS: [PanCropControl; 5] = [
     PanCropControl {
         label: "Position X",
         range: (-100.0, 100.0),
@@ -107,13 +107,22 @@ const PAN_CROP_CONTROLS: [PanCropControl; 4] = [
         set: |transform, value| transform.position[1] = value / 100.0,
     },
     PanCropControl {
-        label: "Échelle",
+        label: "Échelle X",
         range: (10.0, 500.0),
         neutral: 100.0,
         suffix: " %",
         logarithmic: true,
-        get: |transform| transform.scale * 100.0,
-        set: |transform, value| transform.scale = value / 100.0,
+        get: |transform| transform.scale[0] * 100.0,
+        set: |transform, value| transform.scale[0] = value / 100.0,
+    },
+    PanCropControl {
+        label: "Échelle Y",
+        range: (10.0, 500.0),
+        neutral: 100.0,
+        suffix: " %",
+        logarithmic: true,
+        get: |transform| transform.scale[1] * 100.0,
+        set: |transform, value| transform.scale[1] = value / 100.0,
     },
     PanCropControl {
         label: "Rotation",
@@ -136,6 +145,11 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId
             editor.apply(Edit::SetEventTransform { ids: ids.to_vec(), transform: Transform2D::default() });
         }
     });
+    let link_id = egui::Id::unique("pan_crop_link_scale");
+    let mut linked = ui.data(|data| data.get_temp(link_id)).unwrap_or(true);
+    if ui.checkbox(&mut linked, "Conserver les proportions (échelle X = Y)").changed() {
+        ui.data_mut(|data| data.insert_temp(link_id, linked));
+    }
     Grid::new("pan_crop_controls").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         for control in &PAN_CROP_CONTROLS {
             ui.label(control.label);
@@ -151,6 +165,10 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId
             if response.changed() || response.double_clicked() {
                 let mut transform = current;
                 (control.set)(&mut transform, value);
+                if linked && control.label.starts_with("Échelle") {
+                    // Proportions locked: both factors follow the one being dragged.
+                    transform.scale = [value / 100.0; 2];
+                }
                 editor.apply_live(
                     Edit::SetEventTransform { ids: ids.to_vec(), transform },
                     gesture_key(control.label, first_id),
@@ -328,7 +346,7 @@ mod tests {
         for control in &PAN_CROP_CONTROLS {
             (control.set)(&mut transform, control.range.1);
         }
-        assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: 5.0, rotation: 180.0 });
+        assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: [5.0, 5.0], rotation: 180.0 });
         assert_eq!(transform, transform.clamped());
     }
 

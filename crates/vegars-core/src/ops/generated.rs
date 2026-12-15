@@ -105,10 +105,10 @@ mod tests {
         let id = add(&mut project, video, 0.0, 5.0);
         assert!(project.event(id).unwrap().transform.is_identity());
 
-        let wanted = Transform2D { position: [0.25, 0.0], scale: 50.0, rotation: 45.0 };
+        let wanted = Transform2D { position: [0.25, 0.0], scale: [50.0, 2.0], rotation: 45.0 };
         set_event_transform(&mut project, &[id], wanted).unwrap();
 
-        assert_eq!(project.event(id).unwrap().transform, Transform2D { scale: 10.0, ..wanted });
+        assert_eq!(project.event(id).unwrap().transform, Transform2D { scale: [10.0, 2.0], ..wanted });
     }
 
     #[test]

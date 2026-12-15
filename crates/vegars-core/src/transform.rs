@@ -11,15 +11,31 @@ pub struct Transform2D {
     /// the frame size: `[0.5, 0.0]` puts the centre on the right edge.
     /// Positive Y goes down.
     pub position: [f32; 2],
-    /// Zoom factor; 1 fits the whole picture inside the frame.
-    pub scale: f32,
+    /// Horizontal and vertical zoom factors; `[1, 1]` fits the whole picture
+    /// inside the frame. Projects saved with a single factor still load.
+    #[serde(deserialize_with = "scale_from_number_or_pair")]
+    pub scale: [f32; 2],
     /// Clockwise rotation, in degrees.
     pub rotation: f32,
 }
 
+/// Read a scale written either as `[x, y]` or, by earlier versions, as one number.
+fn scale_from_number_or_pair<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<[f32; 2], D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Scale {
+        Uniform(f32),
+        Pair([f32; 2]),
+    }
+    Ok(match Scale::deserialize(deserializer)? {
+        Scale::Uniform(scale) => [scale, scale],
+        Scale::Pair(pair) => pair,
+    })
+}
+
 impl Default for Transform2D {
     fn default() -> Self {
-        Self { position: [0.0, 0.0], scale: 1.0, rotation: 0.0 }
+        Self { position: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 }
     }
 }
 
@@ -37,7 +53,7 @@ impl Transform2D {
         let clamp = |value: f32, range: (f32, f32)| value.clamp(range.0, range.1);
         Self {
             position: self.position.map(|value| clamp(value, Self::POSITION_RANGE)),
-            scale: clamp(self.scale, Self::SCALE_RANGE),
+            scale: self.scale.map(|value| clamp(value, Self::SCALE_RANGE)),
             rotation: clamp(self.rotation, Self::ROTATION_RANGE),
         }
     }
@@ -56,7 +72,7 @@ impl Transform2D {
             (content_aspect, 1.0)
         };
         let (sin, cos) = self.rotation.to_radians().sin_cos();
-        let (sx, sy) = (half_width * self.scale, half_height * self.scale);
+        let (sx, sy) = (half_width * self.scale[0], half_height * self.scale[1]);
         // Scale, rotate (in square units, so the picture is not sheared),
         // then go back to frame coordinates where the width is also 2.
         [
@@ -102,7 +118,7 @@ mod tests {
 
     #[test]
     fn position_and_scale_move_and_zoom_the_picture() {
-        let transform = Transform2D { position: [0.25, -0.5], scale: 0.5, rotation: 0.0 };
+        let transform = Transform2D { position: [0.25, -0.5], scale: [0.5, 0.5], rotation: 0.0 };
         assert!(close(transform.place([0.0, 0.0], WIDE, WIDE), [0.5, -1.0]));
         assert!(close(transform.place([1.0, 1.0], WIDE, WIDE), [1.0, -0.5]));
     }
@@ -120,7 +136,21 @@ mod tests {
 
     #[test]
     fn parameters_are_clamped_to_their_ranges() {
-        let wild = Transform2D { position: [9.0, -9.0], scale: 0.0, rotation: 1000.0 };
-        assert_eq!(wild.clamped(), Transform2D { position: [2.0, -2.0], scale: 0.05, rotation: 360.0 });
+        let wild = Transform2D { position: [9.0, -9.0], scale: [0.0, 99.0], rotation: 1000.0 };
+        assert_eq!(wild.clamped(), Transform2D { position: [2.0, -2.0], scale: [0.05, 10.0], rotation: 360.0 });
+    }
+
+    #[test]
+    fn width_and_height_scale_independently() {
+        let wide = Transform2D { scale: [1.0, 0.5], ..Default::default() };
+        assert!(close(wide.place([1.0, 1.0], WIDE, WIDE), [1.0, 0.5]));
+    }
+
+    #[test]
+    fn a_single_scale_from_an_older_project_still_loads() {
+        let old: Transform2D = serde_json::from_str(r#"{"position":[0.1,0.0],"scale":2.0,"rotation":5.0}"#).unwrap();
+        assert_eq!(old, Transform2D { position: [0.1, 0.0], scale: [2.0, 2.0], rotation: 5.0 });
+        let json = serde_json::to_string(&old).unwrap();
+        assert_eq!(serde_json::from_str::<Transform2D>(&json).unwrap(), old);
     }
 }
