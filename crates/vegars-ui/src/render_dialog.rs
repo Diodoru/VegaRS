@@ -55,6 +55,18 @@ impl RenderDialog {
         }
     }
 
+    /// Name of the selected preset, to remember it between sessions.
+    pub fn preset_name(&self) -> &'static str {
+        PRESETS[self.preset].name
+    }
+
+    /// Select the preset called `name`; an unknown name changes nothing.
+    pub fn select_preset(&mut self, name: &str) {
+        if let Some(index) = PRESETS.iter().position(|preset| preset.name == name) {
+            self.preset = index;
+        }
+    }
+
     /// Whether a render is in progress.
     pub fn is_rendering(&self) -> bool {
         self.job.is_some()
@@ -230,6 +242,17 @@ mod tests {
         editor.time_selection = Some(selection);
         assert_eq!(export_range(&editor, true), Some(selection));
         assert_eq!(export_range(&editor, false), Some((Time::ZERO, end)));
+    }
+
+    #[test]
+    fn the_preset_is_recalled_by_name() {
+        let mut dialog = RenderDialog::default();
+        let default = dialog.preset_name();
+        dialog.select_preset("720p");
+        assert_eq!(dialog.preset_name(), "720p");
+        dialog.select_preset("a preset that no longer exists");
+        assert_eq!(dialog.preset_name(), "720p");
+        assert_ne!(default, "720p");
     }
 
     #[test]
