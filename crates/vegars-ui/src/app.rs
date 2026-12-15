@@ -8,7 +8,7 @@ use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
 use crate::audio::AudioClock;
-use crate::config::{self, ConfigStore, UserConfig};
+use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
@@ -69,9 +69,11 @@ impl VegarsApp {
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
         }
+        // Restore the panels as they were left, if that layout is still valid.
+        let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
             editor,
-            dock: dock::default_layout(),
+            dock: layout.unwrap_or_else(dock::default_layout),
             panels,
             render,
             config,
@@ -86,6 +88,7 @@ impl VegarsApp {
         self.config.explorer_view = self.panels.explorer.view;
         self.config.default_dir = self.panels.explorer.default_dir.clone();
         self.config.media_view = self.panels.media.view;
+        self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
     }
 
@@ -295,6 +298,26 @@ impl VegarsApp {
             });
 
             ui.menu_button("Affichage", |ui| {
+                // Three layouts of the user's own, like the Vegas window layouts.
+                for slot in 0..LAYOUT_SLOTS {
+                    if ui.button(format!("Enregistrer la disposition {}", slot + 1)).clicked() {
+                        self.config.saved_layouts[slot] = dock::layout_to_text(&self.dock);
+                        editor.status = format!("Disposition {} enregistrée", slot + 1);
+                        ui.close();
+                    }
+                }
+                ui.separator();
+                for slot in 0..LAYOUT_SLOTS {
+                    let saved = self.config.saved_layouts[slot].as_deref().and_then(dock::layout_from_text);
+                    let button = egui::Button::new(format!("Charger la disposition {}", slot + 1));
+                    if ui.add_enabled(saved.is_some(), button).clicked() {
+                        if let Some(saved) = saved {
+                            self.dock = saved;
+                        }
+                        ui.close();
+                    }
+                }
+                ui.separator();
                 if ui.button("Réinitialiser la disposition").clicked() {
                     self.dock = dock::default_layout();
                     ui.close();

@@ -9,11 +9,9 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
 use crate::panels::explorer::ExplorerView;
 use crate::panels::media::ViewMode;
+use serde::{Deserialize, Serialize};
 
 /// Number of panel layouts the user can save and recall.
 pub const LAYOUT_SLOTS: usize = 3;
@@ -31,10 +29,11 @@ pub struct UserConfig {
     pub media_view: ViewMode,
     /// Name of the last export preset used.
     pub export_preset: Option<String>,
-    /// Arrangement of the panels when the application was last used.
-    pub layout: Option<Value>,
+    /// Arrangement of the panels when the application was last used, as
+    /// written by `dock::layout_to_text`.
+    pub layout: Option<String>,
     /// Arrangements saved by the user from the View menu.
-    pub saved_layouts: [Option<Value>; LAYOUT_SLOTS],
+    pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
 }
 
 /// Folder holding the files VegaRS keeps for the user.
@@ -120,8 +119,8 @@ mod tests {
             explorer_view: ExplorerView::Small,
             media_view: ViewMode::List,
             export_preset: Some("720p".to_owned()),
-            layout: Some(serde_json::json!({ "tabs": [1, 2, 3] })),
-            saved_layouts: [None, Some(serde_json::json!("slot 2")), None],
+            layout: Some("(tabs: [1, 2, 3])".to_owned()),
+            saved_layouts: [None, Some("slot 2".to_owned()), None],
         }
     }
 
