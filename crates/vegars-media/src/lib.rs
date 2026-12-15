@@ -19,6 +19,7 @@ pub mod mixer;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;
+pub mod stretch;
 pub mod thumbnails;
 pub mod video;
 

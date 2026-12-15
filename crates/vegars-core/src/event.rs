@@ -93,6 +93,10 @@ pub struct Event {
     /// Video effects of the event (colour grading, blur).
     #[serde(default)]
     pub fx: VideoFx,
+    /// Keep the pitch of the sound when the event is time-stretched, instead
+    /// of letting it rise or fall with the speed.
+    #[serde(default = "yes")]
+    pub preserve_pitch: bool,
     /// Pan/crop: position, zoom and rotation of the picture in the frame.
     #[serde(default)]
     pub transform: Transform2D,
@@ -100,6 +104,10 @@ pub struct Event {
     /// empty they animate the pan/crop instead of `transform`.
     #[serde(default)]
     pub transform_keys: Vec<TransformKey>,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Event {
@@ -120,6 +128,7 @@ impl Event {
             reversed: false,
             content: EventContent::Media,
             fx: VideoFx::default(),
+            preserve_pitch: true,
             transform: Transform2D::default(),
             transform_keys: Vec::new(),
         }

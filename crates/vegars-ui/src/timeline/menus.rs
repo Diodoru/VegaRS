@@ -70,6 +70,15 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if entry(ui, "Inverser le sens de lecture", "") {
         editor.apply(Edit::ReverseEvents { ids: editor.selection().to_vec() });
     }
+    let sounds = editor.selected_of_kind(vegars_core::TrackKind::Audio);
+    if !sounds.is_empty() {
+        let mut kept = sounds.iter().all(|id| editor.project.event(*id).is_some_and(|event| event.preserve_pitch));
+        let hint = "Quand l'événement est étiré (Ctrl + glisser un bord), le son garde sa hauteur";
+        if ui.checkbox(&mut kept, "Conserver la hauteur (Pitch)").on_hover_text(hint).changed() {
+            editor.toggle_preserve_pitch();
+            ui.close();
+        }
+    }
     if entry(ui, "Réinitialiser la vitesse (1.0x)", "") {
         editor.apply(Edit::ResetRate { ids: editor.selection().to_vec() });
     }

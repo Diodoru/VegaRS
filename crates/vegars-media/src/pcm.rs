@@ -121,6 +121,21 @@ impl PcmSnapshot {
         [f32::from(chunk[at]) / 32_768.0, f32::from(chunk[at + 1]) / 32_768.0]
     }
 
+    /// Interleaved samples of the frames `from..to`; silence where there is no audio.
+    pub fn read(&self, from: u64, to: u64) -> Vec<i16> {
+        let mut samples = Vec::with_capacity((to.saturating_sub(from) * 2) as usize);
+        for index in from..to {
+            if index < self.frames {
+                let chunk = &self.chunks[index as usize / CHUNK_FRAMES];
+                let at = (index as usize % CHUNK_FRAMES) * 2;
+                samples.extend_from_slice(&chunk[at..at + 2]);
+            } else {
+                samples.extend_from_slice(&[0, 0]);
+            }
+        }
+        samples
+    }
+
     /// The audio at a fractional frame position, linearly interpolated.
     pub fn sample(&self, position: f64) -> [f32; 2] {
         let base = position.floor();
@@ -168,6 +183,16 @@ mod tests {
         assert_eq!(snapshot.frame(last)[0], last as f32 / 32_768.0);
         assert_eq!(snapshot.frame(-1), [0.0; 2]);
         assert_eq!(snapshot.frame(last + 1), [0.0; 2]);
+    }
+
+    #[test]
+    fn ranges_are_read_back_padded_with_silence() {
+        let store = PcmStore::from_samples(&ramp(CHUNK_FRAMES + 2));
+        let snapshot = store.snapshot();
+        let last = CHUNK_FRAMES as i16 + 1;
+        let read = snapshot.read(CHUNK_FRAMES as u64 - 1, CHUNK_FRAMES as u64 + 4);
+        assert_eq!(read, vec![last - 2, 2 - last, last - 1, 1 - last, last, -last, 0, 0, 0, 0]);
+        assert!(snapshot.read(5, 5).is_empty());
     }
 
     #[test]
