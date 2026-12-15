@@ -7,6 +7,7 @@ use crate::fade::Fade;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, GroupId, MediaId};
 use crate::time::Time;
+use crate::transform::Transform2D;
 
 /// Slowest and fastest playback rates reachable by time-stretching.
 pub const MIN_RATE: f64 = 0.25;
@@ -92,6 +93,9 @@ pub struct Event {
     /// Video effects of the event (colour grading, blur).
     #[serde(default)]
     pub fx: VideoFx,
+    /// Pan/crop: position, zoom and rotation of the picture in the frame.
+    #[serde(default)]
+    pub transform: Transform2D,
 }
 
 impl Event {
@@ -112,6 +116,7 @@ impl Event {
             reversed: false,
             content: EventContent::Media,
             fx: VideoFx::default(),
+            transform: Transform2D::default(),
         }
     }
 
