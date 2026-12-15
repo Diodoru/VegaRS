@@ -20,7 +20,7 @@ use crate::ops;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
-use crate::transform::Transform2D;
+use crate::transform::{Transform2D, TransformKey};
 
 /// An undoable change to a project.
 pub trait Command: fmt::Debug + Send {
@@ -94,6 +94,15 @@ pub enum Edit {
     SetEventTransform {
         ids: Vec<EventId>,
         transform: Transform2D,
+    },
+    /// Add a pan/crop keyframe or replace the one at the same time.
+    SetTransformKey {
+        id: EventId,
+        key: TransformKey,
+    },
+    RemoveTransformKey {
+        id: EventId,
+        index: usize,
     },
     DeleteEvents {
         ids: Vec<EventId>,
@@ -215,6 +224,8 @@ impl Edit {
             Edit::SetEventContent { .. } => "Generated Media Properties",
             Edit::SetEventFx { .. } => "Event FX",
             Edit::SetEventTransform { .. } => "Pan/Crop",
+            Edit::SetTransformKey { .. } => "Pan/Crop Keyframe",
+            Edit::RemoveTransformKey { .. } => "Delete Pan/Crop Keyframe",
             Edit::DeleteEvents { .. } => "Delete Events",
             Edit::Split { .. } => "Split",
             Edit::MoveEvents { .. } => "Move Events",
@@ -267,6 +278,8 @@ impl Edit {
             Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
             Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
             Edit::SetEventTransform { ids, transform } => ops::set_event_transform(project, ids, *transform)?,
+            Edit::SetTransformKey { id, key } => ops::set_transform_key(project, *id, *key)?,
+            Edit::RemoveTransformKey { id, index } => ops::remove_transform_key(project, *id, *index)?,
             Edit::DeleteEvents { ids } => ops::delete_events(project, ids)?,
             Edit::Split { at, selection } => {
                 ops::split_at(project, *at, selection)?;
@@ -730,6 +743,15 @@ mod tests {
                 ids: vec![a],
                 transform: Transform2D { scale: [2.0, 2.0], ..Default::default() },
             },
+            Edit::SetTransformKey {
+                id: a,
+                key: TransformKey {
+                    time: secs(1.0),
+                    transform: Transform2D::default(),
+                    interpolation: Default::default(),
+                },
+            },
+            Edit::RemoveTransformKey { id: a, index: 0 },
             Edit::Group { ids: vec![a, b] },
             Edit::Ungroup { ids: vec![a] },
             Edit::TrimStart { id: a, new_start: secs(1.0) },

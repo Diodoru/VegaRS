@@ -5,6 +5,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::time::Time;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Transform2D {
     /// Offset of the picture centre from the frame centre, as a fraction of
@@ -88,6 +90,81 @@ impl Transform2D {
     }
 }
 
+/// How the pan/crop moves from one keyframe to the next.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Interpolation {
+    /// Constant speed.
+    #[default]
+    Linear,
+    /// Eases in and out of the keyframes.
+    Smooth,
+}
+
+impl Interpolation {
+    /// Progress of the motion for a linear progress `t` in `0..=1`.
+    pub fn ease(self, t: f32) -> f32 {
+        let t = t.clamp(0.0, 1.0);
+        match self {
+            Interpolation::Linear => t,
+            Interpolation::Smooth => t * t * (3.0 - 2.0 * t),
+        }
+    }
+}
+
+/// A pan/crop keyframe of an event.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TransformKey {
+    /// Position of the keyframe, from the start of the event.
+    pub time: Time,
+    pub transform: Transform2D,
+    /// Shape of the motion from this keyframe to the next.
+    pub interpolation: Interpolation,
+}
+
+impl Transform2D {
+    /// The transform `t` of the way from `self` to `other`.
+    pub fn lerp(&self, other: &Transform2D, t: f32) -> Transform2D {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        Transform2D {
+            position: [mix(self.position[0], other.position[0]), mix(self.position[1], other.position[1])],
+            scale: [mix(self.scale[0], other.scale[0]), mix(self.scale[1], other.scale[1])],
+            rotation: mix(self.rotation, other.rotation),
+        }
+    }
+}
+
+/// The pan/crop given by keyframes (sorted by time) at `time` from the start
+/// of the event. The first and last keyframes hold outside their span.
+/// `None` without keyframes.
+pub fn transform_at(keys: &[TransformKey], time: Time) -> Option<Transform2D> {
+    let (first, last) = (keys.first()?, keys.last()?);
+    if time <= first.time {
+        return Some(first.transform);
+    }
+    if time >= last.time {
+        return Some(last.transform);
+    }
+    let next = keys.partition_point(|key| key.time <= time);
+    let (from, to) = (&keys[next - 1], &keys[next]);
+    let progress = (time - from.time).ratio(to.time - from.time) as f32;
+    Some(from.transform.lerp(&to.transform, from.interpolation.ease(progress)))
+}
+
+/// Insert a keyframe in sorted `keys`, replacing one at the same time.
+/// Returns its index.
+pub fn insert_key(keys: &mut Vec<TransformKey>, key: TransformKey) -> usize {
+    match keys.binary_search_by_key(&key.time, |existing| existing.time) {
+        Ok(index) => {
+            keys[index] = key;
+            index
+        }
+        Err(index) => {
+            keys.insert(index, key);
+            index
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -138,6 +215,46 @@ mod tests {
     fn parameters_are_clamped_to_their_ranges() {
         let wild = Transform2D { position: [9.0, -9.0], scale: [0.0, 99.0], rotation: 1000.0 };
         assert_eq!(wild.clamped(), Transform2D { position: [2.0, -2.0], scale: [0.05, 10.0], rotation: 360.0 });
+    }
+
+    fn key(secs: i64, x: f32, interpolation: Interpolation) -> TransformKey {
+        let transform = Transform2D { position: [x, 0.0], scale: [1.0 + x, 1.0], rotation: x * 90.0 };
+        TransformKey { time: Time::from_secs(secs), transform, interpolation }
+    }
+
+    #[test]
+    fn keyframes_interpolate_every_parameter_and_hold_at_the_ends() {
+        let keys = [key(2, 0.0, Interpolation::Linear), key(6, 1.0, Interpolation::Linear)];
+        assert_eq!(transform_at(&[], Time::from_secs(1)), None);
+        assert_eq!(transform_at(&keys, Time::ZERO), Some(keys[0].transform));
+        assert_eq!(transform_at(&keys, Time::from_secs(9)), Some(keys[1].transform));
+
+        let quarter = transform_at(&keys, Time::from_secs(3)).unwrap();
+        assert_eq!(quarter, Transform2D { position: [0.25, 0.0], scale: [1.25, 1.0], rotation: 22.5 });
+    }
+
+    #[test]
+    fn smooth_keyframes_ease_in_and_out() {
+        let keys = [key(0, 0.0, Interpolation::Smooth), key(4, 1.0, Interpolation::Linear)];
+        let x = |secs: i64| transform_at(&keys, Time::from_secs(secs)).unwrap().position[0];
+        // Slower than linear near the keyframes, equal in the middle.
+        assert!(x(1) < 0.25 && x(3) > 0.75);
+        assert_eq!(x(2), 0.5);
+        assert_eq!(Interpolation::Smooth.ease(0.0), 0.0);
+        assert_eq!(Interpolation::Smooth.ease(1.0), 1.0);
+    }
+
+    #[test]
+    fn keyframes_stay_sorted_and_unique_in_time() {
+        let mut keys = Vec::new();
+        assert_eq!(insert_key(&mut keys, key(5, 0.5, Interpolation::Linear)), 0);
+        assert_eq!(insert_key(&mut keys, key(1, 0.1, Interpolation::Linear)), 0);
+        assert_eq!(insert_key(&mut keys, key(9, 0.9, Interpolation::Linear)), 2);
+        // Same time: replaced, not duplicated.
+        assert_eq!(insert_key(&mut keys, key(5, 0.7, Interpolation::Smooth)), 1);
+        let times: Vec<i64> = keys.iter().map(|key| key.time.ticks() / Time::from_secs(1).ticks()).collect();
+        assert_eq!(times, vec![1, 5, 9]);
+        assert_eq!(keys[1].interpolation, Interpolation::Smooth);
     }
 
     #[test]

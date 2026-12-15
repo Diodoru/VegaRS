@@ -141,7 +141,7 @@ pub fn build_scene(project: &Project, time: Time) -> Scene {
             if event.content == EventContent::Adjustment {
                 flattened.adjustments.push(Adjustment { fx: event.fx, amount: (gain * level).min(1.0) });
             } else if let Some(content) = layer_content(project, event, time) {
-                flattened.layers.push(Layer { content, gain, fx: event.fx, transform: event.transform });
+                flattened.layers.push(Layer { content, gain, fx: event.fx, transform: event.transform_at(time) });
             }
         }
         if !flattened.adjustments.is_empty() || (!flattened.layers.is_empty() && level > 0.0) {
