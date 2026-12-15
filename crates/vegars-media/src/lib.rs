@@ -7,6 +7,7 @@
 //! - [`mixer`] and [`engine`]: real-time audio mix and output (cpal), whose
 //!   sample counter is the master clock of playback.
 
+pub mod color;
 pub mod decode;
 pub mod engine;
 pub mod error;
@@ -15,13 +16,16 @@ pub mod mixer;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;
+pub mod video;
 
 #[cfg(test)]
 pub(crate) mod testutil;
 
+pub use color::ColorMatrix;
 pub use engine::AudioEngine;
 pub use error::MediaError;
 pub use library::{LibraryEvent, MediaAsset, MediaLibrary};
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 pub use peaks::Peaks;
 pub use probe::{probe, MediaInfo};
+pub use video::{is_image_path, PixelLayout, RgbaImage, VideoFrame, VideoReader, IMAGE_EXTENSIONS};
