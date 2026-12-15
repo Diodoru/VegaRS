@@ -5,6 +5,7 @@ use std::path::Path;
 
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::sample::{Sample, Type as SampleType};
+use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling;
 use ffmpeg_next::{frame, ChannelLayout};
@@ -82,16 +83,64 @@ impl Converter<'_> {
     }
 }
 
-/// Decode the main audio stream of `path` from start to end. `sink` receives
+/// Largest start offset between streams that is compensated. Anything
+/// beyond is taken for broken timestamps and ignored.
+const MAX_STREAM_OFFSET: f64 = 600.0;
+
+/// Start of a stream in seconds, when the container tells.
+fn stream_start(stream: &ffmpeg::format::stream::Stream) -> Option<f64> {
+    let base = stream.time_base();
+    // `i64::MIN` is FFmpeg's "no timestamp".
+    (stream.start_time() != i64::MIN && base.denominator() != 0)
+        .then(|| stream.start_time() as f64 * f64::from(base.numerator()) / f64::from(base.denominator()))
+}
+
+/// How many frames the audio starts after the picture (negative: before).
+/// Captured files often start their sound a little late or early; without
+/// compensation it would play that much out of sync with the frames.
+pub fn audio_lead(audio_start: Option<f64>, video_start: Option<f64>) -> i64 {
+    let (Some(audio), Some(video)) = (audio_start, video_start) else { return 0 };
+    let offset = audio - video;
+    if offset.abs() > MAX_STREAM_OFFSET {
+        return 0;
+    }
+    (offset * f64::from(PCM_RATE)).round() as i64
+}
+
+/// Decode the main audio stream of `path` from start to end.
+///
+/// The audio is aligned on the picture: sample zero is the instant of the
+/// first video frame. Sound that starts later is preceded by silence, and
+/// sound that starts earlier loses its beginning. `sink` receives
 /// consecutive blocks of interleaved stereo samples at [`PCM_RATE`] and
 /// returns `false` to stop early.
 pub fn decode_audio(path: &Path, mut sink: impl FnMut(&[i16]) -> bool) -> Result<(), MediaError> {
     probe::init();
     let on_error = MediaError::ffmpeg(path);
     let mut input = ffmpeg::format::input(path).map_err(&on_error)?;
-    let (index, parameters) = {
+    let (index, parameters, audio_start) = {
         let stream = input.streams().best(Type::Audio).ok_or_else(|| MediaError::NoAudio(path.to_owned()))?;
-        (stream.index(), stream.parameters())
+        (stream.index(), stream.parameters(), stream_start(&stream))
+    };
+    let video_start = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Video)
+        .find(|stream| !stream.disposition().contains(Disposition::ATTACHED_PIC))
+        .and_then(|stream| stream_start(&stream));
+    let lead = audio_lead(audio_start, video_start);
+    let mut silence = lead.max(0) as usize;
+    let mut to_skip = (-lead).max(0) as usize * 2;
+    let mut sink = |samples: &[i16]| {
+        while silence > 0 {
+            let frames = silence.min(4096);
+            silence -= frames;
+            if !sink(&[0; 8192][..frames * 2]) {
+                return false;
+            }
+        }
+        let skipped = to_skip.min(samples.len());
+        to_skip -= skipped;
+        skipped == samples.len() || sink(&samples[skipped..])
     };
     let context = ffmpeg::codec::context::Context::from_parameters(parameters).map_err(&on_error)?;
     let mut decoder = context.decoder().audio().map_err(&on_error)?;
@@ -199,6 +248,52 @@ mod tests {
         let seconds = decoded.len() as f64 / 2.0 / f64::from(PCM_RATE);
         assert!((seconds - 1.0).abs() < 0.1, "decoded {seconds} s");
         assert!(peak(&decoded) > 0.05);
+    }
+
+    #[test]
+    fn the_lead_is_the_difference_of_the_stream_starts() {
+        assert_eq!(audio_lead(Some(0.5), Some(0.0)), 24_000);
+        assert_eq!(audio_lead(Some(0.0), Some(0.25)), -12_000);
+        assert_eq!(audio_lead(Some(1.0), Some(1.0)), 0);
+        // Audio only, or unknown starts: nothing to align on.
+        assert_eq!(audio_lead(Some(0.5), None), 0);
+        assert_eq!(audio_lead(None, Some(0.5)), 0);
+        // Absurd timestamps are not trusted.
+        assert_eq!(audio_lead(Some(90_000.0), Some(0.0)), 0);
+    }
+
+    /// Loudest sample between two instants, as a fraction of full scale.
+    fn level(samples: &[i16], from: f64, to: f64) -> f32 {
+        let at = |seconds: f64| ((seconds * f64::from(PCM_RATE)) as usize * 2).min(samples.len());
+        peak(&samples[at(from)..at(to)])
+    }
+
+    #[test]
+    fn sound_that_starts_late_is_preceded_by_silence() {
+        let Some(path) = testutil::make_offset_video("late.mkv", 0.5) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(level(&decoded, 0.0, 0.45) < 0.01, "start level {}", level(&decoded, 0.0, 0.45));
+        assert!(level(&decoded, 0.6, 1.5) > 0.05, "tone level {}", level(&decoded, 0.6, 1.5));
+    }
+
+    #[test]
+    fn sound_that_starts_early_loses_its_beginning() {
+        // The picture starts half a second after the sound, which is a tone
+        // for its first second only: half a second of it must remain.
+        let Some(path) = testutil::make_offset_video("early.mkv", -0.5) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(level(&decoded, 0.05, 0.4) > 0.05, "tone level {}", level(&decoded, 0.05, 0.4));
+        assert!(level(&decoded, 0.65, 1.4) < 0.01, "tail level {}", level(&decoded, 0.65, 1.4));
     }
 
     #[test]

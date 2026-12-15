@@ -100,6 +100,39 @@ pub fn make_color_video(name: &str, color: &str) -> Option<PathBuf> {
     )
 }
 
+/// A two-second Matroska file whose sound starts `audio_delay` seconds after
+/// its picture (before it when negative). The sound is one second of tone
+/// followed by silence, in PCM so that its timing is exact.
+pub fn make_offset_video(name: &str, audio_delay: f64) -> Option<PathBuf> {
+    let (video_offset, audio_offset) = if audio_delay >= 0.0 { (0.0, audio_delay) } else { (-audio_delay, 0.0) };
+    let (video_offset, audio_offset) = (format!("{video_offset}"), format!("{audio_offset}"));
+    run_ffmpeg(
+        name,
+        &[
+            "-itsoffset",
+            &video_offset,
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=160x90:rate=25:duration=2",
+            "-itsoffset",
+            &audio_offset,
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=frequency=440:sample_rate=48000:duration=1,apad=whole_dur=2",
+            "-ac",
+            "2",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "pcm_s16le",
+        ],
+    )
+}
+
 /// Encode a small H.264 + AAC test file (320x180, 25 fps, 48 kHz stereo
 /// 440 Hz tone) with the `ffmpeg` executable. `None` if it is not installed.
 pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {
