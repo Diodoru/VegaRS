@@ -129,7 +129,7 @@ impl TabViewer for Viewer<'_> {
             },
             Tab::ProjectMedia => media::show(ui, self.editor, &mut self.panels.media),
             Tab::Transitions => transitions::show(ui, self.editor),
-            Tab::VideoFx => video_fx::show(ui, self.editor),
+            Tab::VideoFx => video_fx::show(ui, self.editor, self.now),
             Tab::Preview => preview::show(ui, self.editor, self.now, self.panels.preview.as_mut()),
             Tab::MasterBus => meter::show(ui, &mut self.panels.meter, self.editor, self.now),
             Tab::Timeline => self.panels.timeline.show(ui, self.editor, self.now),

@@ -212,7 +212,7 @@ fn pan_crop_places_layers_like_the_reference_geometry() {
     let black = [0.0; 3];
 
     // Half size, centred: the middle half of the frame is covered.
-    let Some(small) = render(&placed(Transform2D { scale: 0.5, ..Default::default() })) else { return };
+    let Some(small) = render(&placed(Transform2D { scale: [0.5, 0.5], ..Default::default() })) else { return };
     assert!(close(small.centre(), ORANGE));
     assert!(close(small.at(20, 12), ORANGE) && close(small.at(43, 24), ORANGE));
     assert!(close(small.at(12, 18), black) && close(small.at(32, 5), black));
