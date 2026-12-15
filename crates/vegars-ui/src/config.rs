@@ -36,9 +36,21 @@ pub struct UserConfig {
     pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
 }
 
+/// Environment variable that moves the configuration folder, for a portable
+/// installation or to try things without touching the usual settings.
+pub const CONFIG_DIR_VARIABLE: &str = "VEGARS_CONFIG_DIR";
+
+/// The configuration folder: `explicit` if given, the platform's otherwise.
+fn resolve_config_dir(explicit: Option<std::ffi::OsString>, platform: Option<PathBuf>) -> Option<PathBuf> {
+    match explicit.filter(|value| !value.is_empty()) {
+        Some(explicit) => Some(PathBuf::from(explicit)),
+        None => platform.map(|dir| dir.join("VegaRS")),
+    }
+}
+
 /// Folder holding the files VegaRS keeps for the user.
 pub fn config_dir() -> Option<PathBuf> {
-    dirs::config_dir().map(|dir| dir.join("VegaRS"))
+    resolve_config_dir(std::env::var_os(CONFIG_DIR_VARIABLE), dirs::config_dir())
 }
 
 /// Location of the configuration file.
@@ -170,6 +182,20 @@ mod tests {
         let (_, reloaded) = ConfigStore::open(Some(path.clone()), start);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn the_configuration_folder_can_be_moved() {
+        let platform = Some(PathBuf::from("C:/Users/moi/AppData/Roaming"));
+        let usual = Some(PathBuf::from("C:/Users/moi/AppData/Roaming").join("VegaRS"));
+        assert_eq!(resolve_config_dir(None, platform.clone()), usual);
+        assert_eq!(
+            resolve_config_dir(Some("E:/portable".into()), platform.clone()),
+            Some(PathBuf::from("E:/portable"))
+        );
+        // An empty variable is as good as none.
+        assert_eq!(resolve_config_dir(Some("".into()), platform), usual);
+        assert_eq!(resolve_config_dir(None, None), None);
     }
 
     #[test]
