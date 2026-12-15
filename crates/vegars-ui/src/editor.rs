@@ -114,11 +114,7 @@ impl Editor {
     /// created. Tracks are copy-on-write, so this compares a few pointers:
     /// undoing back to the saved state makes the project clean again.
     pub fn is_dirty(&self) -> bool {
-        let (saved, current) = (&self.saved, &self.project);
-        !(crate::audio::same_tracks(saved, current)
-            && saved.markers == current.markers
-            && saved.regions == current.regions
-            && saved.media.len() == current.media.len())
+        !same_content(&self.saved, &self.project)
     }
 
     /// Save the project to a `.vrs` file, which becomes the project file.
@@ -628,6 +624,15 @@ impl Editor {
         }
         levels.map(|level| level.clamp(0.0, 1.0))
     }
+}
+
+/// Whether two states of a project hold the same content. Tracks are
+/// copy-on-write, so this compares a few pointers rather than every event.
+pub fn same_content(a: &Project, b: &Project) -> bool {
+    crate::audio::same_tracks(a, b)
+        && a.markers == b.markers
+        && a.regions == b.regions
+        && a.media.len() == b.media.len()
 }
 
 /// Tracks of `kind` that are heard/seen once mute and solo are applied,
