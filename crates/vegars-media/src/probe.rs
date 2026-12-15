@@ -9,6 +9,7 @@ use ffmpeg_next::media::Type;
 use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo, TICKS_PER_SECOND};
 
 use crate::error::MediaError;
+use crate::video::is_image_path;
 
 /// What a media file contains.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +87,11 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             .unwrap_or(Time::ZERO)
     };
 
+    if is_image_path(path) {
+        // A still image is a one-frame video to FFmpeg: it lasts as long as
+        // the event showing it.
+        return Ok(MediaInfo { duration: Time::ZERO, video, audio: None });
+    }
     Ok(MediaInfo { duration, video, audio })
 }
 
@@ -131,6 +137,22 @@ mod tests {
         assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }));
         let seconds = info.duration.as_secs_f64();
         assert!((seconds - 2.0).abs() < 0.1, "duration was {seconds}");
+    }
+
+    #[test]
+    fn still_images_have_a_picture_and_no_duration() {
+        let Some(path) = testutil::make_test_image("probe.png", "green") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+
+        let info = probe(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let info = info.unwrap();
+        let video = info.video.unwrap();
+        assert_eq!((video.width, video.height), (64, 48));
+        assert_eq!((info.duration, info.audio), (Time::ZERO, None));
     }
 
     #[test]
