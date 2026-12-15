@@ -64,11 +64,16 @@ impl VegarsApp {
         let mut panels = panels;
         panels.explorer = ExplorerState::starting_in(config.default_dir.clone());
         panels.explorer.view = config.explorer_view;
+        panels.media.view = config.media_view;
+        let mut render = RenderDialog::default();
+        if let Some(preset) = &config.export_preset {
+            render.select_preset(preset);
+        }
         Self {
             editor,
             dock: dock::default_layout(),
             panels,
-            render: RenderDialog::default(),
+            render,
             config,
             config_store,
             confirm_close: false,
@@ -80,6 +85,8 @@ impl VegarsApp {
     fn collect_config(&mut self) {
         self.config.explorer_view = self.panels.explorer.view;
         self.config.default_dir = self.panels.explorer.default_dir.clone();
+        self.config.media_view = self.panels.media.view;
+        self.config.export_preset = Some(self.render.preset_name().to_owned());
     }
 
     /// Write the configuration when it changed; checked every few seconds.
