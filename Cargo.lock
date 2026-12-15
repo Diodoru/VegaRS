@@ -3428,6 +3428,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "vegars-render"
+version = "0.1.0"
+dependencies = [
+ "vegars-core",
+ "vegars-media",
+]
+
+[[package]]
 name = "vegars-ui"
 version = "0.1.0"
 dependencies = [

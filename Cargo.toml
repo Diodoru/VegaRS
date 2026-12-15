@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/vegars-core", "crates/vegars-media", "crates/vegars-ui", "crates/vegars"]
+members = ["crates/vegars-core", "crates/vegars-media", "crates/vegars-render", "crates/vegars-ui", "crates/vegars"]
 
 [workspace.package]
 version = "0.1.0"
@@ -19,6 +19,10 @@ cpal = "0.18"
 rtrb = "0.4"
 crossbeam-channel = "0.5"
 rfd = "0.18"
+wgpu = "30"
+pollster = "1"
+ab_glyph = "0.2"
+epaint_default_fonts = "0.38"
 
 [profile.dev]
 opt-level = 1

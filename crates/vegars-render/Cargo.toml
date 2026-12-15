@@ -1,0 +1,10 @@
+[package]
+name = "vegars-render"
+description = "VegaRS GPU compositor (wgpu): YUV conversion, multitrack compositing, effects, pan/crop, export"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+vegars-core = { path = "../vegars-core" }
+vegars-media = { path = "../vegars-media" }
