@@ -1,0 +1,429 @@
+//! Offline rendering: the project composited frame by frame, mixed and
+//! encoded to an MP4 file.
+//!
+//! The export uses the same compositor passes and the same audio mixer as
+//! playback. Unlike playback it waits for every frame it needs, so nothing
+//! is ever skipped. It runs on its own thread; progress and cancellation go
+//! through atomics, so the interface stays responsive.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+
+use vegars_core::{FrameRate, MediaId, Project, Time};
+use vegars_media::mixer::{mix_block, Sources};
+use vegars_media::{ExportSettings, Mp4Encoder, PcmStore, VideoFrame, VideoReader, EXPORT_AUDIO_RATE};
+
+use crate::compositor::{Compositor, FrameSource};
+use crate::scene::build_scene;
+
+/// A named choice of frame size, frame rate and bit rate.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Preset {
+    pub name: &'static str,
+    /// Frame size; `None` keeps the size of the project.
+    pub size: Option<(u32, u32)>,
+    /// Frame rate; `None` keeps the frame rate of the project.
+    pub frame_rate: Option<FrameRate>,
+}
+
+pub const PRESETS: [Preset; 5] = [
+    Preset { name: "1080p 60 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_60) },
+    Preset { name: "1080p 30 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_30) },
+    Preset { name: "1080p 25 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_25) },
+    Preset { name: "720p", size: Some((1280, 720)), frame_rate: None },
+    Preset { name: "Source (réglages du projet)", size: None, frame_rate: None },
+];
+
+impl Preset {
+    /// Encoder settings of this preset for `project`. The video bit rate
+    /// follows the amount of pixels per second (about 0.1 bit per pixel).
+    pub fn settings(&self, project: &Project) -> ExportSettings {
+        let (width, height) = self.size.unwrap_or((project.settings.width, project.settings.height));
+        // Encoders need even dimensions.
+        let (width, height) = ((width.max(2) / 2) * 2, (height.max(2) / 2) * 2);
+        let frame_rate = self.frame_rate.unwrap_or(project.settings.frame_rate);
+        let pixels_per_second = f64::from(width) * f64::from(height) * frame_rate.as_f64();
+        let video_bitrate = (pixels_per_second * 0.1).clamp(1_000_000.0, 40_000_000.0) as usize;
+        ExportSettings { width, height, frame_rate, video_bitrate, audio_bitrate: 192_000 }
+    }
+}
+
+/// Everything an export needs: it works on its own copy of the project.
+pub struct ExportRequest {
+    pub path: PathBuf,
+    pub settings: ExportSettings,
+    /// Part of the timeline to render: `start..end`.
+    pub range: (Time, Time),
+    pub project: Project,
+    /// Decoded audio of the media of the project.
+    pub audio: HashMap<MediaId, Arc<PcmStore>>,
+}
+
+impl ExportRequest {
+    /// Number of video frames the export will write.
+    pub fn frame_count(&self) -> u64 {
+        let seconds = (self.range.1 - self.range.0).as_secs_f64().max(0.0);
+        (seconds * self.settings.frame_rate.as_f64()).ceil() as u64
+    }
+}
+
+/// Shared between an export and whoever watches it.
+#[derive(Default)]
+pub struct Progress {
+    frames_done: AtomicU64,
+    frames_total: AtomicU64,
+    cancelled: AtomicBool,
+}
+
+impl Progress {
+    /// Fraction of the export done, `0.0..=1.0`.
+    pub fn fraction(&self) -> f32 {
+        let total = self.frames_total.load(Ordering::Relaxed);
+        if total == 0 {
+            return 0.0;
+        }
+        (self.frames_done.load(Ordering::Relaxed) as f32 / total as f32).min(1.0)
+    }
+
+    pub fn frames(&self) -> (u64, u64) {
+        (self.frames_done.load(Ordering::Relaxed), self.frames_total.load(Ordering::Relaxed))
+    }
+
+    /// Ask the export to stop; it deletes the unfinished file.
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
+}
+
+/// How an export ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Finished,
+    Cancelled,
+    Failed(String),
+}
+
+/// Frames for the compositor, decoded on demand and waited for.
+struct BlockingFrames<'a> {
+    project: &'a Project,
+    /// `None` for a media that could not be opened.
+    readers: HashMap<MediaId, Option<VideoReader>>,
+}
+
+impl FrameSource for BlockingFrames<'_> {
+    fn frame(&mut self, media: MediaId, source: Time) -> Option<Arc<VideoFrame>> {
+        let project = self.project;
+        let reader = self
+            .readers
+            .entry(media)
+            .or_insert_with(|| VideoReader::open(&project.media(media)?.path).ok())
+            .as_mut()?;
+        let index = reader.frame_index_at(source);
+        reader.frame_at(index).ok().flatten()
+    }
+}
+
+/// Render `request` to its file. Blocks until done, cancelled or failed.
+pub fn export(device: wgpu::Device, queue: wgpu::Queue, request: &ExportRequest, progress: &Progress) -> Outcome {
+    let total = request.frame_count();
+    progress.frames_total.store(total, Ordering::Relaxed);
+    progress.frames_done.store(0, Ordering::Relaxed);
+    if total == 0 {
+        return Outcome::Failed("rien à rendre : la plage est vide".to_owned());
+    }
+    let outcome = match render_to_file(device, queue, request, progress, total) {
+        Ok(true) => Outcome::Finished,
+        Ok(false) => Outcome::Cancelled,
+        Err(error) => Outcome::Failed(error),
+    };
+    if outcome != Outcome::Finished {
+        // Do not leave a truncated file behind.
+        let _ = std::fs::remove_file(&request.path);
+    }
+    outcome
+}
+
+/// `Ok(false)` when cancelled.
+fn render_to_file(
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    request: &ExportRequest,
+    progress: &Progress,
+    total: u64,
+) -> Result<bool, String> {
+    let settings = request.settings;
+    let mut encoder = Mp4Encoder::create(&request.path, &settings).map_err(|error| error.to_string())?;
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(settings.width, settings.height);
+    let mut frames = BlockingFrames { project: &request.project, readers: HashMap::new() };
+    let sources: Sources = request.audio.iter().map(|(media, store)| (*media, store.snapshot())).collect();
+    let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
+    let start = request.range.0;
+    let audio_rate = f64::from(EXPORT_AUDIO_RATE);
+    let mut audio_written: u64 = 0;
+    let mut audio_block = Vec::new();
+
+    for index in 0..total {
+        if progress.is_cancelled() {
+            return Ok(false);
+        }
+        let time = start + Time::from_frames(index as i64, settings.frame_rate);
+        compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
+        encoder.write_video(&compositor.read_pixels()).map_err(|error| error.to_string())?;
+
+        // The audio that goes with the frames written so far. Counting from
+        // the start keeps sound and picture together at any frame rate.
+        let audio_due = (((index + 1) as f64 / settings.frame_rate.as_f64()) * audio_rate).round() as u64;
+        let samples = audio_due.saturating_sub(audio_written) as usize;
+        audio_block.resize(samples * 2, 0.0);
+        let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
+        mix_block(&request.project, &sources, block_start, 1.0 / audio_rate, &mut audio_block);
+        encoder.write_audio(&audio_block).map_err(|error| error.to_string())?;
+        audio_written = audio_due;
+
+        progress.frames_done.store(index + 1, Ordering::Relaxed);
+    }
+    encoder.finish().map_err(|error| error.to_string())?;
+    Ok(true)
+}
+
+/// An export running on its own thread.
+pub struct ExportJob {
+    pub path: PathBuf,
+    progress: Arc<Progress>,
+    outcome: Arc<Mutex<Option<Outcome>>>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl ExportJob {
+    /// Start rendering `request`. `waker` is called when the export ends.
+    pub fn start(
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+        request: ExportRequest,
+        waker: impl Fn() + Send + 'static,
+    ) -> Self {
+        let progress = Arc::new(Progress::default());
+        progress.frames_total.store(request.frame_count(), Ordering::Relaxed);
+        let outcome = Arc::new(Mutex::new(None));
+        let (thread_progress, thread_outcome) = (Arc::clone(&progress), Arc::clone(&outcome));
+        let path = request.path.clone();
+        let thread = thread::Builder::new()
+            .name("vegars-export".to_owned())
+            .spawn(move || {
+                let result = export(device, queue, &request, &thread_progress);
+                *thread_outcome.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(result);
+                waker();
+            })
+            .ok();
+        Self { path, progress, outcome, thread }
+    }
+
+    pub fn progress(&self) -> &Progress {
+        &self.progress
+    }
+
+    /// How the export ended, once it has.
+    pub fn outcome(&self) -> Option<Outcome> {
+        self.outcome.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+    }
+}
+
+impl Drop for ExportJob {
+    fn drop(&mut self) {
+        // Closing the application during an export stops it cleanly.
+        self.progress.cancel();
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use vegars_core::{ops, EventContent, EventSpec, TrackKind};
+    use vegars_media::{probe, VideoReader};
+
+    use super::*;
+    use crate::compositor::headless_device;
+
+    fn secs(seconds: f64) -> Time {
+        Time::from_secs_f64(seconds)
+    }
+
+    fn temp_path(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("vegars-export-{}-{name}", std::process::id()))
+    }
+
+    /// A 320x180 project: one second of red, then one second of blue, with a
+    /// constant tone on the audio track for the first second and a half.
+    fn request(name: &str) -> ExportRequest {
+        let mut project = Project::new("export");
+        project.settings.width = 320;
+        project.settings.height = 180;
+        project.settings.frame_rate = FrameRate::FPS_25;
+        let video = project.add_track(TrackKind::Video, "V1");
+        let audio = project.add_track(TrackKind::Audio, "A1");
+        let red = EventContent::SolidColor { color: [255, 0, 0, 255] };
+        let blue = EventContent::SolidColor { color: [0, 0, 255, 255] };
+        ops::insert_generated(&mut project, video, "rouge", secs(0.0), secs(1.0), red).unwrap();
+        ops::insert_generated(&mut project, video, "bleu", secs(1.0), secs(1.0), blue).unwrap();
+
+        let media = project.add_media("tone.wav", secs(10.0), None, None);
+        let spec = EventSpec {
+            name: "tone".into(),
+            media: Some(media),
+            start: Time::ZERO,
+            length: secs(1.5),
+            source_offset: Time::ZERO,
+        };
+        project.add_event(audio, spec).unwrap();
+        // A square wave at half scale: easy to recognise after encoding.
+        let samples: Vec<i16> =
+            (0..96_000).flat_map(|n| [if (n / 100) % 2 == 0 { 16_384 } else { -16_384 }; 2]).collect();
+        let store = Arc::new(PcmStore::from_samples(&samples));
+
+        ExportRequest {
+            path: temp_path(name),
+            settings: PRESETS[4].settings(&project),
+            range: (Time::ZERO, secs(2.0)),
+            project,
+            audio: HashMap::from([(media, store)]),
+        }
+    }
+
+    #[test]
+    fn presets_give_even_sizes_and_sensible_bit_rates() {
+        let mut project = Project::new("presets");
+        project.settings.width = 1279;
+        project.settings.height = 721;
+        project.settings.frame_rate = FrameRate::NTSC_29_97;
+
+        let source = PRESETS[4].settings(&project);
+        assert_eq!((source.width, source.height, source.frame_rate), (1278, 720, FrameRate::NTSC_29_97));
+        let full_hd = PRESETS[0].settings(&project);
+        assert_eq!((full_hd.width, full_hd.height, full_hd.frame_rate), (1920, 1080, FrameRate::FPS_60));
+        assert!(full_hd.video_bitrate > PRESETS[2].settings(&project).video_bitrate);
+        assert_eq!(PRESETS[3].settings(&project).frame_rate, FrameRate::NTSC_29_97);
+        for preset in PRESETS {
+            let settings = preset.settings(&project);
+            assert!(settings.width % 2 == 0 && settings.height % 2 == 0);
+            assert!((1_000_000..=40_000_000).contains(&settings.video_bitrate));
+        }
+    }
+
+    #[test]
+    fn the_frame_count_covers_the_range() {
+        let mut request = request("count.mp4");
+        assert_eq!(request.frame_count(), 50);
+        request.range = (secs(0.5), secs(0.51));
+        assert_eq!(request.frame_count(), 1);
+        request.range = (secs(1.0), secs(1.0));
+        assert_eq!(request.frame_count(), 0);
+    }
+
+    #[test]
+    fn a_project_is_rendered_to_a_playable_file() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let request = request("full.mp4");
+        let progress = Progress::default();
+
+        let outcome = export(device, queue, &request, &progress);
+
+        assert_eq!(outcome, Outcome::Finished);
+        assert_eq!(progress.frames(), (50, 50));
+        assert_eq!(progress.fraction(), 1.0);
+        let info = probe(&request.path).unwrap();
+        assert!((info.duration.as_secs_f64() - 2.0).abs() < 0.1, "{:?}", info.duration);
+        assert_eq!(
+            info.video.map(|video| (video.width, video.height, video.frame_rate)),
+            Some((320, 180, FrameRate::FPS_25))
+        );
+
+        // The picture follows the timeline: red, then blue.
+        let mut reader = VideoReader::open(&request.path).unwrap();
+        let early = reader.frame_at(10).unwrap().unwrap().rgba_at(160, 90);
+        let late = reader.frame_at(40).unwrap().unwrap().rgba_at(160, 90);
+        drop(reader);
+        assert!(early[0] > 0.9 && early[2] < 0.1, "early {early:?}");
+        assert!(late[2] > 0.9 && late[0] < 0.1, "late {late:?}");
+
+        // The sound too: loud for a second and a half, then silent.
+        let mut samples = Vec::new();
+        vegars_media::decode::decode_audio(&request.path, |block| {
+            samples.extend_from_slice(block);
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&request.path).ok();
+        let level = |from: f64, to: f64| {
+            let range = (from * 96_000.0) as usize..(to * 96_000.0) as usize;
+            samples[range].iter().map(|sample| f32::from(*sample).abs() / 32_768.0).fold(0.0, f32::max)
+        };
+        assert!(level(0.3, 1.2) > 0.3, "tone level {}", level(0.3, 1.2));
+        assert!(level(1.7, 1.95) < 0.02, "tail level {}", level(1.7, 1.95));
+    }
+
+    #[test]
+    fn a_cancelled_export_leaves_no_file() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let request = request("cancelled.mp4");
+        let progress = Progress::default();
+        progress.cancel();
+
+        assert_eq!(export(device, queue, &request, &progress), Outcome::Cancelled);
+        assert!(!request.path.exists());
+    }
+
+    #[test]
+    fn an_empty_range_or_an_unwritable_path_fails() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let mut empty = request("empty.mp4");
+        empty.range = (secs(1.0), secs(1.0));
+        assert!(matches!(export(device.clone(), queue.clone(), &empty, &Progress::default()), Outcome::Failed(_)));
+
+        let mut nowhere = request("nowhere.mp4");
+        nowhere.path = PathBuf::from("Z:/vegars/no/such/folder/out.mp4");
+        assert!(matches!(export(device, queue, &nowhere, &Progress::default()), Outcome::Failed(_)));
+    }
+
+    #[test]
+    fn a_job_reports_progress_and_wakes_its_owner_when_done() {
+        let Some((device, queue)) = headless_device() else {
+            eprintln!("no graphics adapter: skipped");
+            return;
+        };
+        let woken = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&woken);
+        let job = ExportJob::start(device, queue, request("job.mp4"), move || flag.store(true, Ordering::Relaxed));
+        assert_eq!(job.progress().frames().1, 50);
+
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while job.outcome().is_none() {
+            assert!(Instant::now() < deadline, "the export never finished");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(job.outcome(), Some(Outcome::Finished));
+        assert!(woken.load(Ordering::Relaxed));
+        assert!(job.path.exists());
+        std::fs::remove_file(&job.path).ok();
+    }
+}
