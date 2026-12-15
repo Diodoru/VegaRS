@@ -150,6 +150,14 @@ fn paint_event(
         Color32::WHITE,
     );
 
+    if track.kind == TrackKind::Video && event.content != EventContent::Adjustment {
+        if let Some(button) = pan_crop_button(rect) {
+            // Highlighted when the event is panned, zoomed or rotated.
+            let color = if event.transform.is_identity() { Color32::from_white_alpha(170) } else { theme::SNAP };
+            crate::icons::paint(&painter, button, crate::icons::Icon::Transform, color);
+        }
+    }
+
     paint_fade(&painter, rect, view.duration_of(1.0), event.fade_in.length, event.fade_in.curve, true);
     paint_fade(&painter, rect, view.duration_of(1.0), event.fade_out.length, event.fade_out.curve, false);
 
@@ -165,6 +173,20 @@ fn paint_event(
         Some(Zone::FadeOut) => paint_handle(&painter, layout, view, rect, event.end() - event.fade_out.length, false),
         _ => {}
     }
+}
+
+/// Narrowest event that shows its pan/crop button.
+const PAN_CROP_MIN_WIDTH: f32 = 70.0;
+
+/// Where the pan/crop button of a video event sits: at the right of its
+/// title strip. `None` when the event is too narrow to show it.
+pub fn pan_crop_button(event_rect: Rect) -> Option<Rect> {
+    (event_rect.width() >= PAN_CROP_MIN_WIDTH).then(|| {
+        Rect::from_min_max(
+            pos2(event_rect.right() - 18.0, event_rect.top() + 1.0),
+            pos2(event_rect.right() - 4.0, event_rect.top() + TITLE_HEIGHT - 1.0),
+        )
+    })
 }
 
 /// Title of an event: its name, followed by its speed and direction when
@@ -558,6 +580,16 @@ mod tests {
         assert_eq!(filmstrip_time(secs(7.9), secs(2.0)), secs(6.0));
         assert_eq!(filmstrip_time(secs(8.0), secs(2.0)), secs(8.0));
         assert_eq!(filmstrip_time(secs(-3.0), secs(2.0)), Time::ZERO);
+    }
+
+    #[test]
+    fn the_pan_crop_button_sits_in_the_title_strip_of_wide_events() {
+        let wide = Rect::from_min_size(pos2(100.0, 50.0), egui::vec2(200.0, 70.0));
+        let button = pan_crop_button(wide).unwrap();
+        assert!(wide.contains_rect(button));
+        assert!(button.bottom() <= wide.top() + TITLE_HEIGHT && button.right() < wide.right());
+        let narrow = Rect::from_min_size(pos2(100.0, 50.0), egui::vec2(40.0, 70.0));
+        assert_eq!(pan_crop_button(narrow), None);
     }
 
     #[test]

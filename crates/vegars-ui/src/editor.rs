@@ -47,6 +47,8 @@ pub struct Editor {
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
     pub loop_playback: bool,
+    /// Set when the Event FX / Pan-Crop tab should be brought to the front.
+    pub focus_fx: bool,
     /// Show the level envelopes on the events (`V`).
     pub show_envelopes: bool,
     pub view: TimelineView,
@@ -79,6 +81,7 @@ impl Editor {
             pending_imports: Vec::new(),
             snapping: true,
             loop_playback: false,
+            focus_fx: false,
             show_envelopes: true,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
@@ -644,6 +647,7 @@ fn label_fr(label: &str) -> &str {
         "Insert Generated Media" => "Insérer un média généré",
         "Generated Media Properties" => "Propriétés du média généré",
         "Event FX" => "Effets de l'événement",
+        "Pan/Crop" => "Recadrage (Pan/Crop)",
         "Mute Track" => "Muet",
         "Solo Track" => "Solo",
         "Track Level" => "Niveau de piste",
