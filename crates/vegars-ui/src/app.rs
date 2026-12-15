@@ -32,6 +32,8 @@ impl VegarsApp {
         }
         let ctx = creation.egui_ctx.clone();
         editor.library.set_waker(move || ctx.request_repaint());
+        let ctx = creation.egui_ctx.clone();
+        editor.thumbnails.set_waker(move || ctx.request_repaint());
         Self { editor, dock: dock::default_layout(), panels: Panels::default() }
     }
 
