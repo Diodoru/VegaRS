@@ -5,14 +5,137 @@
 //! unit tested without an audio device. It runs on the mixer thread, never
 //! in the audio callback.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::thread;
+
+use crossbeam_channel::{Receiver, Sender};
 
 use vegars_core::{event_gain_at, Event, MediaId, Project, Time, Track, TrackKind};
 
-use crate::pcm::{PcmSnapshot, PCM_RATE};
+use crate::pcm::{PcmSnapshot, PcmStore, PCM_RATE};
+use crate::stretch::time_stretch;
 
 /// Decoded audio of the media used by a project.
 pub type Sources = HashMap<MediaId, PcmSnapshot>;
+
+/// What identifies a stretched piece of audio: a media, a speed, and the
+/// part of the source an event plays (in whole seconds, so that small trims
+/// reuse what was computed).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct StretchKey {
+    media: MediaId,
+    rate_bits: u64,
+    /// First and last second of the source covered.
+    seconds: (u64, u64),
+}
+
+impl StretchKey {
+    /// The key of what `event` needs, or `None` if it plays its source as it
+    /// is: at normal speed, without pitch preservation, or without media.
+    pub fn of(event: &Event) -> Option<Self> {
+        if !event.preserve_pitch || (event.rate - 1.0).abs() < 1e-6 {
+            return None;
+        }
+        let start = event.source_offset.as_secs_f64().max(0.0);
+        let end = start + event.source_span().as_secs_f64();
+        Some(Self {
+            media: event.media?,
+            rate_bits: event.rate.to_bits(),
+            seconds: (start.floor() as u64, end.ceil() as u64),
+        })
+    }
+
+    fn rate(&self) -> f64 {
+        f64::from_bits(self.rate_bits)
+    }
+
+    fn frames(&self) -> (u64, u64) {
+        (self.seconds.0 * u64::from(PCM_RATE), self.seconds.1 * u64::from(PCM_RATE))
+    }
+}
+
+struct Stretched {
+    audio: PcmSnapshot,
+    /// Frames the source had when this was computed.
+    source_frames: u64,
+}
+
+type StretchResult = (StretchKey, Vec<i16>, u64);
+
+/// Pitch-preserved versions of the stretched events' audio.
+///
+/// Stretching is computed on worker threads; until a piece is ready the
+/// mixer plays that event resampled, so playback never waits.
+pub struct StretchCache {
+    ready: HashMap<StretchKey, Stretched>,
+    pending: HashSet<StretchKey>,
+    sender: Sender<StretchResult>,
+    receiver: Receiver<StretchResult>,
+}
+
+impl Default for StretchCache {
+    fn default() -> Self {
+        let (sender, receiver) = crossbeam_channel::unbounded();
+        Self { ready: HashMap::new(), pending: HashSet::new(), sender, receiver }
+    }
+}
+
+impl StretchCache {
+    /// Whether some stretched audio is still being computed.
+    pub fn is_busy(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn collect(&mut self, result: StretchResult) {
+        let (key, samples, source_frames) = result;
+        self.pending.remove(&key);
+        self.ready.insert(key, Stretched { audio: PcmStore::from_samples(&samples).snapshot(), source_frames });
+    }
+
+    /// Bring the cache in line with `project`: take what the workers
+    /// finished, forget what no event uses any more and start computing what
+    /// is missing. With `wait`, return only once everything is ready.
+    pub fn prepare(&mut self, project: &Project, sources: &Sources, wait: bool) {
+        while let Ok(result) = self.receiver.try_recv() {
+            self.collect(result);
+        }
+        let wanted: HashSet<StretchKey> = project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Audio)
+            .flat_map(|track| track.events.iter().filter_map(StretchKey::of))
+            .collect();
+        self.ready.retain(|key, _| wanted.contains(key));
+        for key in wanted {
+            let Some(source) = sources.get(&key.media) else { continue };
+            let (from, to) = key.frames();
+            // Redo a piece computed while its source was still being decoded.
+            let stale =
+                |stretched: &Stretched| stretched.source_frames < to && source.frames() > stretched.source_frames;
+            if self.pending.contains(&key) || self.ready.get(&key).is_some_and(|stretched| !stale(stretched)) {
+                continue;
+            }
+            self.pending.insert(key);
+            let (input, source_frames, sender) = (source.read(from, to), source.frames(), self.sender.clone());
+            thread::spawn(move || {
+                // The cache may be gone by the time this is done.
+                let _ = sender.send((key, time_stretch(&input, key.rate()), source_frames));
+            });
+        }
+        while wait && !self.pending.is_empty() {
+            match self.receiver.recv() {
+                Ok(result) => self.collect(result),
+                Err(_) => break,
+            }
+        }
+    }
+
+    /// The stretched audio for `event` and the source second it starts at.
+    fn get(&self, event: &Event) -> Option<(&PcmSnapshot, f64)> {
+        let key = StretchKey::of(event)?;
+        self.ready.get(&key).map(|stretched| (&stretched.audio, key.seconds.0 as f64))
+    }
+}
 
 /// Level of `event` at `time`: envelope or gain, fades and crossfades.
 /// Zero outside the event.
@@ -39,6 +162,19 @@ fn track_gains(track: &Track) -> [f32; 2] {
 /// Event levels are evaluated at both ends of the block and interpolated in
 /// between, which also smooths the entry and exit of events over one block.
 pub fn mix_block(project: &Project, sources: &Sources, start: f64, step: f64, out: &mut [f32]) -> [f32; 2] {
+    mix_block_with(project, sources, None, start, step, out)
+}
+
+/// Like [`mix_block`], playing time-stretched events at their original pitch
+/// when `stretched` holds their audio.
+pub fn mix_block_with(
+    project: &Project,
+    sources: &Sources,
+    stretched: Option<&StretchCache>,
+    start: f64,
+    step: f64,
+    out: &mut [f32],
+) -> [f32; 2] {
     out.fill(0.0);
     let frames = out.len() / 2;
     if frames == 0 {
@@ -68,16 +204,22 @@ pub fn mix_block(project: &Project, sources: &Sources, start: f64, step: f64, ou
                 continue;
             }
             let source_offset = event.source_offset.as_secs_f64();
+            let pitch_kept = stretched.and_then(|cache| cache.get(event));
             for (index, frame) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
                 let time = start + step * index as f64;
                 if time < event_start || time >= event_end {
                     continue;
                 }
                 let elapsed = if event.reversed { event_end - time } else { time - event_start };
-                let position = (source_offset + elapsed * event.rate) * f64::from(PCM_RATE);
+                let source_seconds = source_offset + elapsed * event.rate;
                 let progress = index as f32 / frames as f32;
                 let level = level_start + (level_end - level_start) * progress;
-                let [left, right] = source.sample(position);
+                let [left, right] = match pitch_kept {
+                    // The stretched audio plays at normal speed: one second
+                    // of it stands for `rate` seconds of source.
+                    Some((audio, from)) => audio.sample((source_seconds - from) / event.rate * f64::from(PCM_RATE)),
+                    None => source.sample(source_seconds * f64::from(PCM_RATE)),
+                };
                 frame[0] += left * level * gains[0];
                 frame[1] += right * level * gains[1];
             }
@@ -255,6 +397,76 @@ mod tests {
         // At 2x the same instant is twice as far into the source.
         fixture.project.event_mut(event).unwrap().rate = 2.0;
         assert!(near(fixture.left(3.0, 4)[0], 0.3));
+    }
+
+    /// One second of 440 Hz at half scale, then silence, as a source.
+    fn tone() -> PcmSnapshot {
+        let frames = PCM_RATE as usize;
+        let samples: Vec<i16> = (0..frames * 4)
+            .flat_map(|n| {
+                let value = (n as f64 * 440.0 * std::f64::consts::TAU / RATE).sin() * 16_384.0;
+                [if n < frames * 3 { value as i16 } else { 0 }; 2]
+            })
+            .collect();
+        PcmStore::from_samples(&samples).snapshot()
+    }
+
+    /// Frequency of the left channel of a mix, from its upward zero crossings.
+    fn pitch(out: &[f32]) -> f64 {
+        let left: Vec<f32> = out.as_chunks::<2>().0.iter().map(|frame| frame[0]).collect();
+        let crossings = left.windows(2).filter(|pair| pair[0] < 0.0 && pair[1] >= 0.0).count();
+        crossings as f64 / (left.len() as f64 / RATE)
+    }
+
+    #[test]
+    fn stretched_events_keep_their_pitch_unless_told_otherwise() {
+        let mut fixture = Fixture::new();
+        let event = fixture.add(tone(), 0.0, 1.0);
+        // Twice as fast: two seconds of source in one second.
+        fixture.project.event_mut(event).unwrap().rate = 2.0;
+        let mut cache = StretchCache::default();
+        let mix = |fixture: &Fixture, cache: &StretchCache| {
+            let mut out = vec![0.0; PCM_RATE as usize];
+            mix_block_with(&fixture.project, &fixture.sources, Some(cache), 0.2, 1.0 / RATE, &mut out);
+            out
+        };
+
+        // Not computed yet: the event plays resampled, an octave up.
+        assert!((pitch(&mix(&fixture, &cache)) - 880.0).abs() < 12.0);
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert!(!cache.is_busy());
+        let kept = mix(&fixture, &cache);
+        assert!((pitch(&kept) - 440.0).abs() < 12.0, "{} Hz", pitch(&kept));
+        assert!(kept.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs())) > 0.4);
+
+        // The option off: resampled again, and nothing is kept for the event.
+        ops::set_preserve_pitch(&mut fixture.project, &[event], false).unwrap();
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert!((pitch(&mix(&fixture, &cache)) - 880.0).abs() < 12.0);
+        assert!(cache.ready.is_empty());
+    }
+
+    #[test]
+    fn stretched_audio_follows_the_source_offset_and_normal_speed_needs_none() {
+        let mut fixture = Fixture::new();
+        let event = fixture.add(tone(), 0.0, 4.0);
+        let mut cache = StretchCache::default();
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert!(cache.ready.is_empty());
+
+        // Half speed from 2.5 s: the tone stops at 3 s of source, one second in.
+        {
+            let event = fixture.project.event_mut(event).unwrap();
+            event.rate = 0.5;
+            event.source_offset = Time::from_millis(2500);
+        }
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        let mut out = vec![0.0; (PCM_RATE as usize / 2) * 2];
+        let level = |out: &[f32]| out.iter().fold(0.0_f32, |peak, sample| peak.max(sample.abs()));
+        mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 0.2, 1.0 / RATE, &mut out);
+        assert!(level(&out) > 0.4 && (pitch(&out) - 440.0).abs() < 15.0, "{} Hz", pitch(&out));
+        mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 1.3, 1.0 / RATE, &mut out);
+        assert!(level(&out) < 0.02, "level {}", level(&out));
     }
 
     #[test]
