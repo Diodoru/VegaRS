@@ -726,7 +726,10 @@ mod tests {
                 content: EventContent::default_solid_color(),
             },
             Edit::SetEventFx { ids: vec![a], fx: VideoFx { contrast: 0.5, ..Default::default() } },
-            Edit::SetEventTransform { ids: vec![a], transform: Transform2D { scale: 2.0, ..Default::default() } },
+            Edit::SetEventTransform {
+                ids: vec![a],
+                transform: Transform2D { scale: [2.0, 2.0], ..Default::default() },
+            },
             Edit::Group { ids: vec![a, b] },
             Edit::Ungroup { ids: vec![a] },
             Edit::TrimStart { id: a, new_start: secs(1.0) },
