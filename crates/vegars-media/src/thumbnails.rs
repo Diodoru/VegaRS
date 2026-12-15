@@ -1,0 +1,301 @@
+//! Asynchronous thumbnails of videos and images.
+//!
+//! [`ThumbnailCache::get`] never blocks: it returns the thumbnail if it is
+//! ready and otherwise queues its extraction on a worker thread, which wakes
+//! the UI when it is done. The most recent requests are served first, so
+//! what is on screen now wins over what was scrolled past.
+
+use std::collections::{HashMap, VecDeque};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::thread;
+
+use vegars_core::Time;
+
+use crate::video::{RgbaImage, VideoReader};
+
+/// Width thumbnails are scaled down to, in pixels.
+pub const THUMBNAIL_WIDTH: u32 = 192;
+/// Thumbnails kept in memory before the least recently used are dropped.
+const CAPACITY: usize = 800;
+/// Files kept open by the worker, to extract several frames of the same media quickly.
+const OPEN_READERS: usize = 3;
+
+/// A thumbnail is identified by its file and its position, to the millisecond.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct ThumbnailKey {
+    pub path: PathBuf,
+    pub millis: i64,
+}
+
+impl ThumbnailKey {
+    pub fn new(path: &Path, time: Time) -> Self {
+        Self { path: path.to_owned(), millis: (time.as_secs_f64() * 1000.0).round() as i64 }
+    }
+}
+
+/// Position of the representative thumbnail of a media: one tenth of the
+/// way in, but never further than one second.
+pub fn poster_time(duration: Time) -> Time {
+    Time::from_ticks(duration.ticks() / 10).min(Time::from_secs(1))
+}
+
+type Waker = Arc<dyn Fn() + Send + Sync>;
+
+#[derive(Default)]
+struct State {
+    /// Finished extractions; `None` for a file no picture can be read from.
+    ready: HashMap<ThumbnailKey, Option<Arc<RgbaImage>>>,
+    /// Keys of `ready` from least to most recently used.
+    recency: VecDeque<ThumbnailKey>,
+    /// Pending requests; the last one is served first.
+    queue: Vec<ThumbnailKey>,
+    /// Request being extracted right now.
+    working: Option<ThumbnailKey>,
+    waker: Option<Waker>,
+    shutdown: bool,
+}
+
+impl State {
+    fn touch(&mut self, key: &ThumbnailKey) {
+        if let Some(position) = self.recency.iter().rposition(|recent| recent == key) {
+            self.recency.remove(position);
+        }
+        self.recency.push_back(key.clone());
+        while self.recency.len() > CAPACITY {
+            if let Some(oldest) = self.recency.pop_front() {
+                self.ready.remove(&oldest);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Shared {
+    state: Mutex<State>,
+    wake_worker: Condvar,
+}
+
+impl Shared {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        // The state stays consistent even if a holder panicked.
+        self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+pub struct ThumbnailCache {
+    shared: Arc<Shared>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Default for ThumbnailCache {
+    fn default() -> Self {
+        let shared = Arc::new(Shared::default());
+        let worker_shared = Arc::clone(&shared);
+        let worker =
+            thread::Builder::new().name("vegars-thumbnails".to_owned()).spawn(move || run(&worker_shared)).ok();
+        Self { shared, worker }
+    }
+}
+
+impl ThumbnailCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Function called from the worker thread when a thumbnail becomes ready.
+    pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
+        self.shared.lock().waker = Some(Arc::new(waker));
+    }
+
+    /// The thumbnail of `path` at `time`, if it is ready. Otherwise its
+    /// extraction is queued and `None` is returned; ask again later.
+    pub fn get(&self, path: &Path, time: Time) -> Option<Arc<RgbaImage>> {
+        let key = ThumbnailKey::new(path, time);
+        let mut state = self.shared.lock();
+        if let Some(found) = state.ready.get(&key).cloned() {
+            state.touch(&key);
+            return found;
+        }
+        if state.working.as_ref() != Some(&key) {
+            // Asked again: move it to the front of the line.
+            state.queue.retain(|queued| *queued != key);
+            state.queue.push(key);
+            self.shared.wake_worker.notify_one();
+        }
+        None
+    }
+
+    /// Whether the extraction of `path` at `time` was tried and failed.
+    pub fn has_failed(&self, path: &Path, time: Time) -> bool {
+        matches!(self.shared.lock().ready.get(&ThumbnailKey::new(path, time)), Some(None))
+    }
+
+    /// Number of requests waiting, including the one in progress.
+    pub fn pending(&self) -> usize {
+        let state = self.shared.lock();
+        state.queue.len() + usize::from(state.working.is_some())
+    }
+}
+
+impl Drop for ThumbnailCache {
+    fn drop(&mut self) {
+        self.shared.lock().shutdown = true;
+        self.shared.wake_worker.notify_all();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// Worker thread: extract queued thumbnails, most recent request first.
+fn run(shared: &Shared) {
+    // Readers of the last few files, most recently used last.
+    let mut readers: Vec<(PathBuf, VideoReader)> = Vec::new();
+    loop {
+        let key = {
+            let mut state = shared.lock();
+            loop {
+                if state.shutdown {
+                    return;
+                }
+                if let Some(key) = state.queue.pop() {
+                    state.working = Some(key.clone());
+                    break key;
+                }
+                state = shared.wake_worker.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        };
+
+        let image = extract(&mut readers, &key).map(Arc::new);
+
+        let waker = {
+            let mut state = shared.lock();
+            state.working = None;
+            state.ready.insert(key.clone(), image);
+            state.touch(&key);
+            state.waker.clone()
+        };
+        if let Some(waker) = waker {
+            waker();
+        }
+    }
+}
+
+fn extract(readers: &mut Vec<(PathBuf, VideoReader)>, key: &ThumbnailKey) -> Option<RgbaImage> {
+    let position = match readers.iter().position(|(path, _)| *path == key.path) {
+        Some(position) => position,
+        None => {
+            readers.push((key.path.clone(), VideoReader::open(&key.path).ok()?));
+            if readers.len() > OPEN_READERS {
+                readers.remove(0);
+            }
+            readers.len() - 1
+        }
+    };
+    // Keep the reader just used at the end: it is the last to be closed.
+    let entry = readers.remove(position);
+    readers.push(entry);
+    let reader = &mut readers.last_mut()?.1;
+    let index = reader.frame_index_at(Time::from_millis(key.millis));
+    let frame = reader.frame_at(index).ok()??;
+    Some(frame.to_rgba(THUMBNAIL_WIDTH))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::testutil;
+
+    /// Poll `get` like a UI would, until the thumbnail is ready or has failed.
+    fn wait(cache: &ThumbnailCache, path: &Path, time: Time) -> Option<Arc<RgbaImage>> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            if let Some(image) = cache.get(path, time) {
+                return Some(image);
+            }
+            if cache.has_failed(path, time) {
+                return None;
+            }
+            assert!(Instant::now() < deadline, "the thumbnail never arrived");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn poster_time_is_early_in_the_media() {
+        assert_eq!(poster_time(Time::from_secs(5)), Time::from_millis(500));
+        assert_eq!(poster_time(Time::from_secs(600)), Time::from_secs(1));
+        assert_eq!(poster_time(Time::ZERO), Time::ZERO);
+    }
+
+    #[test]
+    fn thumbnails_are_extracted_in_the_background_and_cached() {
+        let Some(path) = testutil::make_test_video("thumbs.mp4", 2.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = ThumbnailCache::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&wakes);
+        cache.set_waker(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+
+        // The first call only queues the work.
+        assert!(cache.get(&path, Time::from_millis(200)).is_none());
+        let early = wait(&cache, &path, Time::from_millis(200)).unwrap();
+        let late = wait(&cache, &path, Time::from_millis(1500)).unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!((early.width, early.height), (THUMBNAIL_WIDTH, 108));
+        assert_eq!(early.pixels.len(), (THUMBNAIL_WIDTH * 108 * 4) as usize);
+        assert_ne!(early.pixels, late.pixels);
+        assert!(wakes.load(Ordering::Relaxed) >= 2);
+        // Served from memory from now on.
+        assert!(Arc::ptr_eq(&early, &cache.get(&path, Time::from_millis(200)).unwrap()));
+        assert_eq!(cache.pending(), 0);
+    }
+
+    #[test]
+    fn images_get_a_thumbnail_and_other_files_fail_once() {
+        let cache = ThumbnailCache::new();
+        if let Some(image) = testutil::make_test_image("thumb.png", "red") {
+            let thumbnail = wait(&cache, &image, Time::ZERO).unwrap();
+            std::fs::remove_file(&image).ok();
+            assert_eq!((thumbnail.width, thumbnail.height), (64, 48));
+            assert!(thumbnail.pixels[0] > 240 && thumbnail.pixels[1] < 15);
+        }
+
+        let sound = testutil::temp_path("thumb.wav");
+        testutil::write_wav(&sound, 48_000, 2, &testutil::sine(48_000, 2, 0.1, 440.0));
+        assert!(wait(&cache, &sound, Time::ZERO).is_none());
+        std::fs::remove_file(&sound).ok();
+        // The failure is remembered: nothing is queued again.
+        assert!(cache.get(&sound, Time::ZERO).is_none());
+        assert_eq!(cache.pending(), 0);
+    }
+
+    #[test]
+    fn the_least_recently_used_thumbnails_are_dropped() {
+        let mut state = State::default();
+        let key = |index: usize| ThumbnailKey { path: PathBuf::from("clip.mp4"), millis: index as i64 };
+        for index in 0..CAPACITY + 10 {
+            state.ready.insert(key(index), None);
+            state.touch(&key(index));
+        }
+        assert_eq!(state.ready.len(), CAPACITY);
+        assert!(!state.ready.contains_key(&key(0)));
+        assert!(state.ready.contains_key(&key(CAPACITY + 9)));
+
+        // Using an old entry saves it from the next eviction.
+        state.touch(&key(10));
+        state.ready.insert(key(5000), None);
+        state.touch(&key(5000));
+        assert!(state.ready.contains_key(&key(10)));
+        assert!(!state.ready.contains_key(&key(11)));
+    }
+}

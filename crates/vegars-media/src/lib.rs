@@ -16,6 +16,7 @@ pub mod mixer;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;
+pub mod thumbnails;
 pub mod video;
 
 #[cfg(test)]
@@ -28,4 +29,5 @@ pub use library::{LibraryEvent, MediaAsset, MediaLibrary};
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 pub use peaks::Peaks;
 pub use probe::{probe, MediaInfo};
+pub use thumbnails::{poster_time, ThumbnailCache};
 pub use video::{is_image_path, PixelLayout, RgbaImage, VideoFrame, VideoReader, IMAGE_EXTENSIONS};
