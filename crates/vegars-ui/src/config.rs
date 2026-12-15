@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::panels::explorer::ExplorerView;
+
 /// Number of panel layouts the user can save and recall.
 pub const LAYOUT_SLOTS: usize = 3;
 /// How often the configuration is checked for changes to write.
@@ -22,6 +24,8 @@ const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 pub struct UserConfig {
     /// Folder the explorer starts in.
     pub default_dir: Option<PathBuf>,
+    /// How the explorer shows folders.
+    pub explorer_view: ExplorerView,
     /// Name of the last export preset used.
     pub export_preset: Option<String>,
     /// Arrangement of the panels when the application was last used.
@@ -110,6 +114,7 @@ mod tests {
     fn sample() -> UserConfig {
         UserConfig {
             default_dir: Some(PathBuf::from("D:/captures OBS")),
+            explorer_view: ExplorerView::Small,
             export_preset: Some("720p".to_owned()),
             layout: Some(serde_json::json!({ "tabs": [1, 2, 3] })),
             saved_layouts: [None, Some(serde_json::json!("slot 2")), None],
