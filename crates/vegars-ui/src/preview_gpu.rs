@@ -56,6 +56,15 @@ impl PreviewRenderer {
         (self.state.device.clone(), self.state.queue.clone())
     }
 
+    /// GPU back-ends decoding the media of `project`, without duplicates.
+    pub fn decoders(&self, project: &Project) -> Vec<&'static str> {
+        let mut names: Vec<&'static str> =
+            project.media.iter().filter_map(|media| self.frames.hardware(&media.path)).collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
     /// Function called when decoded frames arrive, typically a repaint request.
     pub fn set_waker(&self, waker: impl Fn() + Send + Sync + 'static) {
         self.frames.set_waker(waker);

@@ -9,11 +9,12 @@ use ffmpeg_next::format::Pixel;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling;
 use ffmpeg_next::util::color;
-use ffmpeg_next::{frame, Rational};
+use ffmpeg_next::{codec, frame, Rational};
 use vegars_core::Time;
 
 use crate::color::{yuv_to_rgb, ColorMatrix};
 use crate::error::MediaError;
+use crate::hwaccel::{self, HwDevice};
 use crate::probe;
 
 /// File extensions imported as still images.
@@ -142,10 +143,30 @@ pub struct VideoReader {
     draining: bool,
     /// Most recently decoded frame.
     last: Option<Arc<VideoFrame>>,
+    /// To open a decoder again, in software, if the hardware one fails.
+    parameters: codec::Parameters,
+    /// GPU decoding device, when the decoder uses one.
+    hardware: Option<HwDevice>,
+    /// A frame downloaded from the GPU.
+    downloaded: frame::Video,
+    /// The frame to convert is `downloaded` rather than `raw`.
+    use_downloaded: bool,
 }
 
 // The FFmpeg contexts are only ever used through `&mut self`.
 unsafe impl Send for VideoReader {}
+
+/// Open a video decoder, on `hardware` if given.
+fn open_decoder(
+    parameters: &codec::Parameters,
+    hardware: Option<&HwDevice>,
+) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
+    let mut context = codec::context::Context::from_parameters(parameters.clone())?;
+    if let Some(device) = hardware {
+        device.attach(&mut context);
+    }
+    context.decoder().video()
+}
 
 fn as_f64(rational: Rational) -> f64 {
     if rational.denominator() == 0 {
@@ -156,7 +177,19 @@ fn as_f64(rational: Rational) -> f64 {
 }
 
 impl VideoReader {
+    /// Open `path` for software decoding.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
+        Self::open_with(path, false)
+    }
+
+    /// Open `path`, decoding on the GPU when the codec and the machine allow
+    /// it (and `VEGARS_HWACCEL` does not forbid it), in software otherwise.
+    pub fn open_accelerated(path: &Path) -> Result<Self, MediaError> {
+        let allowed = hwaccel::is_enabled(std::env::var(hwaccel::HWACCEL_VARIABLE).ok().as_deref());
+        Self::open_with(path, allowed)
+    }
+
+    fn open_with(path: &Path, accelerated: bool) -> Result<Self, MediaError> {
         probe::init();
         let on_error = MediaError::ffmpeg(path);
         let input = ffmpeg::format::input(path).map_err(&on_error)?;
@@ -167,8 +200,13 @@ impl VideoReader {
             let start = if stream.start_time() == i64::MIN { 0 } else { stream.start_time() };
             (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate.unwrap_or(25.0))
         };
-        let context = ffmpeg::codec::context::Context::from_parameters(parameters).map_err(&on_error)?;
-        let decoder = context.decoder().video().map_err(&on_error)?;
+        let still = is_image_path(path);
+        // A device that opens but whose decoder does not is dropped: software then.
+        let hardware = (accelerated && !still).then(|| HwDevice::open_for(parameters.id())).flatten();
+        let (decoder, hardware) = match hardware.as_ref().map(|device| open_decoder(&parameters, Some(device))) {
+            Some(Ok(decoder)) => (decoder, hardware),
+            _ => (open_decoder(&parameters, None).map_err(&on_error)?, None),
+        };
         Ok(Self {
             input,
             stream,
@@ -176,12 +214,31 @@ impl VideoReader {
             time_base,
             start,
             frame_rate,
-            still: is_image_path(path),
+            still,
             scaler: None,
             raw: frame::Video::empty(),
             draining: false,
             last: None,
+            parameters,
+            hardware,
+            downloaded: frame::Video::empty(),
+            use_downloaded: false,
         })
+    }
+
+    /// Name of the GPU back-end decoding this file, if any.
+    pub fn hardware(&self) -> Option<&'static str> {
+        self.hardware.as_ref().map(HwDevice::name)
+    }
+
+    /// Give up on the GPU: decode in software from where the reader was.
+    fn fall_back_to_software(&mut self) -> bool {
+        let Ok(decoder) = open_decoder(&self.parameters, None) else { return false };
+        self.decoder = decoder;
+        self.hardware = None;
+        let resume = self.last.as_ref().map_or(0, |frame| frame.index + 1);
+        self.seek(resume);
+        true
     }
 
     pub fn frame_rate(&self) -> f64 {
@@ -252,6 +309,14 @@ impl VideoReader {
     fn decode_next(&mut self) -> Option<VideoFrame> {
         loop {
             if self.decoder.receive_frame(&mut self.raw).is_ok() {
+                self.use_downloaded = hwaccel::is_hardware_frame(&self.raw);
+                if self.use_downloaded && !hwaccel::download(&self.raw, &mut self.downloaded) {
+                    // The GPU let us down mid-stream: carry on in software.
+                    if self.fall_back_to_software() {
+                        continue;
+                    }
+                    return None;
+                }
                 return self.convert();
             }
             if self.draining {
@@ -274,20 +339,21 @@ impl VideoReader {
 
     /// Turn the raw decoded frame into a [`VideoFrame`].
     fn convert(&mut self) -> Option<VideoFrame> {
-        let timestamp = self.raw.timestamp().or(self.raw.pts()).unwrap_or(self.start);
+        let raw = if self.use_downloaded { &self.downloaded } else { &self.raw };
+        let timestamp = raw.timestamp().or(raw.pts()).unwrap_or(self.start);
         let seconds = (timestamp - self.start) as f64 * self.time_base;
         let index = if self.still { 0 } else { (seconds * self.frame_rate).round() as i64 };
-        let (width, height) = (self.raw.width(), self.raw.height());
+        let (width, height) = (raw.width(), raw.height());
         if width == 0 || height == 0 {
             return None;
         }
-        let matrix = match self.raw.color_space() {
+        let matrix = match raw.color_space() {
             color::Space::BT709 => ColorMatrix::Bt709,
             color::Space::BT470BG | color::Space::SMPTE170M => ColorMatrix::Bt601,
             _ => ColorMatrix::for_height(height),
         };
-        let format = self.raw.format();
-        let full_range = self.raw.color_range() == color::Range::JPEG || format == Pixel::YUVJ420P;
+        let format = raw.format();
+        let full_range = raw.color_range() == color::Range::JPEG || format == Pixel::YUVJ420P;
 
         // What the GPU takes as is; everything else is converted: still
         // images to RGBA (keeping their alpha), video to planar 4:2:0.
@@ -301,7 +367,7 @@ impl VideoReader {
         let source = match direct {
             Some(direct) => {
                 layout = direct;
-                &self.raw
+                raw
             }
             None => {
                 let (target, target_layout) =
@@ -312,7 +378,7 @@ impl VideoReader {
                     self.scaler = Some((format, scaler));
                 }
                 let mut output = frame::Video::empty();
-                self.scaler.as_mut()?.1.run(&self.raw, &mut output).ok()?;
+                self.scaler.as_mut()?.1.run(raw, &mut output).ok()?;
                 layout = target_layout;
                 converted = output;
                 &converted
@@ -397,6 +463,47 @@ mod tests {
         // Past the end, the last frame is held.
         let last = reader.frame_at(10_000).unwrap().unwrap();
         assert_eq!(last.index, 74);
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn accelerated_decoding_gives_the_same_frames_as_software() {
+        let Some(path) = testutil::make_test_video("hw.mp4", 2.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut software = VideoReader::open(&path).unwrap();
+        let mut accelerated = VideoReader::open_accelerated(&path).unwrap();
+        assert_eq!(software.hardware(), None);
+        eprintln!("hardware decoding: {:?}", accelerated.hardware());
+
+        // In order, then far ahead and back: seeking works on both paths.
+        for index in [0, 1, 2, 30, 5, 49] {
+            let expected = software.frame_at(index).unwrap().unwrap();
+            let actual = accelerated.frame_at(index).unwrap().unwrap();
+            assert_eq!((actual.index, actual.width, actual.height), (expected.index, 320, 180), "frame {index}");
+            // GPU frames come down as NV12; without a GPU both are planar.
+            let layout = if accelerated.hardware().is_some() { PixelLayout::Nv12 } else { PixelLayout::Yuv420p };
+            assert_eq!(actual.layout, layout);
+            for (x, y) in [(20, 20), (160, 90), (300, 170), (77, 131)] {
+                let (a, e) = (actual.rgba_at(x, y), expected.rgba_at(x, y));
+                assert!((0..3).all(|c| (a[c] - e[c]).abs() < 0.03), "frame {index} at ({x}, {y}): {a:?} vs {e:?}");
+            }
+        }
+        drop((software, accelerated));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn still_images_are_never_decoded_on_the_gpu() {
+        let Some(path) = testutil::make_test_image("hw.png", "red") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = VideoReader::open_accelerated(&path).unwrap();
+        assert_eq!(reader.hardware(), None);
+        assert_eq!(reader.frame_at(0).unwrap().unwrap().layout, PixelLayout::Rgba);
         drop(reader);
         std::fs::remove_file(&path).unwrap();
     }

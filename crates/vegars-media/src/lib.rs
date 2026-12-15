@@ -13,6 +13,7 @@ pub mod encode;
 pub mod engine;
 pub mod error;
 pub mod frames;
+pub mod hwaccel;
 pub mod library;
 pub mod mixer;
 pub mod pcm;
