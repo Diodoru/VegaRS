@@ -1,18 +1,96 @@
-//! "Project Media" tab: the media pool of the project.
+//! "Project Media" tab: the media pool of the project, as a grid of
+//! thumbnails or as a detailed list.
 //!
 //! Files arrive here by double-click or drag from the explorer, or by
 //! dropping files from the system. From here they go to the timeline by
 //! double-click (at the cursor) or by drag-and-drop.
 
-use egui::{RichText, ScrollArea, Sense, Ui};
+use std::path::PathBuf;
 
+use egui::{pos2, Align2, FontId, Rect, Response, RichText, ScrollArea, Sense, Ui};
+use vegars_core::{MediaSource, Project};
+use vegars_media::poster_time;
+
+use super::explorer::{self, kind_of, EntryKind};
 use crate::editor::Editor;
+use crate::icons;
 use crate::import::{self, MediaDrag, Placement};
 use crate::theme;
+use crate::thumbs;
 
-pub fn show(ui: &mut Ui, editor: &mut Editor) {
+/// How the media pool is displayed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ViewMode {
+    #[default]
+    Grid,
+    List,
+}
+
+#[derive(Default)]
+pub struct MediaPanelState {
+    pub view: ViewMode,
+}
+
+/// Size of a cell of the grid view.
+const CELL: egui::Vec2 = egui::vec2(140.0, 112.0);
+
+/// Kind of a media of the pool: what its streams say, the extension otherwise.
+pub fn media_kind(media: &MediaSource) -> EntryKind {
+    match (kind_of(&media.path), media.video.is_some()) {
+        (EntryKind::Image, _) => EntryKind::Image,
+        (_, true) => EntryKind::Video,
+        (_, false) => EntryKind::Audio,
+    }
+}
+
+/// One-line description of a media: duration and streams.
+pub fn describe(media: &MediaSource, project: &Project) -> String {
+    let duration = media.duration.to_timecode(project.settings.frame_rate);
+    match (media_kind(media), media.video, media.audio) {
+        (EntryKind::Image, Some(video), _) => format!("image {}×{}", video.width, video.height),
+        (_, Some(video), Some(_)) => format!("{duration}   vidéo {}×{} + audio", video.width, video.height),
+        (_, Some(video), None) => format!("{duration}   vidéo {}×{}", video.width, video.height),
+        (_, None, Some(audio)) => format!("{duration}   audio {} Hz", audio.sample_rate),
+        _ => duration,
+    }
+}
+
+/// A cell of the grid: thumbnail (or icon) above the name.
+fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource) -> Response {
+    let (rect, response) = ui.allocate_exact_size(CELL, Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    let fill = if response.hovered() { theme::BORDER } else { theme::TIMELINE_BG };
+    painter.rect_filled(rect, 4.0, fill);
+    let picture = Rect::from_min_max(rect.min + egui::vec2(4.0, 4.0), pos2(rect.right() - 4.0, rect.bottom() - 22.0));
+    let kind = media_kind(media);
+    let texture = kind
+        .has_picture()
+        .then(|| editor.thumbnails.texture(ui.ctx(), &media.path, poster_time(media.duration)))
+        .flatten();
+    match (texture, kind.icon()) {
+        (Some(texture), _) => thumbs::paint_fit(painter, &texture, picture),
+        (None, Some(icon)) => icons::paint(painter, picture, icon, explorer::icon_color(kind)),
+        (None, None) => {}
+    }
+    painter.with_clip_rect(rect.shrink(3.0)).text(
+        pos2(rect.center().x, rect.bottom() - 11.0),
+        Align2::CENTER_CENTER,
+        &media.name,
+        FontId::proportional(11.0),
+        theme::TEXT,
+    );
+    response
+}
+
+pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     let panel = ui.available_rect_before_wrap();
     ui.horizontal(|ui| {
+        ui.selectable_value(&mut state.view, ViewMode::Grid, "Grille").on_hover_text("Vue en vignettes");
+        ui.selectable_value(&mut state.view, ViewMode::List, "Liste").on_hover_text("Vue détaillée");
+        ui.separator();
         if ui
             .button("Générer des clips de test")
             .on_hover_text("Ajoute quatre clips vidéo et leur audio groupé à la fin de la timeline")
@@ -24,34 +102,52 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
     });
     ui.separator();
 
-    let mut to_timeline = None;
+    let mut to_timeline: Option<PathBuf> = None;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if editor.project.media.is_empty() {
             ui.weak("Aucun média. Double-cliquez sur un fichier de l'explorateur ou déposez-le ici.");
         }
-        let rate = editor.project.settings.frame_rate;
-        for media in &editor.project.media {
-            let streams = match (media.video, media.audio) {
-                (Some(video), Some(_)) => format!("vidéo {}×{} + audio", video.width, video.height),
-                (Some(video), None) => format!("vidéo {}×{}", video.width, video.height),
-                (None, Some(audio)) => format!("audio {} Hz", audio.sample_rate),
-                (None, None) => "inconnu".to_owned(),
-            };
+        let media_list = editor.project.media.clone();
+        let mut entry = |ui: &mut Ui, response: Response, media: &MediaSource| {
             let asset = editor.library.get(&media.path);
-            let progress = asset.as_ref().map_or(0.0, |asset| asset.audio_progress());
             let state = match &asset {
-                None => "  (hors ligne)".to_owned(),
-                Some(asset) if !asset.is_ready() => format!("  (analyse audio {:.0} %)", progress * 100.0),
+                None => "\nHors ligne : le fichier n'a pas pu être lu".to_owned(),
+                Some(asset) if !asset.is_ready() => {
+                    format!("\nAnalyse audio : {:.0} %", asset.audio_progress() * 100.0)
+                }
                 Some(_) => String::new(),
             };
-            let text = format!("{}   {}   {streams}{state}", media.name, media.duration.to_timecode(rate));
-            let response = ui
-                .selectable_label(false, text)
-                .on_hover_text(format!("{}\nDouble-clic : insérer au curseur", media.path.display()));
+            let hint = format!(
+                "{}\n{}{state}\nDouble-clic : insérer au curseur",
+                media.path.display(),
+                describe(media, &editor.project)
+            );
+            let response = response.on_hover_text(hint);
             if response.double_clicked() {
                 to_timeline = Some(media.path.clone());
             }
             import::drag_source(ui, &response, &media.path);
+        };
+        match state.view {
+            ViewMode::Grid => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    for media in &media_list {
+                        let response = grid_cell(ui, editor, media);
+                        entry(ui, response, media);
+                    }
+                });
+            }
+            ViewMode::List => {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                for media in &media_list {
+                    let text = format!("{}     {}", media.name, describe(media, &editor.project));
+                    let kind = media_kind(media);
+                    let poster = poster_time(media.duration);
+                    let response = explorer::file_row(ui, &editor.thumbnails, &media.path, kind, poster, &text, false);
+                    entry(ui, response, media);
+                }
+            }
         }
     });
     if let Some(path) = to_timeline {
@@ -65,11 +161,33 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         editor.import_media(drag.0.clone(), None);
     }
     if zone.dnd_hover_payload::<MediaDrag>().is_some() {
-        ui.painter().rect_stroke(
-            panel.shrink(1.0),
-            2.0,
-            egui::Stroke::new(2.0, theme::ACCENT),
-            egui::StrokeKind::Inside,
-        );
+        let stroke = egui::Stroke::new(2.0, theme::ACCENT);
+        ui.painter().rect_stroke(panel.shrink(1.0), 2.0, stroke, egui::StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo};
+
+    use super::*;
+
+    #[test]
+    fn media_are_described_by_their_streams() {
+        let mut project = Project::new("test");
+        project.settings.frame_rate = FrameRate::FPS_25;
+        let video = Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        let audio = Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 });
+        let clip = project.add_media("clip.mp4", Time::from_secs(12), video, audio);
+        let sound = project.add_media("voix.wav", Time::from_secs(3), None, audio);
+        let photo = project.add_media("photo.png", Time::ZERO, video, None);
+        let get = |id| project.media(id).unwrap();
+
+        assert_eq!(media_kind(get(clip)), EntryKind::Video);
+        assert_eq!(describe(get(clip), &project), "00:00:12:00   vidéo 1920×1080 + audio");
+        assert_eq!(media_kind(get(sound)), EntryKind::Audio);
+        assert_eq!(describe(get(sound), &project), "00:00:03:00   audio 48000 Hz");
+        assert_eq!(media_kind(get(photo)), EntryKind::Image);
+        assert_eq!(describe(get(photo), &project), "image 1920×1080");
     }
 }

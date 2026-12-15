@@ -18,6 +18,7 @@ use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use crate::editor::Editor;
 use crate::import::Placement;
 use crate::panels::explorer::{ExplorerAction, ExplorerState};
+use crate::panels::media::MediaPanelState;
 use crate::panels::meter::MeterState;
 use crate::panels::{explorer, media, meter, preview, transitions, video_fx};
 use crate::theme;
@@ -68,6 +69,7 @@ pub fn default_layout() -> DockState<Tab> {
 pub struct Panels {
     pub timeline: TimelinePanel,
     pub explorer: ExplorerState,
+    pub media: MediaPanelState,
     pub meter: MeterState,
 }
 
@@ -100,7 +102,7 @@ impl TabViewer for Viewer<'_> {
                 }
                 None => {}
             },
-            Tab::ProjectMedia => media::show(ui, self.editor),
+            Tab::ProjectMedia => media::show(ui, self.editor, &mut self.panels.media),
             Tab::Transitions => transitions::show(ui, self.editor),
             Tab::VideoFx => video_fx::show(ui, self.editor),
             Tab::Preview => preview::show(ui, self.editor, self.now),
