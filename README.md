@@ -1,0 +1,30 @@
+# VegaRS
+
+A fast, native desktop non-linear video editor (NLE) written in Rust, inspired by the DAW-style workflow and keyboard ergonomics of classic Vegas Pro.
+
+## Highlights
+
+- **Vegas-Style Timeline**: Tool-less splitting (`S`), automatic crossfades on overlap, direct corner fade handles, grouping (`G`/`U`), time-stretch (`Ctrl + Drag`), and volume/opacity envelopes (`V`).
+- **Familiar Transport**: `Space` (play/stop & return to cursor), `Enter` (play/pause in place), and `J`/`K`/`L` shuttle controls.
+- **GPU Compositing (`wgpu`)**: Real-time multi-track playback with Event Pan/Crop, color grading, Gaussian blur, and Adjustment Events.
+- **Real-Time Audio & Export**: Sample-accurate `cpal` audio engine with live waveforms, `.vrs` project files, and MP4 (`H.264` + `AAC`) rendering.
+
+## Quick Start (Windows)
+
+1. Download the latest archive from the [Releases](../../releases) page.
+2. Extract the entire `.zip` folder (keep all bundled FFmpeg `.dll` files in the same directory as `vegars.exe`).
+3. Launch `vegars.exe`.
+
+## Building from Source
+
+**Prerequisites**: Rust toolchain, LLVM/Clang (`LIBCLANG_PATH`), and FFmpeg shared development libraries (`FFMPEG_DIR`).
+
+```bash
+git clone [https://github.com/](https://github.com/)<your-username>/VegaRS.git
+cd VegaRS
+cargo run -p vegars --release
+```
+
+## License
+
+Licensed under the [GNU General Public License v3.0](LICENSE) (due to `libx264` / FFmpeg GPL components).
