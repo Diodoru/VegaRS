@@ -123,7 +123,7 @@ impl FrameSource for BlockingFrames<'_> {
         let reader = self
             .readers
             .entry(media)
-            .or_insert_with(|| VideoReader::open(&project.media(media)?.path).ok())
+            .or_insert_with(|| VideoReader::open_accelerated(&project.media(media)?.path).ok())
             .as_mut()?;
         let index = reader.frame_index_at(source);
         reader.frame_at(index).ok().flatten()
