@@ -16,6 +16,8 @@ pub enum Icon {
     FastForward,
     Close,
     Up,
+    /// The explorer's home (default) folder.
+    Home,
     Loop,
     Folder,
     /// A video file.
@@ -97,6 +99,11 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([at(-0.7, 0.7), at(0.7, -0.7)], stroke);
         }
         Icon::Up => triangle([at(-1.0, 0.7), at(0.0, -0.8), at(1.0, 0.7)]),
+        Icon::Home => {
+            // A house: roof and walls.
+            triangle([at(-1.1, -0.05), at(0.0, -1.0), at(1.1, -0.05)]);
+            bar(at(-0.7, -0.05), at(0.7, 0.9));
+        }
         Icon::Folder => {
             // A tab on the left, then the body of the folder.
             bar(at(-1.0, -0.8), at(-0.1, -0.35));
