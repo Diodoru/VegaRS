@@ -34,6 +34,8 @@ pub struct EventsDisplay<'a> {
     pub envelopes: bool,
     /// Waveform peaks of the media of an event, when it is imported.
     pub peaks_for: &'a dyn Fn(&Event) -> Option<SharedPeaks>,
+    /// Thumbnail of the media of an event at a source position, once extracted.
+    pub thumbnail_for: &'a dyn Fn(&Event, Time) -> Option<egui::TextureHandle>,
 }
 
 pub fn paint_events(
@@ -43,7 +45,7 @@ pub fn paint_events(
     project: &Project,
     display: EventsDisplay<'_>,
 ) {
-    let EventsDisplay { is_selected, hover, envelopes, peaks_for } = display;
+    let EventsDisplay { is_selected, hover, envelopes, peaks_for, thumbnail_for } = display;
     let clip = layout.tracks;
     let painter = painter.with_clip_rect(clip);
     for (index, track) in project.tracks.iter().enumerate() {
@@ -57,7 +59,8 @@ pub fn paint_events(
             }
             let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
             let peaks = (track.kind == TrackKind::Audio).then(|| peaks_for(event)).flatten();
-            paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered, peaks);
+            let content = EventContentSources { peaks, thumbnail_for };
+            paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered, content);
         }
         paint_crossfades(&painter, layout, view, index, track);
         if envelopes {
@@ -94,8 +97,9 @@ fn paint_event(
     rect: Rect,
     selected: bool,
     hovered: Option<Zone>,
-    peaks: Option<SharedPeaks>,
+    sources: EventContentSources<'_>,
 ) {
+    let EventContentSources { peaks, thumbnail_for } = sources;
     let base = match event.content {
         EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
         EventContent::Adjustment => theme::ADJUSTMENT,
@@ -120,7 +124,12 @@ fn paint_event(
                 Color32::from_rgb(*r, *g, *b),
             );
         }
-        (EventContent::Media, TrackKind::Video) => paint_thumbnails(&painter, layout, view, event, content, visible),
+        (EventContent::Media, TrackKind::Video) => {
+            let strip = Filmstrip { layout, view, event, content, visible };
+            if !strip.paint(&painter, thumbnail_for) {
+                paint_thumbnails(&painter, layout, view, event, content, visible);
+            }
+        }
         (EventContent::Media, TrackKind::Audio) => {
             // Real peaks once the media is imported; the placeholder otherwise.
             match peaks.as_ref().and_then(|peaks| peaks.read().ok()) {
@@ -211,6 +220,78 @@ fn paint_envelope(
         let square = Rect::from_center_size(point, egui::vec2(half * 2.0, half * 2.0));
         painter.rect_filled(square, 1.0, if hot { theme::SNAP } else { theme::ENVELOPE });
         painter.rect_stroke(square, 1.0, Stroke::new(1.0, Color32::BLACK), StrokeKind::Outside);
+    }
+}
+
+/// Where the real content of an event comes from, when its media is imported.
+#[derive(Clone)]
+struct EventContentSources<'a> {
+    peaks: Option<SharedPeaks>,
+    thumbnail_for: &'a dyn Fn(&Event, Time) -> Option<egui::TextureHandle>,
+}
+
+/// Durations (seconds of source) a filmstrip thumbnail can stand for.
+const FILMSTRIP_STEPS: [f64; 14] =
+    [0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0, 3600.0];
+/// Narrowest tile worth drawing a picture in.
+const FILMSTRIP_MIN_TILE: f32 = 28.0;
+
+/// Source interval between two different thumbnails of a filmstrip: the
+/// smallest "round" duration that is not shorter than what one tile covers.
+/// Rounding to such steps lets nearby zoom levels share their thumbnails.
+pub fn filmstrip_step(tile_source_seconds: f64) -> Time {
+    let step = FILMSTRIP_STEPS.iter().copied().find(|step| *step >= tile_source_seconds);
+    Time::from_secs_f64(step.unwrap_or(FILMSTRIP_STEPS[FILMSTRIP_STEPS.len() - 1]))
+}
+
+/// `source` rounded down to a multiple of `step`.
+pub fn filmstrip_time(source: Time, step: Time) -> Time {
+    Time::from_ticks(source.ticks().max(0).div_euclid(step.ticks().max(1)) * step.ticks().max(1))
+}
+
+/// Row of thumbnails across a video event.
+struct Filmstrip<'a> {
+    layout: &'a Layout,
+    view: &'a TimelineView,
+    event: &'a Event,
+    content: Rect,
+    visible: Rect,
+}
+
+impl Filmstrip<'_> {
+    /// Paint the strip. Returns `false` when there is nothing to show (no
+    /// imported media, or tiles too narrow at this zoom), so that the caller
+    /// falls back to the placeholder.
+    fn paint(&self, painter: &Painter, thumbnail_for: &dyn Fn(&Event, Time) -> Option<egui::TextureHandle>) -> bool {
+        let Filmstrip { layout, view, event, content, visible } = *self;
+        let tile_height = content.height() - 4.0;
+        // The poster tells the shape of the pictures, and whether there are any.
+        let Some(poster) = thumbnail_for(event, filmstrip_time(event.source_offset, Time::from_secs(1))) else {
+            return false;
+        };
+        let size = poster.resolution_vec2();
+        let tile_width = (tile_height * size.x / size.y.max(1.0)).max(1.0);
+        if tile_height < 12.0 || tile_width < FILMSTRIP_MIN_TILE {
+            return false;
+        }
+        let tile_source = view.duration_of(tile_width).as_secs_f64() * event.rate;
+        let step = filmstrip_step(tile_source);
+        painter.rect_filled(content, 0.0, Color32::from_gray(18));
+
+        let first = ((visible.left() - content.left()) / tile_width).floor().max(0.0) as usize;
+        for index in first.. {
+            let left = content.left() + index as f32 * tile_width;
+            if left > content.right().min(visible.right()) {
+                break;
+            }
+            let rect = Rect::from_min_size(pos2(left, content.top() + 2.0), egui::vec2(tile_width - 1.0, tile_height));
+            let source = filmstrip_time(event.source_time_at(layout.x_to_time(view, left)), step);
+            if let Some(texture) = thumbnail_for(event, source) {
+                let clipped = painter.with_clip_rect(rect.intersect(content).intersect(visible));
+                crate::thumbs::paint_cover(&clipped, &texture, rect);
+            }
+        }
+        true
     }
 }
 
@@ -463,6 +544,20 @@ mod tests {
         event.reversed = true;
         assert_eq!(column(&event, 10.5), Some(0.5));
         assert_eq!(column(&event, 11.5), Some(0.0));
+    }
+
+    #[test]
+    fn filmstrip_thumbnails_snap_to_round_source_times() {
+        let secs = Time::from_secs_f64;
+        assert_eq!(filmstrip_step(0.03), secs(0.2));
+        assert_eq!(filmstrip_step(0.7), secs(1.0));
+        assert_eq!(filmstrip_step(1.0), secs(1.0));
+        assert_eq!(filmstrip_step(7.0), secs(10.0));
+        assert_eq!(filmstrip_step(1e9), secs(3600.0));
+
+        assert_eq!(filmstrip_time(secs(7.9), secs(2.0)), secs(6.0));
+        assert_eq!(filmstrip_time(secs(8.0), secs(2.0)), secs(8.0));
+        assert_eq!(filmstrip_time(secs(-3.0), secs(2.0)), Time::ZERO);
     }
 
     #[test]
