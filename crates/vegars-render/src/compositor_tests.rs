@@ -309,6 +309,7 @@ fn titles_are_drawn_over_the_picture() {
             size: 0.5,
             color: [255, 255, 255, 255],
             position: [0.5, 0.5],
+            style: Default::default(),
         },
         gain: 1.0,
         fx: VideoFx::default(),

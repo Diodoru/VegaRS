@@ -4,7 +4,9 @@
 //! matter (which events are visible, with which level, in which order) are
 //! unit tested without a GPU. The compositor only executes it.
 
-use vegars_core::{event_gain_at, Event, EventContent, MediaId, Project, Time, Track, TrackKind, Transform2D, VideoFx};
+use vegars_core::{
+    event_gain_at, Event, EventContent, MediaId, Project, TextStyle, Time, Track, TrackKind, Transform2D, VideoFx,
+};
 
 /// What a layer shows.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,8 +21,9 @@ pub enum LayerContent {
         /// Text height as a fraction of the frame height.
         size: f32,
         color: [u8; 4],
-        /// Centre of the text, from `[0, 0]` (top left) to `[1, 1]`.
+        /// Anchor of the text, from `[0, 0]` (top left) to `[1, 1]`.
         position: [f32; 2],
+        style: TextStyle,
     },
 }
 
@@ -110,9 +113,13 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
         EventContent::SolidColor { color } => {
             LayerContent::Solid { color: color.map(|channel| f32::from(channel) / 255.0) }
         }
-        EventContent::Text { text, size, color, position } => {
-            LayerContent::Text { text: text.clone(), size: *size, color: *color, position: *position }
-        }
+        EventContent::Text { text, size, color, position, style } => LayerContent::Text {
+            text: text.clone(),
+            size: *size,
+            color: *color,
+            position: *position,
+            style: style.clone(),
+        },
         EventContent::Media => match event.media {
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
