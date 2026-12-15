@@ -17,6 +17,17 @@ pub enum Icon {
     Close,
     Up,
     Loop,
+    Folder,
+    /// A video file.
+    Film,
+    /// An audio file.
+    Sound,
+    /// A still image.
+    Picture,
+    /// A VegaRS project.
+    Project,
+    /// Pan/crop: a frame with its corner handles.
+    Transform,
 }
 
 /// A two-state button showing `icon`, highlighted while `selected`.
@@ -86,6 +97,65 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
             painter.line_segment([at(-0.7, 0.7), at(0.7, -0.7)], stroke);
         }
         Icon::Up => triangle([at(-1.0, 0.7), at(0.0, -0.8), at(1.0, 0.7)]),
+        Icon::Folder => {
+            // A tab on the left, then the body of the folder.
+            bar(at(-1.0, -0.8), at(-0.1, -0.35));
+            bar(at(-1.0, -0.5), at(1.0, 0.8));
+        }
+        Icon::Film => {
+            // A strip of film: frame in the middle, perforations on both sides.
+            let stroke = Stroke::new(1.4, color);
+            painter.rect_stroke(
+                Rect::from_two_pos(at(-1.0, -0.8), at(1.0, 0.8)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for y in [-0.45, 0.0, 0.45] {
+                bar(at(-0.82, y - 0.12), at(-0.58, y + 0.12));
+                bar(at(0.58, y - 0.12), at(0.82, y + 0.12));
+            }
+            bar(at(-0.36, -0.5), at(0.36, 0.5));
+        }
+        Icon::Sound => {
+            // A sound wave: bars of varying height around the centre line.
+            for (index, height) in [0.3, 0.7, 1.0, 0.5, 0.85, 0.35, 0.6].into_iter().enumerate() {
+                let x = -0.9 + index as f32 * 0.3;
+                bar(at(x - 0.08, -height), at(x + 0.08, height));
+            }
+        }
+        Icon::Picture => {
+            // A frame with a mountain and a sun.
+            let stroke = Stroke::new(1.4, color);
+            painter.rect_stroke(
+                Rect::from_two_pos(at(-1.0, -0.8), at(1.0, 0.8)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            triangle([at(-0.8, 0.6), at(-0.2, -0.2), at(0.4, 0.6)]);
+            triangle([at(0.1, 0.6), at(0.5, 0.1), at(0.85, 0.6)]);
+            painter.circle_filled(at(0.5, -0.4), half * 0.18, color);
+        }
+        Icon::Project => {
+            // A timeline: three tracks with clips.
+            bar(at(-1.0, -0.8), at(0.3, -0.4));
+            bar(at(-0.5, -0.2), at(1.0, 0.2));
+            bar(at(-1.0, 0.4), at(-0.2, 0.8));
+            bar(at(0.0, 0.4), at(0.7, 0.8));
+        }
+        Icon::Transform => {
+            let stroke = Stroke::new(1.3, color);
+            painter.rect_stroke(
+                Rect::from_two_pos(at(-0.7, -0.6), at(0.7, 0.6)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Middle,
+            );
+            for (x, y) in [(-0.7, -0.6), (0.7, -0.6), (-0.7, 0.6), (0.7, 0.6)] {
+                bar(at(x - 0.25, y - 0.25), at(x + 0.25, y + 0.25));
+            }
+        }
         Icon::Loop => {
             // A rounded track with an arrow head: "go round".
             let track = Rect::from_two_pos(at(-1.0, -0.6), at(1.0, 0.7));
