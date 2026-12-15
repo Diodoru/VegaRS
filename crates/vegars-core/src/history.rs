@@ -116,6 +116,16 @@ pub enum Edit {
         id: EventId,
         new_end: Time,
     },
+    /// `Alt+[`: cut what is before the cursor.
+    TrimStartTo {
+        ids: Vec<EventId>,
+        at: Time,
+    },
+    /// `Alt+]`: cut what is after the cursor.
+    TrimEndTo {
+        ids: Vec<EventId>,
+        at: Time,
+    },
     /// `Ctrl` + right edge drag.
     Stretch {
         id: EventId,
@@ -219,6 +229,8 @@ impl Edit {
             Edit::Split { .. } => "Split",
             Edit::MoveEvents { .. } => "Move Events",
             Edit::TrimStart { .. } | Edit::TrimEnd { .. } => "Trim Event",
+            Edit::TrimStartTo { .. } => "Trim Start",
+            Edit::TrimEndTo { .. } => "Trim End",
             Edit::Stretch { .. } | Edit::StretchStart { .. } => "Stretch Event",
             Edit::SetFadeIn { .. } => "Fade In",
             Edit::SetFadeOut { .. } => "Fade Out",
@@ -276,6 +288,8 @@ impl Edit {
             }
             Edit::TrimStart { id, new_start } => ops::trim_event_start(project, *id, *new_start)?,
             Edit::TrimEnd { id, new_end } => ops::trim_event_end(project, *id, *new_end)?,
+            Edit::TrimStartTo { ids, at } => ops::trim_start_to(project, ids, *at)?,
+            Edit::TrimEndTo { ids, at } => ops::trim_end_to(project, ids, *at)?,
             Edit::Stretch { id, new_end } => ops::stretch_event_end(project, *id, *new_end)?,
             Edit::StretchStart { id, new_start } => {
                 ops::stretch_event_start(project, *id, *new_start)?;
@@ -731,6 +745,8 @@ mod tests {
             Edit::Ungroup { ids: vec![a] },
             Edit::TrimStart { id: a, new_start: secs(1.0) },
             Edit::TrimEnd { id: a, new_end: secs(9.0) },
+            Edit::TrimStartTo { ids: vec![a], at: secs(2.0) },
+            Edit::TrimEndTo { ids: vec![a], at: secs(8.0) },
             Edit::Stretch { id: b, new_end: secs(25.0) },
             Edit::StretchStart { id: b, new_start: secs(21.0) },
             Edit::SetFadeIn { id: a, length: secs(1.0) },

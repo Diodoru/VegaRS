@@ -233,6 +233,8 @@ impl VegarsApp {
                 item(ui, &redo, "Ctrl+Maj+Z", Action::Redo);
                 ui.separator();
                 item(ui, "Découper", "S", Action::Split);
+                item(ui, "Rogner le début au curseur", "Alt+[", Action::TrimStart);
+                item(ui, "Rogner la fin au curseur", "Alt+]", Action::TrimEnd);
                 item(ui, "Supprimer", "Suppr", Action::Delete);
                 item(ui, "Tout sélectionner", "Ctrl+A", Action::SelectAll);
                 ui.separator();
