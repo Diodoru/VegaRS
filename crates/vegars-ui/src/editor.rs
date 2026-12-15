@@ -449,6 +449,24 @@ impl Editor {
         self.library.get(&media.path)?.peaks.clone()
     }
 
+    /// The selected events that live on tracks of `kind`, in selection order.
+    pub fn selected_of_kind(&self, kind: TrackKind) -> Vec<EventId> {
+        let on_kind = |id: &EventId| self.project.find_event(*id).is_some_and(|(track, _)| track.kind == kind);
+        self.selection.iter().copied().filter(on_kind).collect()
+    }
+
+    /// Tick or untick "keep the pitch" for the selected audio events: on for
+    /// all of them unless they all have it already.
+    pub fn toggle_preserve_pitch(&mut self) {
+        let ids = self.selected_of_kind(TrackKind::Audio);
+        let all_on = ids.iter().all(|id| self.project.event(*id).is_some_and(|event| event.preserve_pitch));
+        if ids.is_empty() {
+            self.status = "Aucun événement audio sélectionné".to_owned();
+        } else {
+            self.apply(Edit::SetPreservePitch { ids, preserve: !all_on });
+        }
+    }
+
     // --- Selection --------------------------------------------------------
 
     pub fn selection(&self) -> &[EventId] {
@@ -686,6 +704,7 @@ fn label_fr(label: &str) -> &str {
         "Track Color" => "Couleur de la piste",
         "Reverse" => "Inverser",
         "Reset Rate" => "Vitesse 1.0x",
+        "Preserve Pitch" => "Conserver la hauteur",
         "Slip" => "Glisser le contenu",
         "Event Level" => "Niveau de l'événement",
         "Envelope Point" => "Point d'enveloppe",
@@ -925,6 +944,31 @@ mod tests {
         let event = editor.project.event(id).unwrap();
         assert_eq!((event.start, event.length, event.source_offset), (Time::ZERO, secs(6.0), secs(4.0)));
         assert_eq!(editor.cursor, Time::ZERO);
+    }
+
+    #[test]
+    fn keeping_the_pitch_is_toggled_for_the_selected_audio_events() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let picture = editor.project.tracks[0].events[0].id;
+        let sounds: Vec<EventId> = editor.project.tracks[1].events.iter().take(2).map(|event| event.id).collect();
+        let kept = |editor: &Editor, id| editor.project.event(id).unwrap().preserve_pitch;
+
+        editor.set_selection(vec![picture, sounds[0], sounds[1]]);
+        assert_eq!(editor.selected_of_kind(TrackKind::Audio), sounds);
+        editor.toggle_preserve_pitch();
+        assert!(!kept(&editor, sounds[0]) && !kept(&editor, sounds[1]) && kept(&editor, picture));
+
+        // A mixed selection is brought back on as a whole.
+        editor.set_selection(vec![sounds[0]]);
+        editor.toggle_preserve_pitch();
+        editor.set_selection(sounds.clone());
+        editor.toggle_preserve_pitch();
+        assert!(kept(&editor, sounds[0]) && kept(&editor, sounds[1]));
+
+        editor.set_selection(vec![picture]);
+        editor.toggle_preserve_pitch();
+        assert_eq!(editor.status, "Aucun événement audio sélectionné");
     }
 
     #[test]
