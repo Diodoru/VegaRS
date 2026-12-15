@@ -8,6 +8,7 @@ use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
 use crate::audio::AudioClock;
+use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
@@ -34,6 +35,8 @@ pub struct VegarsApp {
     /// User preferences, mirrored to `config.json`.
     config: UserConfig,
     config_store: ConfigStore,
+    /// Periodic `.vrs.bak` backup of unsaved work.
+    autosave: Autosave,
     /// The "unsaved changes" question is on screen.
     confirm_close: bool,
     /// The user decided: the window may close without asking again.
@@ -78,6 +81,7 @@ impl VegarsApp {
             render,
             config,
             config_store,
+            autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
             confirm_close: false,
             allow_close: false,
         }
@@ -156,10 +160,12 @@ impl VegarsApp {
     /// Run a file command, asking for a file when one is needed.
     fn file_action(&mut self, action: FileAction, now: Instant) {
         let dialog = || rfd::FileDialog::new().add_filter("Projet VegaRS", &[PROJECT_EXTENSION]);
+        // Backups are ordinary project files: they open like any other.
+        let with_backups = || dialog().add_filter("Sauvegarde automatique VegaRS", &[BACKUP_SUFFIX]);
         match action {
             FileAction::Render => self.render.show_window(&self.editor),
             FileAction::Open => {
-                if let Some(path) = dialog().set_title("Ouvrir un projet").pick_file() {
+                if let Some(path) = with_backups().set_title("Ouvrir un projet").pick_file() {
                     self.editor.open_project(&path, now);
                 }
             }
@@ -431,6 +437,7 @@ impl eframe::App for VegarsApp {
         }
         Self::paint_drag_ghost(&ctx);
         self.sync_config(now, false);
+        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         if self.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.
             ctx.request_repaint();
