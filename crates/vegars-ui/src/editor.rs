@@ -240,6 +240,32 @@ impl Editor {
         self.apply(Edit::Split { at, selection: self.selection.clone() });
     }
 
+    /// `Alt+[` / `Alt+]`: trim the start (or the end) of the selected events
+    /// to the cursor. Without a selection, the events under the cursor.
+    pub fn trim_to_cursor(&mut self, now: Instant, start: bool) {
+        let at = self.quantize(self.playhead(now));
+        let ids = if self.selection.is_empty() {
+            self.project
+                .all_events()
+                .filter(|event| event.start < at && at < event.end())
+                .map(|event| event.id)
+                .collect()
+        } else {
+            self.selection.clone()
+        };
+        if ids.is_empty() {
+            self.status = "Aucun événement sous le curseur".to_owned();
+            return;
+        }
+        let trimmed = if start { Edit::TrimStartTo { ids, at } } else { Edit::TrimEndTo { ids, at } };
+        if self.apply(trimmed) && start && self.project.auto_ripple {
+            // The trimmed event moved back to where it started: follow it.
+            if let Some(event) = self.selection.first().and_then(|id| self.project.event(*id)) {
+                self.cursor = event.start;
+            }
+        }
+    }
+
     /// `Delete`.
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
@@ -678,6 +704,8 @@ fn label_fr(label: &str) -> &str {
         "Split" => "Découper",
         "Move Events" => "Déplacer",
         "Trim Event" => "Rogner",
+        "Trim Start" => "Rogner le début",
+        "Trim End" => "Rogner la fin",
         "Stretch Event" => "Étirer",
         "Fade In" => "Fondu d'entrée",
         "Fade Out" => "Fondu de sortie",
@@ -853,6 +881,48 @@ mod tests {
         assert_eq!(editor.project, before);
         assert_eq!(editor.project_path, None);
         assert!(editor.status.starts_with("Ouverture impossible"));
+    }
+
+    #[test]
+    fn trimming_to_the_cursor_uses_the_selection_or_what_is_under_it() {
+        let (mut editor, id) = editor_with_clip();
+        let now = Instant::now();
+        let span = |editor: &Editor| {
+            let event = editor.project.event(id).unwrap();
+            (event.start, event.end())
+        };
+
+        // Nothing selected: the event under the cursor is trimmed.
+        editor.cursor = secs(2.0);
+        editor.trim_to_cursor(now, true);
+        assert_eq!(span(&editor), (secs(2.0), secs(10.0)));
+        assert_eq!(editor.undo_label().as_deref(), Some("Rogner le début"));
+
+        editor.select_only(id);
+        editor.cursor = secs(8.0);
+        editor.trim_to_cursor(now, false);
+        assert_eq!(span(&editor), (secs(2.0), secs(8.0)));
+
+        // Outside any event there is nothing to trim.
+        editor.clear_selection();
+        editor.cursor = secs(30.0);
+        editor.trim_to_cursor(now, true);
+        assert_eq!(editor.status, "Aucun événement sous le curseur");
+        assert_eq!(span(&editor), (secs(2.0), secs(8.0)));
+    }
+
+    #[test]
+    fn with_auto_ripple_the_cursor_follows_the_trimmed_start() {
+        let (mut editor, id) = editor_with_clip();
+        editor.project.auto_ripple = true;
+        editor.select_only(id);
+        editor.cursor = secs(4.0);
+
+        editor.trim_to_cursor(Instant::now(), true);
+
+        let event = editor.project.event(id).unwrap();
+        assert_eq!((event.start, event.length, event.source_offset), (Time::ZERO, secs(6.0), secs(4.0)));
+        assert_eq!(editor.cursor, Time::ZERO);
     }
 
     #[test]

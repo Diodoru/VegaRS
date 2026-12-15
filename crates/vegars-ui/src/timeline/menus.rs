@@ -50,6 +50,12 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if entry(ui, "Couper au curseur", "S") {
         shortcuts::run(editor, Action::Split, now);
     }
+    if entry(ui, "Rogner le début au curseur", "Alt+[") {
+        editor.trim_to_cursor(now, true);
+    }
+    if entry(ui, "Rogner la fin au curseur", "Alt+]") {
+        editor.trim_to_cursor(now, false);
+    }
     if entry(ui, "Supprimer", "Suppr") {
         editor.delete_selection();
     }
