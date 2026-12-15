@@ -1,18 +1,81 @@
 //! File explorer tab. Directories are listed on a worker thread so that a
-//! slow disk or network share never freezes the interface.
+//! slow disk or network share never freezes the interface. Videos and
+//! images show a thumbnail; folders, sounds and projects a dedicated icon.
 
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use egui::{RichText, ScrollArea, Ui};
+use egui::{pos2, Align2, Color32, FontId, Rect, Response, RichText, ScrollArea, Sense, Ui};
+use vegars_core::Time;
+use vegars_media::IMAGE_EXTENSIONS;
 
-use crate::icons::{icon_button, Icon};
+use crate::icons::{self, icon_button, Icon};
 use crate::import;
 use crate::theme;
+use crate::thumbs::{self, Thumbnails};
 
-const MEDIA_EXTENSIONS: [&str; 14] =
-    ["mp4", "mkv", "mov", "avi", "webm", "m4v", "mts", "wav", "mp3", "flac", "aac", "m4a", "ogg", "vrs"];
+const VIDEO_EXTENSIONS: [&str; 7] = ["mp4", "mkv", "mov", "avi", "webm", "m4v", "mts"];
+const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "mp3", "flac", "aac", "m4a", "ogg"];
+const PROJECT_EXTENSION: &str = "vrs";
+
+/// Height of a row of the file list.
+const ROW_HEIGHT: f32 = 24.0;
+
+/// What a directory entry is, as far as VegaRS is concerned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryKind {
+    Folder,
+    Video,
+    Audio,
+    Image,
+    Project,
+    /// A file VegaRS cannot open.
+    Other,
+}
+
+impl EntryKind {
+    fn of_file(path: &Path) -> Self {
+        let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+            return EntryKind::Other;
+        };
+        let extension = extension.to_ascii_lowercase();
+        let extension = extension.as_str();
+        if VIDEO_EXTENSIONS.contains(&extension) {
+            EntryKind::Video
+        } else if AUDIO_EXTENSIONS.contains(&extension) {
+            EntryKind::Audio
+        } else if IMAGE_EXTENSIONS.contains(&extension) {
+            EntryKind::Image
+        } else if extension == PROJECT_EXTENSION {
+            EntryKind::Project
+        } else {
+            EntryKind::Other
+        }
+    }
+
+    /// Icon standing for the kind, when there is no thumbnail to show.
+    pub fn icon(self) -> Option<Icon> {
+        match self {
+            EntryKind::Folder => Some(Icon::Folder),
+            EntryKind::Video => Some(Icon::Film),
+            EntryKind::Audio => Some(Icon::Sound),
+            EntryKind::Image => Some(Icon::Picture),
+            EntryKind::Project => Some(Icon::Project),
+            EntryKind::Other => None,
+        }
+    }
+
+    /// Whether a thumbnail can be extracted from the file.
+    pub fn has_picture(self) -> bool {
+        matches!(self, EntryKind::Video | EntryKind::Image)
+    }
+}
+
+/// Kind of a media file, from its extension.
+pub fn kind_of(path: &Path) -> EntryKind {
+    EntryKind::of_file(path)
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -22,21 +85,40 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// Whether the file looks like something VegaRS will be able to open.
-    pub fn is_media(&self) -> bool {
-        !self.is_dir
-            && self
-                .path
-                .extension()
-                .and_then(|extension| extension.to_str())
-                .is_some_and(|extension| MEDIA_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
+    pub fn kind(&self) -> EntryKind {
+        if self.is_dir {
+            EntryKind::Folder
+        } else {
+            EntryKind::of_file(&self.path)
+        }
+    }
+
+    /// Whether the file is a media file that can be imported in a project.
+    pub fn is_importable(&self) -> bool {
+        matches!(self.kind(), EntryKind::Video | EntryKind::Audio | EntryKind::Image)
     }
 }
 
-impl Entry {
-    /// Whether the file is a media file that can be imported in a project.
-    pub fn is_importable(&self) -> bool {
-        self.is_media() && !self.path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("vrs"))
+/// Which entries the explorer lists.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Filter {
+    /// Folders, media files and projects: hides side files such as the
+    /// `.sfk` peak files other editors leave next to the media.
+    #[default]
+    Compatible,
+    All,
+}
+
+impl Filter {
+    pub fn label(self) -> &'static str {
+        match self {
+            Filter::Compatible => "Médias et dossiers compatibles",
+            Filter::All => "Tous les fichiers",
+        }
+    }
+
+    pub fn accepts(self, entry: &Entry) -> bool {
+        self == Filter::All || entry.kind() != EntryKind::Other
     }
 }
 
@@ -73,6 +155,7 @@ pub struct ExplorerState {
     error: Option<String>,
     selected: Option<PathBuf>,
     pending: Option<Receiver<Listing>>,
+    pub filter: Filter,
 }
 
 impl Default for ExplorerState {
@@ -86,6 +169,7 @@ impl Default for ExplorerState {
             error: None,
             selected: None,
             pending: None,
+            filter: Filter::default(),
         };
         state.navigate(dir, None);
         state
@@ -138,7 +222,62 @@ pub enum ExplorerAction {
     OpenProject(PathBuf),
 }
 
-pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
+/// One row of a file list: a thumbnail or an icon, then a text. Returns the
+/// response of the whole row.
+pub fn file_row(
+    ui: &mut Ui,
+    thumbnails: &Thumbnails,
+    path: &Path,
+    kind: EntryKind,
+    poster: Time,
+    text: &str,
+    selected: bool,
+) -> Response {
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        // Off-screen rows cost nothing: no thumbnail is requested for them.
+        return response;
+    }
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 2.0, theme::ACCENT.gamma_multiply(0.45));
+    } else if response.hovered() {
+        painter.rect_filled(rect, 2.0, theme::BORDER);
+    }
+    let slot =
+        Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 2.0), pos2(rect.left() + 36.0, rect.bottom() - 2.0));
+    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster)).flatten();
+    match (texture, kind.icon()) {
+        (Some(texture), _) => thumbs::paint_cover(painter, &texture, slot),
+        (None, Some(icon)) => icons::paint(painter, slot, icon, icon_color(kind)),
+        (None, None) => {}
+    }
+    let color = match kind {
+        EntryKind::Other => theme::TEXT_DIM,
+        _ => theme::TEXT,
+    };
+    painter.with_clip_rect(rect).text(
+        pos2(slot.right() + 8.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        text,
+        FontId::proportional(12.5),
+        color,
+    );
+    response
+}
+
+/// Colour of the icon of each kind of entry.
+pub fn icon_color(kind: EntryKind) -> Color32 {
+    match kind {
+        EntryKind::Folder => Color32::from_rgb(0xE2, 0xB8, 0x5A),
+        EntryKind::Video | EntryKind::Image => theme::VIDEO_EVENT,
+        EntryKind::Audio => theme::AUDIO_EVENT,
+        EntryKind::Project => theme::ACCENT,
+        EntryKind::Other => theme::TEXT_DIM,
+    }
+}
+
+pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> Option<ExplorerAction> {
     state.poll();
     let mut target = None;
     let mut action = None;
@@ -157,6 +296,14 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
             ui.spinner();
         }
     });
+    egui::ComboBox::from_id_salt("explorer_filter").selected_text(state.filter.label()).width(230.0).show_ui(
+        ui,
+        |ui| {
+            for filter in [Filter::Compatible, Filter::All] {
+                ui.selectable_value(&mut state.filter, filter, filter.label());
+            }
+        },
+    );
     ui.label(RichText::new(state.dir.display().to_string()).color(theme::TEXT_DIM).small());
     if let Some(error) = &state.error {
         ui.colored_label(theme::METER_HIGH, error);
@@ -164,35 +311,33 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
     ui.separator();
 
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        for entry in &state.entries {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        let mut shown = 0;
+        for entry in state.entries.iter().filter(|entry| state.filter.accepts(entry)) {
+            shown += 1;
+            let kind = entry.kind();
             let selected = state.selected.as_deref() == Some(entry.path.as_path());
-            let text = if entry.is_dir {
-                RichText::new(format!("[ {} ]", entry.name)).strong()
-            } else if entry.is_media() {
-                RichText::new(format!("    {}", entry.name)).color(theme::ACCENT)
-            } else {
-                RichText::new(format!("    {}", entry.name)).color(theme::TEXT_DIM)
-            };
-            let response = ui.selectable_label(selected, text);
+            let response = file_row(ui, thumbnails, &entry.path, kind, Time::from_secs(1), &entry.name, selected);
             if response.clicked() {
                 state.selected = Some(entry.path.clone());
             }
-            if entry.is_dir {
-                if response.double_clicked() {
-                    target = Some(entry.path.clone());
+            match kind {
+                EntryKind::Folder if response.double_clicked() => target = Some(entry.path.clone()),
+                EntryKind::Project if response.double_clicked() => {
+                    action = Some(ExplorerAction::OpenProject(entry.path.clone()));
                 }
-            } else if entry.is_importable() {
-                // Media files go to the project by double-click or by drag-and-drop.
-                if response.double_clicked() {
-                    action = Some(ExplorerAction::Import(entry.path.clone()));
+                EntryKind::Video | EntryKind::Audio | EntryKind::Image => {
+                    // Media files go to the project by double-click or by drag-and-drop.
+                    if response.double_clicked() {
+                        action = Some(ExplorerAction::Import(entry.path.clone()));
+                    }
+                    import::drag_source(ui, &response, &entry.path);
                 }
-                import::drag_source(ui, &response, &entry.path);
-            } else if entry.is_media() && response.double_clicked() {
-                action = Some(ExplorerAction::OpenProject(entry.path.clone()));
+                _ => {}
             }
         }
-        if state.entries.is_empty() && state.pending.is_none() {
-            ui.weak("Dossier vide");
+        if shown == 0 && state.pending.is_none() {
+            ui.weak(if state.entries.is_empty() { "Dossier vide" } else { "Aucun fichier compatible dans ce dossier" });
         }
     });
 
@@ -205,6 +350,10 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState) -> Option<ExplorerAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn file(name: &str) -> Entry {
+        Entry { name: name.into(), path: PathBuf::from(name), is_dir: false }
+    }
 
     #[test]
     fn lists_folders_first_then_files_by_name() {
@@ -221,15 +370,47 @@ mod tests {
         let entries = entries.unwrap();
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, vec!["Alpha", "zeta", "a.txt", "b.MP4"]);
-        let media: Vec<bool> = entries.iter().map(Entry::is_media).collect();
-        assert_eq!(media, vec![false, false, false, true]);
-        assert!(entries[3].is_importable());
-        let project = Entry { name: "film.vrs".into(), path: dir.join("film.vrs"), is_dir: false };
-        assert!(project.is_media() && !project.is_importable());
+        let kinds: Vec<EntryKind> = entries.iter().map(Entry::kind).collect();
+        assert_eq!(kinds, vec![EntryKind::Folder, EntryKind::Folder, EntryKind::Other, EntryKind::Video]);
     }
 
     #[test]
     fn a_missing_directory_is_an_error() {
         assert!(list_dir(Path::new("Z:/vegars/does/not/exist")).is_err());
+    }
+
+    #[test]
+    fn kinds_are_recognised_by_extension() {
+        let kind = |name: &str| file(name).kind();
+        assert_eq!(kind("clip.MOV"), EntryKind::Video);
+        assert_eq!(kind("voix.flac"), EntryKind::Audio);
+        assert_eq!(kind("photo.JPEG"), EntryKind::Image);
+        assert_eq!(kind("logo.webp"), EntryKind::Image);
+        assert_eq!(kind("film.vrs"), EntryKind::Project);
+        assert_eq!(kind("clip.mp4.sfk"), EntryKind::Other);
+        assert_eq!(kind("LISEZMOI"), EntryKind::Other);
+        assert!(file("photo.png").is_importable() && file("son.wav").is_importable());
+        assert!(!file("film.vrs").is_importable() && !file("notes.txt").is_importable());
+    }
+
+    #[test]
+    fn the_default_filter_hides_side_files() {
+        let folder = Entry { name: "rushes".into(), path: PathBuf::from("rushes"), is_dir: true };
+        assert_eq!(Filter::default(), Filter::Compatible);
+        assert!(Filter::Compatible.accepts(&folder));
+        assert!(Filter::Compatible.accepts(&file("clip.mp4")));
+        assert!(Filter::Compatible.accepts(&file("film.vrs")));
+        assert!(!Filter::Compatible.accepts(&file("clip.mp4.sfk")));
+        assert!(Filter::All.accepts(&file("clip.mp4.sfk")));
+    }
+
+    #[test]
+    fn every_known_kind_has_an_icon_and_only_pictures_have_thumbnails() {
+        for kind in [EntryKind::Folder, EntryKind::Video, EntryKind::Audio, EntryKind::Image, EntryKind::Project] {
+            assert!(kind.icon().is_some());
+        }
+        assert_eq!(EntryKind::Other.icon(), None);
+        assert!(EntryKind::Video.has_picture() && EntryKind::Image.has_picture());
+        assert!(!EntryKind::Audio.has_picture() && !EntryKind::Folder.has_picture());
     }
 }

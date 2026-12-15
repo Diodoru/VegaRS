@@ -90,7 +90,7 @@ impl TabViewer for Viewer<'_> {
 
     fn ui(&mut self, ui: &mut Ui, tab: &mut Tab) {
         match tab {
-            Tab::Explorer => match explorer::show(ui, &mut self.panels.explorer) {
+            Tab::Explorer => match explorer::show(ui, &mut self.panels.explorer, &self.editor.thumbnails) {
                 Some(ExplorerAction::Import(path)) => {
                     let placement = Placement { at: self.editor.cursor, track_index: None };
                     self.editor.import_media(path, Some(placement));
