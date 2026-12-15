@@ -3,6 +3,7 @@
 **/target/
 **/*.rs.bk
 *.pdb
+dist/
 # Cargo.lock est versionné (workspace produisant un binaire).
 
 # --- Fichiers temporaires / éditeurs ---
