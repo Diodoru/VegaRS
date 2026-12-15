@@ -16,11 +16,23 @@ use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
 
+/// Answer to the "unsaved changes" question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseChoice {
+    Save,
+    Discard,
+    Cancel,
+}
+
 pub struct VegarsApp {
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
     render: RenderDialog,
+    /// The "unsaved changes" question is on screen.
+    confirm_close: bool,
+    /// The user decided: the window may close without asking again.
+    allow_close: bool,
 }
 
 impl VegarsApp {
@@ -43,7 +55,67 @@ impl VegarsApp {
             let ctx = creation.egui_ctx.clone();
             preview.set_waker(move || ctx.request_repaint());
         }
-        Self { editor, dock: dock::default_layout(), panels, render: RenderDialog::default() }
+        Self {
+            editor,
+            dock: dock::default_layout(),
+            panels,
+            render: RenderDialog::default(),
+            confirm_close: false,
+            allow_close: false,
+        }
+    }
+
+    /// Closing the window with unsaved changes asks what to do first.
+    fn guard_close(&mut self, ctx: &egui::Context, now: Instant) {
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && self.editor.is_dirty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.confirm_close = true;
+        }
+        if !self.confirm_close {
+            return;
+        }
+        let mut choice = None;
+        egui::Window::new("Modifications non enregistrées")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(format!(
+                    "Le projet « {} » contient des modifications non enregistrées.",
+                    self.editor.project.name
+                ));
+                ui.label("Voulez-vous les enregistrer avant de quitter ?");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    for (label, answer) in [
+                        ("Enregistrer", CloseChoice::Save),
+                        ("Ne pas enregistrer", CloseChoice::Discard),
+                        ("Annuler", CloseChoice::Cancel),
+                    ] {
+                        if ui.button(label).clicked() {
+                            choice = Some(answer);
+                        }
+                    }
+                });
+            });
+        match choice {
+            Some(CloseChoice::Save) => {
+                self.file_action(FileAction::Save, now);
+                // Still dirty if the save dialog was cancelled or the save failed: stay open.
+                self.confirm_close = self.editor.is_dirty();
+                if !self.confirm_close {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+            Some(CloseChoice::Discard) => {
+                self.confirm_close = false;
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Some(CloseChoice::Cancel) => self.confirm_close = false,
+            None => {}
+        }
     }
 
     /// Run a file command, asking for a file when one is needed.
@@ -293,6 +365,7 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        self.guard_close(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
         if std::mem::take(&mut self.editor.focus_fx) {

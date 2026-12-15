@@ -40,6 +40,8 @@ pub struct Editor {
     pub thumbnails: Thumbnails,
     /// File the project was opened from or last saved to.
     pub project_path: Option<PathBuf>,
+    /// The project as it was last saved, opened or created.
+    saved: Project,
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
@@ -69,6 +71,7 @@ impl Default for Editor {
 impl Editor {
     pub fn with_project(project: Project) -> Self {
         Self {
+            saved: project.clone(),
             project,
             history: History::default(),
             selection: Vec::new(),
@@ -103,7 +106,19 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
+        self.saved = self.project.clone();
         self.status = "Nouveau projet".to_owned();
+    }
+
+    /// Whether the project has changed since it was last saved, opened or
+    /// created. Tracks are copy-on-write, so this compares a few pointers:
+    /// undoing back to the saved state makes the project clean again.
+    pub fn is_dirty(&self) -> bool {
+        let (saved, current) = (&self.saved, &self.project);
+        !(crate::audio::same_tracks(saved, current)
+            && saved.markers == current.markers
+            && saved.regions == current.regions
+            && saved.media.len() == current.media.len())
     }
 
     /// Save the project to a `.vrs` file, which becomes the project file.
@@ -116,6 +131,7 @@ impl Editor {
             Ok(()) => {
                 self.status = format!("Projet enregistré : {}", path.display());
                 self.project_path = Some(path);
+                self.saved = self.project.clone();
                 true
             }
             Err(error) => {
@@ -136,6 +152,7 @@ impl Editor {
             }
         };
         self.clock.stop(now);
+        self.saved = project.clone();
         self.project = project;
         self.history = History::default();
         self.selection.clear();
@@ -778,6 +795,43 @@ mod tests {
         assert!(editor.selection().is_empty());
         assert_eq!(editor.cursor, Time::ZERO);
         assert!(editor.status.starts_with("Projet ouvert"));
+    }
+
+    #[test]
+    fn the_project_is_dirty_until_saved_or_undone() {
+        let (mut editor, id) = editor_with_clip();
+        // `editor_with_clip` added its event behind the editor's back.
+        assert!(editor.is_dirty());
+        let path = std::env::temp_dir().join(format!("vegars-editor-dirty-{}.vrs", std::process::id()));
+        assert!(editor.save_project(path.clone()));
+        assert!(!editor.is_dirty());
+
+        editor.apply(Edit::SetFadeIn { id, length: secs(1.0) });
+        assert!(editor.is_dirty());
+        editor.undo();
+        assert!(!editor.is_dirty());
+
+        editor.cursor = secs(2.0);
+        editor.add_marker(Instant::now());
+        assert!(editor.is_dirty());
+        assert!(editor.save_project(path.clone()));
+        assert!(!editor.is_dirty());
+
+        // Moving the cursor or the view is not a change to the project.
+        editor.cursor = secs(5.0);
+        editor.view.pixels_per_second = 10.0;
+        editor.toggle_snapping();
+        assert!(!editor.is_dirty());
+
+        editor.delete_selection();
+        editor.select_only(id);
+        editor.delete_selection();
+        assert!(editor.is_dirty());
+        assert!(editor.open_project(&path, Instant::now()));
+        std::fs::remove_file(&path).unwrap();
+        assert!(!editor.is_dirty());
+        editor.new_project(Instant::now());
+        assert!(!editor.is_dirty());
     }
 
     #[test]
