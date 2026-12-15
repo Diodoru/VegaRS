@@ -141,6 +141,13 @@ const PAN_CROP_CONTROLS: [PanCropControl; 5] = [
     },
 ];
 
+/// Whether a slider showing `shown` was really moved to `value`. The slider
+/// rounds what it shows to one decimal and reports that as a change: an
+/// interpolated value would otherwise become a keyframe just by being displayed.
+pub fn is_real_change(shown: f32, value: f32) -> bool {
+    (value - shown).abs() > 0.0501
+}
+
 /// Index of the keyframe at `local` (a time from the event start), within
 /// `tolerance`.
 pub fn key_at(keys: &[TransformKey], local: Time, tolerance: Time) -> Option<usize> {
@@ -269,7 +276,8 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
     Grid::new("pan_crop_controls").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         for control in &PAN_CROP_CONTROLS {
             ui.label(control.label);
-            let mut value = (control.get)(&current);
+            let shown = (control.get)(&current);
+            let mut value = shown;
             let slider = Slider::new(&mut value, control.range.0..=control.range.1)
                 .suffix(control.suffix)
                 .max_decimals(1)
@@ -278,7 +286,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             if response.double_clicked() {
                 value = control.neutral;
             }
-            if response.changed() || response.double_clicked() {
+            if is_real_change(shown, value) {
                 let mut transform = current;
                 (control.set)(&mut transform, value);
                 if linked && control.label.starts_with("Échelle") {
@@ -468,6 +476,15 @@ mod tests {
         }
         assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: [5.0, 5.0], rotation: 180.0 });
         assert_eq!(transform, transform.clamped());
+    }
+
+    #[test]
+    fn displaying_an_interpolated_value_is_not_an_edit() {
+        // -14.4321 shown as -14.4: rounding, not a change.
+        assert!(!is_real_change(-14.4321, -14.4));
+        assert!(!is_real_change(71.849, 71.8));
+        assert!(is_real_change(-14.4321, -14.3));
+        assert!(is_real_change(100.0, 0.0));
     }
 
     #[test]
