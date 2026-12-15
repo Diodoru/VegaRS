@@ -285,6 +285,12 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        if std::mem::take(&mut self.editor.focus_fx) {
+            if let Some(tab) = self.dock.find_tab(&Tab::VideoFx) {
+                // The tab was just found: it exists.
+                self.dock.set_active_tab(tab).ok();
+            }
+        }
         Self::paint_drag_ghost(&ctx);
         if self.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.

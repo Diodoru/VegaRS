@@ -9,7 +9,7 @@
 use std::hash::{Hash, Hasher};
 
 use egui::{Grid, RichText, Slider, Ui};
-use vegars_core::{Edit, EventContent, EventId, TrackKind, VideoFx};
+use vegars_core::{Edit, EventContent, EventId, TrackKind, Transform2D, VideoFx};
 
 use crate::editor::Editor;
 use crate::theme;
@@ -75,6 +75,95 @@ const CONTROLS: [Control; 6] = [
     },
 ];
 
+/// One slider of the pan/crop section.
+struct PanCropControl {
+    label: &'static str,
+    range: (f32, f32),
+    neutral: f32,
+    suffix: &'static str,
+    logarithmic: bool,
+    get: fn(&Transform2D) -> f32,
+    set: fn(&mut Transform2D, f32),
+}
+
+/// Position is shown in percent of the frame and rotation in degrees.
+const PAN_CROP_CONTROLS: [PanCropControl; 4] = [
+    PanCropControl {
+        label: "Position X",
+        range: (-100.0, 100.0),
+        neutral: 0.0,
+        suffix: " %",
+        logarithmic: false,
+        get: |transform| transform.position[0] * 100.0,
+        set: |transform, value| transform.position[0] = value / 100.0,
+    },
+    PanCropControl {
+        label: "Position Y",
+        range: (-100.0, 100.0),
+        neutral: 0.0,
+        suffix: " %",
+        logarithmic: false,
+        get: |transform| transform.position[1] * 100.0,
+        set: |transform, value| transform.position[1] = value / 100.0,
+    },
+    PanCropControl {
+        label: "Échelle",
+        range: (10.0, 500.0),
+        neutral: 100.0,
+        suffix: " %",
+        logarithmic: true,
+        get: |transform| transform.scale * 100.0,
+        set: |transform, value| transform.scale = value / 100.0,
+    },
+    PanCropControl {
+        label: "Rotation",
+        range: (-180.0, 180.0),
+        neutral: 0.0,
+        suffix: "°",
+        logarithmic: false,
+        get: |transform| transform.rotation,
+        set: |transform, value| transform.rotation = value,
+    },
+];
+
+/// Pan/crop of the selected events: position, zoom and rotation of the picture.
+fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId, current: Transform2D) {
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("Recadrage (Pan/Crop)").strong());
+        let reset = ui.add_enabled(!current.is_identity(), egui::Button::new("Réinitialiser").small());
+        if reset.clicked() {
+            editor.apply(Edit::SetEventTransform { ids: ids.to_vec(), transform: Transform2D::default() });
+        }
+    });
+    Grid::new("pan_crop_controls").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        for control in &PAN_CROP_CONTROLS {
+            ui.label(control.label);
+            let mut value = (control.get)(&current);
+            let slider = Slider::new(&mut value, control.range.0..=control.range.1)
+                .suffix(control.suffix)
+                .max_decimals(1)
+                .logarithmic(control.logarithmic);
+            let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
+            if response.double_clicked() {
+                value = control.neutral;
+            }
+            if response.changed() || response.double_clicked() {
+                let mut transform = current;
+                (control.set)(&mut transform, value);
+                editor.apply_live(
+                    Edit::SetEventTransform { ids: ids.to_vec(), transform },
+                    gesture_key(control.label, first_id),
+                );
+            }
+            if response.drag_stopped() || response.lost_focus() {
+                editor.end_live();
+            }
+            ui.end_row();
+        }
+    });
+}
+
 /// The selected events that live on video tracks, in selection order.
 pub fn selected_video_events(editor: &Editor) -> Vec<EventId> {
     editor
@@ -123,6 +212,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
         }
 
         generated_properties(ui, editor, first.id, &first.content);
+        if first.content != EventContent::Adjustment {
+            pan_crop(ui, editor, &ids, first.id, first.transform);
+        }
 
         ui.separator();
         ui.horizontal(|ui| {
@@ -223,6 +315,21 @@ mod tests {
             assert_eq!(changed, index + 1);
         }
         assert_eq!(fx, fx.clamped());
+    }
+
+    #[test]
+    fn pan_crop_controls_cover_the_transform_and_start_neutral() {
+        let identity = Transform2D::default();
+        for control in &PAN_CROP_CONTROLS {
+            assert_eq!((control.get)(&identity), control.neutral, "{}", control.label);
+            assert!(control.range.0 <= control.neutral && control.neutral <= control.range.1);
+        }
+        let mut transform = identity;
+        for control in &PAN_CROP_CONTROLS {
+            (control.set)(&mut transform, control.range.1);
+        }
+        assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: 5.0, rotation: 180.0 });
+        assert_eq!(transform, transform.clamped());
     }
 
     #[test]

@@ -42,7 +42,7 @@ impl Tab {
             Tab::Explorer => "Explorateur",
             Tab::ProjectMedia => "Médias du projet",
             Tab::Transitions => "Transitions",
-            Tab::VideoFx => "Effets / Étalonnage",
+            Tab::VideoFx => "Effets / Pan-Crop",
             Tab::Preview => "Aperçu vidéo",
             Tab::MasterBus => "Master",
             Tab::Timeline => "Timeline",

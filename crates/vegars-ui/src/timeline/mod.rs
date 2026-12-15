@@ -174,6 +174,20 @@ impl TimelinePanel {
         modifiers: egui::Modifiers,
         now: Instant,
     ) {
+        // The pan/crop button of a video event opens its controls.
+        if let Some(hit) = hit_at(editor, layout, pos) {
+            let track = &editor.project.tracks[hit.track_index];
+            let on_button = track.kind == vegars_core::TrackKind::Video
+                && track.event(hit.event).is_some_and(|event| {
+                    let rect = layout.event_rect(&editor.view, hit.track_index, event);
+                    events::pan_crop_button(rect).is_some_and(|button| button.expand(2.0).contains(pos))
+                });
+            if on_button {
+                editor.select_only(hit.event);
+                editor.focus_fx = true;
+                return;
+            }
+        }
         match hit_at(editor, layout, pos) {
             Some(hit) if modifiers.command => editor.toggle_selected(hit.event),
             Some(hit) if modifiers.shift => editor.add_to_selection(hit.event),
