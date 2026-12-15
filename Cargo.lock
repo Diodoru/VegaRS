@@ -3464,8 +3464,10 @@ version = "0.1.0"
 dependencies = [
  "ab_glyph",
  "epaint_default_fonts",
+ "pollster",
  "vegars-core",
  "vegars-media",
+ "wgpu",
 ]
 
 [[package]]

@@ -1,0 +1,338 @@
+//! GPU tests of the compositor: every pass is checked against its CPU
+//! reference. They need a graphics adapter and are skipped without one.
+
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+use vegars_core::{MediaId, Time, Transform2D, VideoFx};
+use vegars_media::color::{yuv_to_rgb, ColorMatrix};
+use vegars_media::{PixelLayout, VideoFrame};
+
+use crate::compositor::{headless_device, Compositor, FrameSource};
+use crate::scene::{Adjustment, Layer, LayerContent, Scene, TrackScene};
+
+/// One device shared by all tests.
+fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+    static DEVICE: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
+    let device = DEVICE.get_or_init(headless_device).clone();
+    if device.is_none() {
+        eprintln!("no graphics adapter: skipped");
+    }
+    device
+}
+
+#[derive(Default)]
+struct Frames(HashMap<MediaId, Arc<VideoFrame>>);
+
+impl FrameSource for Frames {
+    fn frame(&mut self, media: MediaId, _source: Time) -> Option<Arc<VideoFrame>> {
+        self.0.get(&media).cloned()
+    }
+}
+
+/// The rendered picture, with pixel access as floats.
+struct Picture {
+    size: (u32, u32),
+    pixels: Vec<u8>,
+}
+
+impl Picture {
+    fn at(&self, x: u32, y: u32) -> [f32; 3] {
+        let offset = ((y * self.size.0 + x) * 4) as usize;
+        [0, 1, 2].map(|channel| f32::from(self.pixels[offset + channel]) / 255.0)
+    }
+
+    fn centre(&self) -> [f32; 3] {
+        self.at(self.size.0 / 2, self.size.1 / 2)
+    }
+}
+
+fn render_with(scene: &Scene, frames: &mut Frames, size: (u32, u32)) -> Option<Picture> {
+    let (device, queue) = device()?;
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(size.0, size.1);
+    compositor.render(scene, frames, 1.0);
+    let pixels = compositor.read_pixels();
+    assert_eq!(pixels.len(), (size.0 * size.1 * 4) as usize);
+    Some(Picture { size, pixels })
+}
+
+fn render(scene: &Scene) -> Option<Picture> {
+    render_with(scene, &mut Frames::default(), (64, 36))
+}
+
+fn close(actual: [f32; 3], expected: [f32; 3]) -> bool {
+    actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 2.5 / 255.0)
+}
+
+fn solid(color: [f32; 3], gain: f32) -> Layer {
+    Layer {
+        content: LayerContent::Solid { color: [color[0], color[1], color[2], 1.0] },
+        gain,
+        fx: VideoFx::default(),
+        transform: Transform2D::default(),
+    }
+}
+
+fn track(layers: Vec<Layer>) -> TrackScene {
+    TrackScene { level: 1.0, adjustments: Vec::new(), layers }
+}
+
+fn media(id: u64) -> Layer {
+    Layer {
+        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO },
+        gain: 1.0,
+        fx: VideoFx::default(),
+        transform: Transform2D::default(),
+    }
+}
+
+fn frame(width: u32, height: u32, layout: PixelLayout, planes: Vec<Vec<u8>>) -> Arc<VideoFrame> {
+    Arc::new(VideoFrame { width, height, layout, matrix: ColorMatrix::Bt709, full_range: false, planes, index: 0 })
+}
+
+const ORANGE: [f32; 3] = [0.8, 0.4, 0.1];
+const TEAL: [f32; 3] = [0.1, 0.5, 0.6];
+
+#[test]
+fn an_empty_scene_is_black_and_a_solid_layer_fills_the_frame() {
+    let Some(empty) = render(&Scene::default()) else { return };
+    assert!(close(empty.centre(), [0.0; 3]));
+
+    let picture = render(&Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)])] }).unwrap();
+    for (x, y) in [(0, 0), (63, 0), (0, 35), (63, 35), (32, 18)] {
+        assert!(close(picture.at(x, y), ORANGE), "at ({x}, {y}): {:?}", picture.at(x, y));
+    }
+}
+
+#[test]
+fn gain_and_track_level_set_the_opacity() {
+    let faded = Scene { tracks: vec![track(vec![solid(ORANGE, 0.5)])] };
+    let Some(picture) = render(&faded) else { return };
+    assert!(close(picture.centre(), ORANGE.map(|channel| channel * 0.5)));
+
+    // An upper track at 25 % over an opaque lower one.
+    let upper = TrackScene { level: 0.25, ..track(vec![solid(TEAL, 1.0)]) };
+    let stacked = Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), upper] };
+    let expected = [0, 1, 2].map(|i| ORANGE[i] * 0.75 + TEAL[i] * 0.25);
+    assert!(close(render(&stacked).unwrap().centre(), expected));
+}
+
+#[test]
+fn a_crossfade_is_the_weighted_sum_of_both_events() {
+    for (out_gain, in_gain) in [(0.75, 0.25), (0.5, 0.5), (0.1, 0.9)] {
+        let scene = Scene { tracks: vec![track(vec![solid(ORANGE, out_gain), solid(TEAL, in_gain)])] };
+        let Some(picture) = render(&scene) else { return };
+        let expected = [0, 1, 2].map(|i| ORANGE[i] * out_gain + TEAL[i] * in_gain);
+        assert!(close(picture.centre(), expected), "{out_gain}/{in_gain}: {:?}", picture.centre());
+    }
+    // Non-linear curves can add up to more than 1: the sum is normalised, not clipped.
+    let hot = Scene { tracks: vec![track(vec![solid(ORANGE, 0.9), solid(TEAL, 0.9)])] };
+    let expected = [0, 1, 2].map(|i| (ORANGE[i] + TEAL[i]) / 2.0);
+    assert!(close(render(&hot).unwrap().centre(), expected));
+}
+
+#[test]
+fn colour_grading_matches_the_cpu_reference() {
+    let grades = [
+        VideoFx { exposure: 1.0, ..Default::default() },
+        VideoFx { exposure: -1.5, ..Default::default() },
+        VideoFx { contrast: 0.6, ..Default::default() },
+        VideoFx { saturation: 0.0, ..Default::default() },
+        VideoFx { saturation: 1.8, ..Default::default() },
+        VideoFx { temperature: 0.7, tint: -0.4, ..Default::default() },
+        VideoFx { exposure: 0.4, contrast: -0.3, saturation: 1.3, temperature: -0.5, tint: 0.6, blur: 0.0 },
+    ];
+    for fx in grades {
+        for color in [ORANGE, TEAL, [0.5, 0.5, 0.5]] {
+            let scene = Scene { tracks: vec![track(vec![Layer { fx, ..solid(color, 1.0) }])] };
+            let Some(picture) = render(&scene) else { return };
+            assert!(close(picture.centre(), fx.grade(color)), "{fx:?} on {color:?}: {:?}", picture.centre());
+        }
+    }
+}
+
+#[test]
+fn an_adjustment_event_grades_the_tracks_below_it_only() {
+    let fx = VideoFx { saturation: 0.0, ..Default::default() };
+    let adjust = |amount| TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount }], layers: Vec::new() };
+    let below = || track(vec![solid(ORANGE, 1.0)]);
+
+    let Some(full) = render(&Scene { tracks: vec![below(), adjust(1.0)] }) else { return };
+    assert!(close(full.centre(), fx.grade(ORANGE)));
+
+    // At half strength the result is half-way.
+    let half = render(&Scene { tracks: vec![below(), adjust(0.5)] }).unwrap();
+    let graded = fx.grade(ORANGE);
+    assert!(close(half.centre(), [0, 1, 2].map(|i| (ORANGE[i] + graded[i]) / 2.0)));
+
+    // A track above the adjustment is not affected by it.
+    let above = TrackScene { level: 0.5, ..track(vec![solid(TEAL, 1.0)]) };
+    let mixed = render(&Scene { tracks: vec![below(), adjust(1.0), above] }).unwrap();
+    assert!(close(mixed.centre(), [0, 1, 2].map(|i| (graded[i] + TEAL[i]) / 2.0)));
+}
+
+#[test]
+fn yuv_frames_are_converted_like_the_cpu_reference() {
+    // (Y, U, V) code values: red, a blue-ish tone, mid grey.
+    for (y, u, v) in [(63_u8, 102_u8, 240_u8), (60, 200, 110), (126, 128, 128)] {
+        let planar = frame(4, 4, PixelLayout::Yuv420p, vec![vec![y; 16], vec![u; 4], vec![v; 4]]);
+        let semi = frame(4, 4, PixelLayout::Nv12, vec![vec![y; 16], [u, v].repeat(4)]);
+        let expected = yuv_to_rgb(y, u, v, ColorMatrix::Bt709, false);
+        for source in [planar, semi] {
+            let mut frames = Frames(HashMap::from([(MediaId(1), source)]));
+            let scene = Scene { tracks: vec![track(vec![media(1)])] };
+            let Some(picture) = render_with(&scene, &mut frames, (32, 32)) else { return };
+            assert!(close(picture.centre(), expected), "({y}, {u}, {v}): {:?} vs {expected:?}", picture.centre());
+        }
+    }
+}
+
+#[test]
+fn pictures_keep_their_shape_and_their_transparency() {
+    // A square, half-transparent green picture over an opaque orange track.
+    let green = frame(2, 2, PixelLayout::Rgba, vec![[0, 255, 0, 128].repeat(4)]);
+    let mut frames = Frames(HashMap::from([(MediaId(7), green)]));
+    let scene = Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), track(vec![media(7)])] };
+    let Some(picture) = render_with(&scene, &mut frames, (64, 32)) else { return };
+
+    let alpha = 128.0 / 255.0;
+    let blended = [0, 1, 2].map(|i| ORANGE[i] * (1.0 - alpha) + [0.0, 1.0, 0.0][i] * alpha);
+    assert!(close(picture.centre(), blended), "{:?}", picture.centre());
+    // The square picture is fitted in the 2:1 frame: the sides show the track below.
+    assert!(close(picture.at(4, 16), ORANGE));
+    assert!(close(picture.at(59, 16), ORANGE));
+    assert!(close(picture.at(20, 2), blended));
+}
+
+#[test]
+fn pan_crop_places_layers_like_the_reference_geometry() {
+    let placed =
+        |transform: Transform2D| Scene { tracks: vec![track(vec![Layer { transform, ..solid(ORANGE, 1.0) }])] };
+    let black = [0.0; 3];
+
+    // Half size, centred: the middle half of the frame is covered.
+    let Some(small) = render(&placed(Transform2D { scale: 0.5, ..Default::default() })) else { return };
+    assert!(close(small.centre(), ORANGE));
+    assert!(close(small.at(20, 12), ORANGE) && close(small.at(43, 24), ORANGE));
+    assert!(close(small.at(12, 18), black) && close(small.at(32, 5), black));
+
+    // Moved right by half a frame: only the right half is covered.
+    let moved = render(&placed(Transform2D { position: [0.5, 0.0], ..Default::default() })).unwrap();
+    assert!(close(moved.at(10, 18), black) && close(moved.at(54, 18), ORANGE));
+
+    // Moved down: the top is uncovered.
+    let lowered = render(&placed(Transform2D { position: [0.0, 0.5], ..Default::default() })).unwrap();
+    assert!(close(lowered.at(32, 4), black) && close(lowered.at(32, 30), ORANGE));
+}
+
+#[test]
+fn rotation_is_clockwise() {
+    // A 2:1 picture, red on the left and blue on the right, turned a quarter
+    // clockwise in a square frame: red ends up at the top, blue at the bottom.
+    let pixels = [[255, 0, 0, 255], [0, 0, 255, 255]].concat();
+    let two_tone = frame(2, 1, PixelLayout::Rgba, vec![pixels]);
+    let mut frames = Frames(HashMap::from([(MediaId(3), two_tone)]));
+    let turned = Layer { transform: Transform2D { rotation: 90.0, ..Default::default() }, ..media(3) };
+    let scene = Scene { tracks: vec![track(vec![turned])] };
+    let Some(picture) = render_with(&scene, &mut frames, (32, 32)) else { return };
+
+    assert!(close(picture.at(16, 3), [1.0, 0.0, 0.0]), "top {:?}", picture.at(16, 3));
+    assert!(close(picture.at(16, 28), [0.0, 0.0, 1.0]), "bottom {:?}", picture.at(16, 28));
+    // The picture is half as wide as it is tall: the sides are empty.
+    assert!(close(picture.at(2, 16), [0.0; 3]));
+}
+
+#[test]
+fn blur_spreads_edges_and_leaves_flat_areas_alone() {
+    // Left half white, right half black.
+    let mut pixels = Vec::new();
+    for _row in 0..32 {
+        for column in 0..32 {
+            pixels.extend(if column < 16 { [255, 255, 255, 255] } else { [0, 0, 0, 255] });
+        }
+    }
+    let edge = frame(32, 32, PixelLayout::Rgba, vec![pixels]);
+    let scene = |blur: f32| Scene {
+        tracks: vec![track(vec![Layer { fx: VideoFx { blur, ..Default::default() }, ..media(5) }])],
+    };
+    let mut frames = Frames(HashMap::from([(MediaId(5), edge)]));
+
+    let Some(sharp) = render_with(&scene(0.0), &mut frames, (32, 32)) else { return };
+    assert!(close(sharp.at(13, 16), [1.0; 3]) && close(sharp.at(18, 16), [0.0; 3]));
+
+    let soft = render_with(&scene(8.0), &mut frames, (32, 32)).unwrap();
+    let levels: Vec<f32> = [2, 12, 16, 20, 29].map(|x| soft.at(x, 16)[0]).to_vec();
+    assert!(levels[0] > 0.97 && levels[4] < 0.03, "{levels:?}");
+    assert!((levels[2] - 0.5).abs() < 0.08, "{levels:?}");
+    assert!(levels[1] < 0.97 && levels[1] > levels[2] && levels[2] > levels[3] && levels[3] > 0.03, "{levels:?}");
+    // The blur is the same in both directions: rows far from any vertical edge are unchanged.
+    assert!((soft.at(2, 2)[0] - soft.at(2, 29)[0]).abs() < 0.02);
+
+    // An adjustment event can blur what is below it.
+    let fx = VideoFx { blur: 8.0, ..Default::default() };
+    let mut adjusted = scene(0.0);
+    adjusted.tracks.push(TrackScene {
+        level: 1.0,
+        adjustments: vec![Adjustment { fx, amount: 1.0 }],
+        layers: Vec::new(),
+    });
+    let through = render_with(&adjusted, &mut frames, (32, 32)).unwrap();
+    assert!((through.at(16, 16)[0] - 0.5).abs() < 0.08);
+}
+
+#[test]
+fn the_last_frame_stands_in_while_the_next_one_is_decoding() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    let red = frame(2, 2, PixelLayout::Rgba, vec![[255, 0, 0, 255].repeat(4)]);
+    let scene = Scene { tracks: vec![track(vec![media(9)])] };
+
+    compositor.render(&scene, &mut Frames(HashMap::from([(MediaId(9), red)])), 1.0);
+    // The source has nothing to give this time.
+    compositor.render(&scene, &mut Frames::default(), 1.0);
+
+    let pixels = compositor.read_pixels();
+    assert_eq!(&pixels[..4], &[255, 0, 0, 255]);
+    // A media never seen is simply not drawn.
+    let unknown = Scene { tracks: vec![track(vec![media(10)])] };
+    compositor.render(&unknown, &mut Frames::default(), 1.0);
+    assert_eq!(&compositor.read_pixels()[..4], &[0, 0, 0, 255]);
+}
+
+#[test]
+fn titles_are_drawn_over_the_picture() {
+    let title = Layer {
+        content: LayerContent::Text {
+            text: "VEGARS".into(),
+            size: 0.5,
+            color: [255, 255, 255, 255],
+            position: [0.5, 0.5],
+        },
+        gain: 1.0,
+        fx: VideoFx::default(),
+        transform: Transform2D::default(),
+    };
+    let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title])] };
+    let Some(picture) = render_with(&scene, &mut Frames::default(), (160, 90)) else { return };
+
+    let white = (0..160)
+        .flat_map(|x| (0..90).map(move |y| (x, y)))
+        .filter(|(x, y)| close(picture.at(*x, *y), [1.0; 3]))
+        .count();
+    assert!(white > 100, "only {white} white pixels");
+    // Away from the text the track below shows through.
+    assert!(close(picture.at(4, 4), TEAL) && close(picture.at(155, 85), TEAL));
+}
+
+#[test]
+fn resizing_reports_when_the_output_texture_changes() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    assert!(compositor.resize(64, 36));
+    assert!(!compositor.resize(64, 36));
+    assert_eq!(compositor.size(), (64, 36));
+    assert!(compositor.resize(32, 18));
+    assert!(compositor.output_view().is_some());
+}
