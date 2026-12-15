@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 use egui::{pos2, Align2, Color32, FontId, Rect, Response, RichText, ScrollArea, Sense, Ui};
+use serde::{Deserialize, Serialize};
 use vegars_core::Time;
 use vegars_media::IMAGE_EXTENSIONS;
 
@@ -122,6 +123,48 @@ impl Filter {
     }
 }
 
+/// How the explorer shows a folder: thumbnails of three sizes, or a list.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ExplorerView {
+    Small,
+    Medium,
+    #[default]
+    Large,
+    List,
+}
+
+impl ExplorerView {
+    pub const ALL: [ExplorerView; 4] =
+        [ExplorerView::Small, ExplorerView::Medium, ExplorerView::Large, ExplorerView::List];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ExplorerView::Small => "Petites miniatures",
+            ExplorerView::Medium => "Moyennes miniatures",
+            ExplorerView::Large => "Grandes miniatures",
+            ExplorerView::List => "Liste",
+        }
+    }
+
+    /// Width of a thumbnail cell; `None` for the list.
+    pub fn cell_width(self) -> Option<f32> {
+        match self {
+            ExplorerView::Small => Some(92.0),
+            ExplorerView::Medium => Some(136.0),
+            ExplorerView::Large => Some(188.0),
+            ExplorerView::List => None,
+        }
+    }
+}
+
+/// Size of a thumbnail cell of `width`: a 16:9 picture above one line of title.
+pub fn cell_size(width: f32) -> egui::Vec2 {
+    egui::vec2(width, (width - 8.0) * 9.0 / 16.0 + CELL_TITLE_HEIGHT + 8.0)
+}
+
+/// Height of the title under a thumbnail.
+const CELL_TITLE_HEIGHT: f32 = 20.0;
+
 /// List a directory: folders first, then files, each sorted by name.
 pub fn list_dir(dir: &Path) -> Result<Vec<Entry>, String> {
     let read = std::fs::read_dir(dir).map_err(|error| error.to_string())?;
@@ -156,6 +199,7 @@ pub struct ExplorerState {
     selected: Option<PathBuf>,
     pending: Option<Receiver<Listing>>,
     pub filter: Filter,
+    pub view: ExplorerView,
 }
 
 impl Default for ExplorerState {
@@ -170,6 +214,7 @@ impl Default for ExplorerState {
             selected: None,
             pending: None,
             filter: Filter::default(),
+            view: ExplorerView::default(),
         };
         state.navigate(dir, None);
         state
@@ -266,6 +311,56 @@ pub fn file_row(
     response
 }
 
+/// A file or folder to show in a grid.
+#[derive(Clone, Copy)]
+pub struct FileItem<'a> {
+    pub path: &'a Path,
+    pub kind: EntryKind,
+    /// Position of the thumbnail in the media.
+    pub poster: Time,
+    pub name: &'a str,
+}
+
+/// One cell of a thumbnail grid: a thumbnail or a large icon, with the name
+/// centred underneath. Returns the response of the whole cell.
+pub fn grid_cell(ui: &mut Ui, thumbnails: &Thumbnails, item: FileItem<'_>, width: f32, selected: bool) -> Response {
+    let FileItem { path, kind, poster, name } = item;
+    let (rect, response) = ui.allocate_exact_size(cell_size(width), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
+    let painter = ui.painter();
+    if selected {
+        painter.rect_filled(rect, 4.0, theme::ACCENT.gamma_multiply(0.45));
+    } else if response.hovered() {
+        painter.rect_filled(rect, 4.0, theme::BORDER);
+    }
+    let picture = Rect::from_min_max(
+        rect.min + egui::vec2(4.0, 4.0),
+        pos2(rect.right() - 4.0, rect.bottom() - CELL_TITLE_HEIGHT - 4.0),
+    );
+    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster)).flatten();
+    match (texture, kind.icon()) {
+        (Some(texture), _) => {
+            painter.rect_filled(picture, 2.0, Color32::BLACK);
+            thumbs::paint_fit(painter, &texture, picture);
+        }
+        (None, Some(icon)) => icons::paint(painter, picture, icon, icon_color(kind)),
+        (None, None) => {}
+    }
+    let color = if kind == EntryKind::Other { theme::TEXT_DIM } else { theme::TEXT };
+    let font = FontId::proportional(11.5);
+    let galley = painter.layout_no_wrap(name.to_owned(), font, color);
+    // Centred when it fits; a long name starts at the left edge and is cut.
+    let title = Rect::from_min_max(
+        pos2(rect.left() + 3.0, rect.bottom() - CELL_TITLE_HEIGHT - 2.0),
+        pos2(rect.right() - 3.0, rect.bottom() - 2.0),
+    );
+    let x = if galley.size().x <= title.width() { title.center().x - galley.size().x / 2.0 } else { title.left() };
+    painter.with_clip_rect(title).galley(pos2(x, title.center().y - galley.size().y / 2.0), galley, color);
+    response
+}
+
 /// Colour of the icon of each kind of entry.
 pub fn icon_color(kind: EntryKind) -> Color32 {
     match kind {
@@ -296,45 +391,74 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> 
             ui.spinner();
         }
     });
-    egui::ComboBox::from_id_salt("explorer_filter").selected_text(state.filter.label()).width(230.0).show_ui(
-        ui,
-        |ui| {
-            for filter in [Filter::Compatible, Filter::All] {
-                ui.selectable_value(&mut state.filter, filter, filter.label());
-            }
-        },
-    );
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("explorer_filter").selected_text(state.filter.label()).width(220.0).show_ui(
+            ui,
+            |ui| {
+                for filter in [Filter::Compatible, Filter::All] {
+                    ui.selectable_value(&mut state.filter, filter, filter.label());
+                }
+            },
+        );
+        egui::ComboBox::from_id_salt("explorer_view").selected_text(state.view.label()).width(150.0).show_ui(
+            ui,
+            |ui| {
+                for view in ExplorerView::ALL {
+                    ui.selectable_value(&mut state.view, view, view.label());
+                }
+            },
+        );
+    });
     ui.label(RichText::new(state.dir.display().to_string()).color(theme::TEXT_DIM).small());
     if let Some(error) = &state.error {
         ui.colored_label(theme::METER_HIGH, error);
     }
     ui.separator();
 
+    let cell_width = state.view.cell_width();
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 1.0;
         let mut shown = 0;
-        for entry in state.entries.iter().filter(|entry| state.filter.accepts(entry)) {
-            shown += 1;
-            let kind = entry.kind();
-            let selected = state.selected.as_deref() == Some(entry.path.as_path());
-            let response = file_row(ui, thumbnails, &entry.path, kind, Time::from_secs(1), &entry.name, selected);
-            if response.clicked() {
-                state.selected = Some(entry.path.clone());
-            }
-            match kind {
-                EntryKind::Folder if response.double_clicked() => target = Some(entry.path.clone()),
-                EntryKind::Project if response.double_clicked() => {
-                    action = Some(ExplorerAction::OpenProject(entry.path.clone()));
-                }
-                EntryKind::Video | EntryKind::Audio | EntryKind::Image => {
-                    // Media files go to the project by double-click or by drag-and-drop.
-                    if response.double_clicked() {
-                        action = Some(ExplorerAction::Import(entry.path.clone()));
+        let mut entries = |ui: &mut Ui| {
+            for entry in state.entries.iter().filter(|entry| state.filter.accepts(entry)) {
+                shown += 1;
+                let kind = entry.kind();
+                let selected = state.selected.as_deref() == Some(entry.path.as_path());
+                let poster = Time::from_secs(1);
+                let response = match cell_width {
+                    Some(width) => {
+                        let item = FileItem { path: &entry.path, kind, poster, name: &entry.name };
+                        grid_cell(ui, thumbnails, item, width, selected)
                     }
-                    import::drag_source(ui, &response, &entry.path);
+                    None => file_row(ui, thumbnails, &entry.path, kind, poster, &entry.name, selected),
+                };
+                let response = response.on_hover_text(&entry.name);
+                if response.clicked() {
+                    state.selected = Some(entry.path.clone());
                 }
-                _ => {}
+                match kind {
+                    EntryKind::Folder if response.double_clicked() => target = Some(entry.path.clone()),
+                    EntryKind::Project if response.double_clicked() => {
+                        action = Some(ExplorerAction::OpenProject(entry.path.clone()));
+                    }
+                    EntryKind::Video | EntryKind::Audio | EntryKind::Image => {
+                        // Media files go to the project by double-click or by drag-and-drop.
+                        if response.double_clicked() {
+                            action = Some(ExplorerAction::Import(entry.path.clone()));
+                        }
+                        import::drag_source(ui, &response, &entry.path);
+                    }
+                    _ => {}
+                }
             }
+        };
+        if cell_width.is_some() {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                entries(ui);
+            });
+        } else {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            entries(ui);
         }
         if shown == 0 && state.pending.is_none() {
             ui.weak(if state.entries.is_empty() { "Dossier vide" } else { "Aucun fichier compatible dans ce dossier" });
@@ -391,6 +515,17 @@ mod tests {
         assert_eq!(kind("LISEZMOI"), EntryKind::Other);
         assert!(file("photo.png").is_importable() && file("son.wav").is_importable());
         assert!(!file("film.vrs").is_importable() && !file("notes.txt").is_importable());
+    }
+
+    #[test]
+    fn the_explorer_opens_on_large_thumbnails() {
+        assert_eq!(ExplorerView::default(), ExplorerView::Large);
+        let widths: Vec<Option<f32>> = ExplorerView::ALL.iter().map(|view| view.cell_width()).collect();
+        assert!(widths[0] < widths[1] && widths[1] < widths[2]);
+        assert_eq!(widths[3], None);
+        // A cell holds a 16:9 picture and its title.
+        let cell = cell_size(168.0);
+        assert_eq!((cell.x, cell.y), (168.0, 90.0 + CELL_TITLE_HEIGHT + 8.0));
     }
 
     #[test]

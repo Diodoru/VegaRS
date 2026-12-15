@@ -60,6 +60,8 @@ impl VegarsApp {
             preview.set_waker(move || ctx.request_repaint());
         }
         let (config_store, config) = ConfigStore::open(config::config_path(), Instant::now());
+        let mut panels = panels;
+        panels.explorer.view = config.explorer_view;
         Self {
             editor,
             dock: dock::default_layout(),
@@ -73,7 +75,9 @@ impl VegarsApp {
     }
 
     /// Bring the configuration up to date with the state of the interface.
-    fn collect_config(&mut self) {}
+    fn collect_config(&mut self) {
+        self.config.explorer_view = self.panels.explorer.view;
+    }
 
     /// Write the configuration when it changed; checked every few seconds.
     fn sync_config(&mut self, now: Instant, force: bool) {
