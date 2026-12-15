@@ -8,3 +8,5 @@ publish.workspace = true
 [dependencies]
 vegars-core = { path = "../vegars-core" }
 vegars-media = { path = "../vegars-media" }
+ab_glyph = { workspace = true }
+epaint_default_fonts = { workspace = true }
