@@ -8,6 +8,7 @@ use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
 use crate::audio::AudioClock;
+use crate::config::{self, ConfigStore, UserConfig};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
@@ -29,6 +30,9 @@ pub struct VegarsApp {
     dock: DockState<Tab>,
     panels: Panels,
     render: RenderDialog,
+    /// User preferences, mirrored to `config.json`.
+    config: UserConfig,
+    config_store: ConfigStore,
     /// The "unsaved changes" question is on screen.
     confirm_close: bool,
     /// The user decided: the window may close without asking again.
@@ -55,13 +59,27 @@ impl VegarsApp {
             let ctx = creation.egui_ctx.clone();
             preview.set_waker(move || ctx.request_repaint());
         }
+        let (config_store, config) = ConfigStore::open(config::config_path(), Instant::now());
         Self {
             editor,
             dock: dock::default_layout(),
             panels,
             render: RenderDialog::default(),
+            config,
+            config_store,
             confirm_close: false,
             allow_close: false,
+        }
+    }
+
+    /// Bring the configuration up to date with the state of the interface.
+    fn collect_config(&mut self) {}
+
+    /// Write the configuration when it changed; checked every few seconds.
+    fn sync_config(&mut self, now: Instant, force: bool) {
+        if force || self.config_store.is_due(now) {
+            self.collect_config();
+            self.config_store.save_if_changed(&self.config, now);
         }
     }
 
@@ -375,10 +393,22 @@ impl eframe::App for VegarsApp {
             }
         }
         Self::paint_drag_ghost(&ctx);
+        self.sync_config(now, false);
         if self.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.
             ctx.request_repaint();
         }
+    }
+
+    fn on_exit(&mut self) {
+        self.save_on_exit();
+    }
+}
+
+impl VegarsApp {
+    /// Last chance to save the preferences, when the window closes.
+    fn save_on_exit(&mut self) {
+        self.sync_config(Instant::now(), true);
     }
 }
 
