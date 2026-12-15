@@ -179,6 +179,51 @@ pub fn set_fade_curves(project: &mut Project, ids: &[EventId], curve: FadeCurve)
     Ok(())
 }
 
+/// The events among `ids` (and their group members) that `at` falls
+/// strictly inside, latest first.
+fn events_around(project: &Project, ids: &[EventId], at: Time) -> EditResult<Vec<EventId>> {
+    if let Some(missing) = ids.iter().find(|id| project.event(**id).is_none()) {
+        return Err(EditError::EventNotFound(*missing));
+    }
+    let mut around: Vec<(Time, EventId)> = project
+        .expand_groups(ids)
+        .into_iter()
+        .filter_map(|id| {
+            project.event(id).filter(|event| event.start < at && at < event.end()).map(|event| (event.start, id))
+        })
+        .collect();
+    if around.is_empty() {
+        return Err(EditError::NothingToDo("the cursor is not inside a selected event"));
+    }
+    around.sort();
+    around.reverse();
+    Ok(around.into_iter().map(|(_, id)| id).collect())
+}
+
+/// Trim the start of the events up to `at` (`Alt+[`): what is before the
+/// cursor is removed. With auto-ripple on, each trimmed event and what
+/// follows it move back to close the gap.
+pub fn trim_start_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
+    for id in events_around(project, ids, at)? {
+        let (track, old_start) =
+            project.find_event(id).map(|(track, event)| (track.id, event.start)).ok_or(EditError::EventNotFound(id))?;
+        trim_event_start(project, id, at)?;
+        if let Some(targets) = ripple::targets(project, &[track]) {
+            ripple::shift_after(project, &targets, at, old_start - at, &HashSet::new());
+        }
+    }
+    Ok(())
+}
+
+/// Trim the end of the events back to `at` (`Alt+]`): what is after the
+/// cursor is removed. With auto-ripple on, what follows closes the gap.
+pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
+    for id in events_around(project, ids, at)? {
+        trim_event_end(project, id, at)?;
+    }
+    Ok(())
+}
+
 /// Toggle reverse playback of the given events.
 pub fn reverse_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
     for_each_event(project, ids, |event| event.reversed = !event.reversed)
@@ -476,6 +521,61 @@ mod tests {
         slip_events(&mut project, &[event], secs(-60.0)).unwrap();
 
         assert_eq!(project.event(event).unwrap().source_offset, secs(7.0));
+    }
+
+    #[test]
+    fn trimming_to_the_cursor_cuts_what_is_before_or_after_it() {
+        let (mut project, track) = project_with_track();
+        let first = add(&mut project, track, 0.0, 10.0);
+        let second = add(&mut project, track, 12.0, 6.0);
+
+        trim_start_to(&mut project, &[first], secs(3.0)).unwrap();
+        assert_eq!(span(&project, first), (3.0, 10.0));
+        assert_eq!(project.event(first).unwrap().source_offset, secs(3.0));
+        trim_end_to(&mut project, &[first], secs(8.0)).unwrap();
+        assert_eq!(span(&project, first), (3.0, 8.0));
+        assert_eq!(span(&project, second), (12.0, 18.0));
+
+        // The cursor has to be inside a selected event.
+        assert!(matches!(trim_start_to(&mut project, &[first], secs(9.0)), Err(EditError::NothingToDo(_))));
+        assert!(matches!(trim_end_to(&mut project, &[first, second], secs(3.0)), Err(EditError::NothingToDo(_))));
+        assert_eq!(
+            trim_start_to(&mut project, &[EventId(999)], secs(4.0)),
+            Err(EditError::EventNotFound(EventId(999)))
+        );
+    }
+
+    #[test]
+    fn trimming_to_the_cursor_ripples_what_follows() {
+        let (mut project, track) = project_with_track();
+        let first = add(&mut project, track, 2.0, 8.0);
+        let second = add(&mut project, track, 10.0, 5.0);
+        project.auto_ripple = true;
+
+        // The start is cut and everything moves back: the event starts where it did.
+        trim_start_to(&mut project, &[first], secs(5.0)).unwrap();
+        assert_eq!(span(&project, first), (2.0, 7.0));
+        assert_eq!(project.event(first).unwrap().source_offset, secs(3.0));
+        assert_eq!(span(&project, second), (7.0, 12.0));
+
+        trim_end_to(&mut project, &[first], secs(4.0)).unwrap();
+        assert_eq!(span(&project, first), (2.0, 4.0));
+        assert_eq!(span(&project, second), (4.0, 9.0));
+    }
+
+    #[test]
+    fn trimming_to_the_cursor_keeps_grouped_events_together() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let picture = add(&mut project, video, 0.0, 10.0);
+        let sound = add(&mut project, audio, 0.0, 10.0);
+        group_events(&mut project, &[picture, sound]).unwrap();
+
+        trim_start_to(&mut project, &[picture], secs(4.0)).unwrap();
+        trim_end_to(&mut project, &[sound], secs(9.0)).unwrap();
+
+        assert_eq!(span(&project, picture), (4.0, 9.0));
+        assert_eq!(span(&project, sound), (4.0, 9.0));
     }
 
     #[test]
