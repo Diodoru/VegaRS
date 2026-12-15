@@ -79,6 +79,8 @@ impl Store {
 pub struct StreamInfo {
     pub frame_rate: f64,
     pub still: bool,
+    /// Name of the GPU back-end decoding the stream, if any.
+    pub hardware: Option<&'static str>,
 }
 
 /// Where the playhead is in a media, as seen by its decoding thread.
@@ -132,6 +134,12 @@ impl FrameCache {
     /// Stream properties of `path`, once its decoding thread has opened it.
     pub fn info(&self, path: &Path) -> Option<StreamInfo> {
         lock(&self.workers).get(path).and_then(|worker| (*lock(&worker.info))?.ok())
+    }
+
+    /// Name of the GPU back-end decoding `path`, once known. `None` while it
+    /// is decoded in software.
+    pub fn hardware(&self, path: &Path) -> Option<&'static str> {
+        self.info(path)?.hardware
     }
 
     /// Whether `path` turned out to have no readable video.
@@ -223,7 +231,7 @@ fn decode_loop(
             waker();
         }
     };
-    let mut reader = match VideoReader::open(path) {
+    let mut reader = match VideoReader::open_accelerated(path) {
         Ok(reader) => reader,
         Err(_) => {
             *lock(info) = Some(Err(()));
@@ -231,7 +239,8 @@ fn decode_loop(
             return;
         }
     };
-    *lock(info) = Some(Ok(StreamInfo { frame_rate: reader.frame_rate(), still: reader.is_still() }));
+    let stream = StreamInfo { frame_rate: reader.frame_rate(), still: reader.is_still(), hardware: reader.hardware() };
+    *lock(info) = Some(Ok(stream));
     wake_ui();
 
     let key_path: Arc<Path> = Arc::from(path);
@@ -378,7 +387,11 @@ mod tests {
 
         let frame = wait_for(&cache, &path, secs(1.0), false, 25);
         assert_eq!((frame.width, frame.height), (320, 180));
-        assert_eq!(cache.info(&path), Some(StreamInfo { frame_rate: 25.0, still: false }));
+        let info = cache.info(&path).unwrap();
+        assert_eq!((info.frame_rate, info.still), (25.0, false));
+        // On the GPU the frames come down as NV12.
+        let layout = if info.hardware.is_some() { PixelLayout::Nv12 } else { PixelLayout::Yuv420p };
+        assert_eq!(frame.layout, layout);
         // The frames that follow are decoded ahead of the playhead.
         let key_path: Arc<Path> = Arc::from(path.as_path());
         let has = |index: i64| lock(&cache.shared.store).frames.contains_key(&(Arc::clone(&key_path), index));

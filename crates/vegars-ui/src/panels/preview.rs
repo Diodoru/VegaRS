@@ -47,7 +47,12 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
     let scale = ui.ctx().pixels_per_point();
     let pixels = (frame.width() * scale, frame.height() * scale);
     let reverse = editor.playback_rate() < 0.0;
-    let texture = renderer.and_then(|renderer| renderer.render(&editor.project, editor.playhead(now), reverse, pixels));
+    let mut decoders = Vec::new();
+    let texture = renderer.and_then(|renderer| {
+        let texture = renderer.render(&editor.project, editor.playhead(now), reverse, pixels);
+        decoders = renderer.decoders(&editor.project);
+        texture
+    });
     match texture {
         Some(texture) => {
             let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
@@ -62,7 +67,13 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
     painter.text(
         pos2(area.left() + 6.0, area.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
-        format!("{}×{} · {:.2} i/s", settings.width, settings.height, settings.frame_rate.as_f64()),
+        format!(
+            "{}×{} · {:.2} i/s{}",
+            settings.width,
+            settings.height,
+            settings.frame_rate.as_f64(),
+            if decoders.is_empty() { String::new() } else { format!(" · décodage GPU ({})", decoders.join(", ")) }
+        ),
         FontId::proportional(10.0),
         theme::TEXT_DIM,
     );
