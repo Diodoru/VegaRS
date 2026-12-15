@@ -16,6 +16,8 @@ pub enum MediaError {
     NoStreams(PathBuf),
     #[error("{0} contains no audio stream")]
     NoAudio(PathBuf),
+    #[error("{0} contains no video stream")]
+    NoVideo(PathBuf),
     #[error("audio output unavailable: {0}")]
     AudioOutput(String),
 }

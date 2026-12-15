@@ -56,6 +56,50 @@ fn ffmpeg_executable() -> Option<PathBuf> {
     from_dir.into_iter().chain(from_path).find(|candidate| candidate.is_file())
 }
 
+/// Run the `ffmpeg` executable to produce `name` in the temporary directory.
+fn run_ffmpeg(name: &str, arguments: &[&str]) -> Option<PathBuf> {
+    let path = temp_path(name);
+    let status = Command::new(ffmpeg_executable()?)
+        .args(["-loglevel", "error", "-y"])
+        .args(arguments)
+        .arg(&path)
+        .status()
+        .ok()?;
+    status.success().then_some(path)
+}
+
+/// A 64x48 still image filled with `color` (an FFmpeg colour name or `0xRRGGBB`).
+pub fn make_test_image(name: &str, color: &str) -> Option<PathBuf> {
+    let source = format!("color=c={color}:size=64x48");
+    run_ffmpeg(name, &["-f", "lavfi", "-i", &source, "-frames:v", "1"])
+}
+
+/// One second of 160x90 H.264 video filled with `color`, tagged BT.709.
+pub fn make_color_video(name: &str, color: &str) -> Option<PathBuf> {
+    let source = format!("color=c={color}:size=160x90:rate=25");
+    run_ffmpeg(
+        name,
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            &source,
+            "-t",
+            "1",
+            "-pix_fmt",
+            "yuv420p",
+            "-c:v",
+            "libx264",
+            "-vf",
+            "scale=out_color_matrix=bt709:out_range=tv",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+        ],
+    )
+}
+
 /// Encode a small H.264 + AAC test file (320x180, 25 fps, 48 kHz stereo
 /// 440 Hz tone) with the `ffmpeg` executable. `None` if it is not installed.
 pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {
