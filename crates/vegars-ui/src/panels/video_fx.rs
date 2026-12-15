@@ -9,7 +9,13 @@
 use std::hash::{Hash, Hasher};
 
 use egui::{Grid, RichText, Slider, Ui};
-use vegars_core::{Edit, EventContent, EventId, TrackKind, Transform2D, VideoFx};
+use std::time::Instant;
+
+use vegars_core::{
+    Edit, Event, EventContent, EventId, Interpolation, Time, TrackKind, Transform2D, TransformKey, VideoFx,
+};
+
+use crate::icons;
 
 use crate::editor::Editor;
 use crate::theme;
@@ -135,16 +141,126 @@ const PAN_CROP_CONTROLS: [PanCropControl; 5] = [
     },
 ];
 
-/// Pan/crop of the selected events: position, zoom and rotation of the picture.
-fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId, current: Transform2D) {
+/// Index of the keyframe at `local` (a time from the event start), within
+/// `tolerance`.
+pub fn key_at(keys: &[TransformKey], local: Time, tolerance: Time) -> Option<usize> {
+    keys.iter().position(|key| (key.time - local).ticks().abs() <= tolerance.ticks())
+}
+
+/// Time of the closest keyframe after `local` (`forward`) or before it.
+pub fn neighbour_key(keys: &[TransformKey], local: Time, tolerance: Time, forward: bool) -> Option<Time> {
+    if forward {
+        keys.iter().map(|key| key.time).find(|time| *time > local + tolerance)
+    } else {
+        keys.iter().rev().map(|key| key.time).find(|time| *time < local - tolerance)
+    }
+}
+
+/// Keyframe strip of an event: diamonds along its length and the cursor.
+/// Clicking or dragging in it moves the main cursor. Returns the strip.
+fn key_strip(ui: &mut Ui, editor: &mut Editor, event: &Event, local: Time, now: Instant) {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width().min(420.0), 22.0), egui::Sense::click_and_drag());
+    let length = event.length.as_secs_f64().max(1e-9);
+    let x_of =
+        |time: Time| rect.left() + 6.0 + (time.as_secs_f64() / length).clamp(0.0, 1.0) as f32 * (rect.width() - 12.0);
+    if let Some(pos) = response.interact_pointer_pos().filter(|_| response.clicked() || response.dragged()) {
+        let fraction = f64::from(((pos.x - rect.left() - 6.0) / (rect.width() - 12.0)).clamp(0.0, 1.0));
+        let target = editor.quantize(event.start + Time::from_secs_f64(length * fraction));
+        editor.seek(now, target);
+    }
+    let painter = ui.painter();
+    painter.rect_filled(rect, 3.0, theme::TIMELINE_BG);
+    painter.rect_stroke(rect, 3.0, egui::Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
+    let tolerance = Time::from_frames(1, editor.project.settings.frame_rate).scale(0.5);
+    for key in &event.transform_keys {
+        let current = (key.time - local).ticks().abs() <= tolerance.ticks();
+        let color = if current { theme::SNAP } else { theme::ENVELOPE };
+        icons::paint_diamond(painter, egui::pos2(x_of(key.time), rect.center().y), 5.0, color);
+    }
+    painter.vline(x_of(local), rect.y_range(), egui::Stroke::new(1.0, theme::CURSOR));
+}
+
+/// Pan/crop of the selected events: position, zoom and rotation of the
+/// picture, fixed or animated by keyframes. Keyframes belong to the first
+/// selected event and are edited at the main cursor.
+fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now: Instant) {
+    let first_id = event.id;
+    let playhead = editor.playhead(now).clamp(event.start, event.end());
+    let local = playhead - event.start;
+    let current = event.transform_at(playhead);
+    let keys = &event.transform_keys;
+    let tolerance = Time::from_frames(1, editor.project.settings.frame_rate).scale(0.5);
+    let here = key_at(keys, local, tolerance);
+    let interpolation = here.map_or(Interpolation::Linear, |index| keys[index].interpolation);
+    // A keyframe edited "here" keeps its exact time, so that it is replaced.
+    let key_time = here.map_or(local, |index| keys[index].time);
+    let key = |transform: Transform2D, interpolation: Interpolation| TransformKey {
+        time: key_time,
+        transform,
+        interpolation,
+    };
+
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Recadrage (Pan/Crop)").strong());
-        let reset = ui.add_enabled(!current.is_identity(), egui::Button::new("Réinitialiser").small());
-        if reset.clicked() {
-            editor.apply(Edit::SetEventTransform { ids: ids.to_vec(), transform: Transform2D::default() });
+        let changed = !current.is_identity() || !keys.is_empty();
+        if ui.add_enabled(changed, egui::Button::new("Réinitialiser").small()).clicked() {
+            let ids = ids.to_vec();
+            editor.apply_with("Réinitialiser le recadrage", move |project| {
+                for id in &ids {
+                    let event = project.event_mut(*id)?;
+                    event.transform = Transform2D::default();
+                    event.transform_keys.clear();
+                }
+                Ok(())
+            });
         }
     });
+
+    ui.label(RichText::new("Points clés (au curseur de la timeline)").color(theme::TEXT_DIM).small());
+    key_strip(ui, editor, event, local, now);
+    ui.horizontal(|ui| {
+        if ui.add_enabled(!keys.is_empty(), egui::Button::new("Précédent").small()).clicked() {
+            if let Some(time) = neighbour_key(keys, local, tolerance, false) {
+                editor.seek(now, event.start + time);
+            }
+        }
+        if ui
+            .add_enabled(here.is_none(), egui::Button::new("Ajouter").small())
+            .on_hover_text("Ajouter un point clé au curseur")
+            .clicked()
+        {
+            editor.apply(Edit::SetTransformKey { id: first_id, key: key(current, interpolation) });
+        }
+        if ui.add_enabled(here.is_some(), egui::Button::new("Supprimer").small()).clicked() {
+            if let Some(index) = here {
+                editor.apply(Edit::RemoveTransformKey { id: first_id, index });
+            }
+        }
+        if ui.add_enabled(!keys.is_empty(), egui::Button::new("Suivant").small()).clicked() {
+            if let Some(time) = neighbour_key(keys, local, tolerance, true) {
+                editor.seek(now, event.start + time);
+            }
+        }
+        if let Some(index) = here {
+            let mut chosen = keys[index].interpolation;
+            egui::ComboBox::from_id_salt("pan_crop_interpolation")
+                .selected_text(match chosen {
+                    Interpolation::Linear => "Linéaire",
+                    Interpolation::Smooth => "Douce",
+                })
+                .width(90.0)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut chosen, Interpolation::Linear, "Linéaire");
+                    ui.selectable_value(&mut chosen, Interpolation::Smooth, "Douce");
+                });
+            if chosen != keys[index].interpolation {
+                editor.apply(Edit::SetTransformKey { id: first_id, key: key(keys[index].transform, chosen) });
+            }
+        }
+    });
+
     let link_id = egui::Id::unique("pan_crop_link_scale");
     let mut linked = ui.data(|data| data.get_temp(link_id)).unwrap_or(true);
     if ui.checkbox(&mut linked, "Conserver les proportions (échelle X = Y)").changed() {
@@ -169,10 +285,14 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], first_id: EventId
                     // Proportions locked: both factors follow the one being dragged.
                     transform.scale = [value / 100.0; 2];
                 }
-                editor.apply_live(
-                    Edit::SetEventTransform { ids: ids.to_vec(), transform },
-                    gesture_key(control.label, first_id),
-                );
+                // An animated event is edited through its keyframes: changing
+                // a value sets one at the cursor.
+                let edit = if keys.is_empty() {
+                    Edit::SetEventTransform { ids: ids.to_vec(), transform }
+                } else {
+                    Edit::SetTransformKey { id: first_id, key: key(transform, interpolation) }
+                };
+                editor.apply_live(edit, gesture_key(control.label, first_id));
             }
             if response.drag_stopped() || response.lost_focus() {
                 editor.end_live();
@@ -199,7 +319,7 @@ fn gesture_key(control: &str, id: EventId) -> u64 {
     hasher.finish()
 }
 
-pub fn show(ui: &mut Ui, editor: &mut Editor) {
+pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     let ids = selected_video_events(editor);
     let Some(first) = ids.first().and_then(|id| editor.project.event(*id)).cloned() else {
         ui.weak("Sélectionnez un clip vidéo, un média généré ou un événement de réglage.");
@@ -231,7 +351,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor) {
 
         generated_properties(ui, editor, first.id, &first.content);
         if first.content != EventContent::Adjustment {
-            pan_crop(ui, editor, &ids, first.id, first.transform);
+            pan_crop(ui, editor, &ids, &first, now);
         }
 
         ui.separator();
@@ -348,6 +468,24 @@ mod tests {
         }
         assert_eq!(transform, Transform2D { position: [1.0, 1.0], scale: [5.0, 5.0], rotation: 180.0 });
         assert_eq!(transform, transform.clamped());
+    }
+
+    #[test]
+    fn keyframes_are_found_at_the_cursor_and_around_it() {
+        let key = |secs: i64| TransformKey {
+            time: Time::from_secs(secs),
+            transform: Transform2D::default(),
+            interpolation: Interpolation::Linear,
+        };
+        let keys = [key(1), key(4), key(9)];
+        let tolerance = Time::from_millis(20);
+
+        assert_eq!(key_at(&keys, Time::from_millis(4010), tolerance), Some(1));
+        assert_eq!(key_at(&keys, Time::from_millis(4500), tolerance), None);
+        assert_eq!(neighbour_key(&keys, Time::from_secs(4), tolerance, true), Some(Time::from_secs(9)));
+        assert_eq!(neighbour_key(&keys, Time::from_secs(4), tolerance, false), Some(Time::from_secs(1)));
+        assert_eq!(neighbour_key(&keys, Time::from_secs(9), tolerance, true), None);
+        assert_eq!(neighbour_key(&keys, Time::ZERO, tolerance, false), None);
     }
 
     #[test]
