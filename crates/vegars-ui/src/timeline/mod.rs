@@ -199,6 +199,7 @@ impl TimelinePanel {
             hover,
             envelopes: editor.show_envelopes,
             peaks_for: &|event| editor.peaks_for(event),
+            thumbnail_for: &|event, source| editor.event_thumbnail(ui.ctx(), event, source),
         };
         events::paint_events(painter, layout, view, project, display);
         if let Some(marquee) = self.interaction.marquee.filter(|rect| rect.is_positive()) {
