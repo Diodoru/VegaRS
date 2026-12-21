@@ -98,7 +98,7 @@ impl Project {
         path: impl Into<PathBuf>,
         duration: Time,
         video: Option<VideoStreamInfo>,
-        audio: Option<AudioStreamInfo>,
+        audio: impl IntoIterator<Item = AudioStreamInfo>,
     ) -> MediaId {
         let path = path.into();
         let id = MediaId(self.alloc_id());
@@ -106,6 +106,7 @@ impl Project {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let audio = audio.into_iter().collect();
         self.media.push(Arc::new(MediaSource { id, path, name, duration, video, audio }));
         id
     }

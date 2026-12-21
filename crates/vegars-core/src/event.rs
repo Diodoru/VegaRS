@@ -6,6 +6,7 @@ use crate::envelope::{self, EnvelopePoint};
 use crate::fade::Fade;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, GroupId, MediaId};
+use crate::media::AudioSource;
 use crate::time::Time;
 use crate::transform::{self, Transform2D, TransformKey};
 
@@ -115,6 +116,10 @@ pub struct Event {
     pub id: EventId,
     pub name: String,
     pub media: Option<MediaId>,
+    /// Which audio stream of the media an audio event plays (see
+    /// [`AudioSource::stream`]); `None` for the main one.
+    #[serde(default)]
+    pub audio_stream: Option<usize>,
     /// Timeline position of the event start.
     pub start: Time,
     /// Timeline duration (always > 0).
@@ -164,6 +169,7 @@ impl Event {
             id,
             name: spec.name,
             media: spec.media,
+            audio_stream: None,
             start: spec.start,
             length: spec.length,
             source_offset: spec.source_offset,
@@ -180,6 +186,11 @@ impl Event {
             transform: Transform2D::default(),
             transform_keys: Vec::new(),
         }
+    }
+
+    /// The sound of the event, when it has a media.
+    pub fn audio_source(&self) -> Option<AudioSource> {
+        self.media.map(|media| AudioSource { media, stream: self.audio_stream })
     }
 
     /// Exclusive end position on the timeline.

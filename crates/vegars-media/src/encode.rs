@@ -273,7 +273,7 @@ mod tests {
         let info = probe::probe(&path).unwrap();
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height, video.frame_rate), (320, 180, FrameRate::FPS_25));
-        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }));
+        assert_eq!(info.audio, vec![AudioStreamInfo { sample_rate: 48_000, channels: 2, index: 1, title: None }]);
         assert!((info.duration.as_secs_f64() - 2.0).abs() < 0.1, "duration {:?}", info.duration);
 
         let mut reader = VideoReader::open(&path).unwrap();

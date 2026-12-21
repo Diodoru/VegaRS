@@ -169,8 +169,8 @@ fn import_file(shared: &Shared, path: &Path) {
             return;
         }
     };
-    let pcm = info.audio.map(|_| Arc::new(PcmStore::new()));
-    let peaks = info.audio.map(|_| Arc::new(RwLock::new(Peaks::new())));
+    let pcm = info.main_audio.map(|_| Arc::new(PcmStore::new()));
+    let peaks = info.main_audio.map(|_| Arc::new(RwLock::new(Peaks::new())));
     let asset = Arc::new(MediaAsset { path: path.to_owned(), info, pcm: pcm.clone(), peaks: peaks.clone() });
     lock(&shared.assets).insert(path.to_owned(), Arc::clone(&asset));
     shared.send(LibraryEvent::Probed(asset));

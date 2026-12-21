@@ -74,6 +74,22 @@ pub fn make_test_image(name: &str, color: &str) -> Option<PathBuf> {
     run_ffmpeg(name, &["-f", "lavfi", "-i", &source, "-frames:v", "1"])
 }
 
+/// Two seconds of video with three sounds, as OBS records them: 440 Hz
+/// titled "Jeu", 880 Hz mono at 44.1 kHz titled "Micro" and 220 Hz untitled.
+pub fn make_multitrack_video(name: &str) -> Option<PathBuf> {
+    let tone = |frequency: u32, rate: u32| format!("sine=frequency={frequency}:sample_rate={rate}:duration=2");
+    let (game, voice, music) = (tone(440, 48_000), tone(880, 44_100), tone(220, 48_000));
+    let inputs = ["testsrc=size=160x90:rate=25:duration=2", &game, &voice, &music];
+    let mut arguments: Vec<&str> = inputs.iter().flat_map(|input| ["-f", "lavfi", "-i", input]).collect();
+    arguments.extend(["-map", "0", "-map", "1", "-map", "2", "-map", "3"]);
+    arguments.extend(["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "aac"]);
+    arguments.extend(["-ac:a:0", "2", "-ac:a:1", "1", "-ac:a:2", "2"]);
+    // MP4 and MOV keep the name of a stream in its handler.
+    arguments.extend(["-metadata:s:a:0", "title=Jeu", "-metadata:s:a:0", "handler_name=Jeu"]);
+    arguments.extend(["-metadata:s:a:1", "title=Micro", "-metadata:s:a:1", "handler_name=Micro"]);
+    run_ffmpeg(name, &arguments)
+}
+
 /// One second of 160x90 H.264 video filled with `color`, tagged BT.709.
 pub fn make_color_video(name: &str, color: &str) -> Option<PathBuf> {
     let source = format!("color=c={color}:size=160x90:rate=25");

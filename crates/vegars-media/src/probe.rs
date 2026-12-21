@@ -12,11 +12,26 @@ use crate::error::MediaError;
 use crate::video::is_image_path;
 
 /// What a media file contains.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaInfo {
     pub duration: Time,
     pub video: Option<VideoStreamInfo>,
-    pub audio: Option<AudioStreamInfo>,
+    /// Every audio stream that can be decoded, in file order.
+    pub audio: Vec<AudioStreamInfo>,
+    /// Index of the main audio stream: the one a player would pick.
+    pub main_audio: Option<usize>,
+}
+
+/// The name of an audio stream worth showing, from its metadata. MP4 files
+/// name streams in their "handler", which most software fills with its own
+/// name rather than the stream's.
+fn stream_title(title: Option<&str>, handler: Option<&str>) -> Option<String> {
+    let meaningful = |name: &&str| {
+        let lower = name.to_lowercase();
+        !name.is_empty() && !lower.contains("handler") && !lower.contains("core media")
+    };
+    let title = title.map(str::trim).filter(|title| !title.is_empty());
+    title.or(handler.map(str::trim).filter(meaningful)).map(str::to_owned)
 }
 
 /// Initialise FFmpeg once per process.
@@ -36,7 +51,8 @@ fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
     Time::from_ticks((ticks / i128::from(time_base_den.max(1))) as i64)
 }
 
-/// Read the duration and the properties of the main video and audio streams.
+/// Read the duration and the properties of the main video stream and of
+/// every audio stream.
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     init();
     let on_error = MediaError::ffmpeg(path);
@@ -60,14 +76,27 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             })
         });
 
-    let audio_stream = input.streams().best(Type::Audio);
-    let audio = audio_stream.as_ref().and_then(|stream| {
-        let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
-        let audio = decoder.decoder().audio().ok()?;
-        (audio.rate() > 0).then(|| AudioStreamInfo { sample_rate: audio.rate(), channels: audio.channels() })
-    });
+    let audio: Vec<AudioStreamInfo> = input
+        .streams()
+        .filter(|stream| stream.parameters().medium() == Type::Audio)
+        .filter_map(|stream| {
+            let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
+            let audio = decoder.decoder().audio().ok()?;
+            let metadata = stream.metadata();
+            (audio.rate() > 0).then(|| AudioStreamInfo {
+                sample_rate: audio.rate(),
+                channels: audio.channels(),
+                index: stream.index(),
+                title: stream_title(metadata.get("title"), metadata.get("handler_name")),
+            })
+        })
+        .collect();
+    let best = input.streams().best(Type::Audio).map(|stream| stream.index());
+    let main_audio = best
+        .filter(|best| audio.iter().any(|stream| stream.index == *best))
+        .or(audio.first().map(|stream| stream.index));
 
-    if video.is_none() && audio.is_none() {
+    if video.is_none() && audio.is_empty() {
         return Err(MediaError::NoStreams(path.to_owned()));
     }
 
@@ -90,9 +119,9 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     if is_image_path(path) {
         // A still image is a one-frame video to FFmpeg: it lasts as long as
         // the event showing it.
-        return Ok(MediaInfo { duration: Time::ZERO, video, audio: None });
+        return Ok(MediaInfo { duration: Time::ZERO, video, audio: Vec::new(), main_audio: None });
     }
-    Ok(MediaInfo { duration, video, audio })
+    Ok(MediaInfo { duration, video, audio, main_audio })
 }
 
 #[cfg(test)]
@@ -116,8 +145,8 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
 
         let info = info.unwrap();
-        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 44_100, channels: 2 }));
-        assert_eq!(info.video, None);
+        assert_eq!(info.audio, vec![AudioStreamInfo { sample_rate: 44_100, channels: 2, index: 0, title: None }]);
+        assert_eq!((info.video, info.main_audio), (None, Some(0)));
         assert_eq!(info.duration, Time::from_millis(1500));
     }
 
@@ -134,9 +163,43 @@ mod tests {
         let info = info.unwrap();
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height, video.frame_rate), (320, 180, FrameRate::FPS_25));
-        assert_eq!(info.audio, Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }));
+        // "SoundHandler", what FFmpeg calls every MP4 sound, is not a title.
+        assert_eq!(info.audio, vec![AudioStreamInfo { sample_rate: 48_000, channels: 2, index: 1, title: None }]);
+        assert_eq!(info.main_audio, Some(1));
         let seconds = info.duration.as_secs_f64();
         assert!((seconds - 2.0).abs() < 0.1, "duration was {seconds}");
+    }
+
+    #[test]
+    fn every_audio_stream_is_listed_with_its_name() {
+        for name in ["obs.mkv", "obs.mp4", "obs.mov"] {
+            let Some(path) = testutil::make_multitrack_video(name) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let info = probe(&path);
+            std::fs::remove_file(&path).unwrap();
+
+            let streams: Vec<(usize, u32, u16, Option<String>)> =
+                info.unwrap().audio.into_iter().map(|s| (s.index, s.sample_rate, s.channels, s.title)).collect();
+            let expected = [
+                (1, 48_000, 2, Some("Jeu".to_owned())),
+                (2, 44_100, 1, Some("Micro".to_owned())),
+                (3, 48_000, 2, None),
+            ];
+            assert_eq!(streams, expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn software_names_are_not_stream_titles() {
+        let title = |title, handler| stream_title(title, handler);
+        assert_eq!(title(Some("Micro"), Some("SoundHandler")), Some("Micro".to_owned()));
+        assert_eq!(title(None, Some(" Discord ")), Some("Discord".to_owned()));
+        for generic in ["SoundHandler", "OBS Audio Handler", "Core Media Audio", "GPAC ISO Audio Handler", "", "  "] {
+            assert_eq!(title(None, Some(generic)), None, "{generic}");
+        }
+        assert_eq!(title(Some("  "), None), None);
     }
 
     #[test]
@@ -152,7 +215,7 @@ mod tests {
         let info = info.unwrap();
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height), (64, 48));
-        assert_eq!((info.duration, info.audio), (Time::ZERO, None));
+        assert_eq!((info.duration, info.audio, info.main_audio), (Time::ZERO, vec![], None));
     }
 
     #[test]

@@ -13,7 +13,8 @@ use crate::project::Project;
 pub const PROJECT_EXTENSION: &str = "vrs";
 
 const FORMAT: &str = "vegars-project";
-const VERSION: u32 = 1;
+/// Version 2 lists every audio stream of a media, where version 1 had one at most.
+const VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
@@ -84,7 +85,7 @@ mod tests {
     use super::*;
     use crate::envelope::{EnvelopeKind, EnvelopePoint};
     use crate::fade::FadeCurve;
-    use crate::media::{AudioStreamInfo, VideoStreamInfo};
+    use crate::media::{AudioSource, AudioStreamInfo, VideoStreamInfo};
     use crate::ops;
     use crate::project::testutil::*;
     use crate::time::FrameRate;
@@ -97,12 +98,17 @@ mod tests {
             "C:/footage/take 01.mp4",
             secs(60.0),
             Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::NTSC_29_97 }),
-            Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }),
+            [
+                AudioStreamInfo { sample_rate: 48_000, channels: 2, index: 1, title: Some("Jeu".into()) },
+                AudioStreamInfo { sample_rate: 44_100, channels: 1, index: 2, title: None },
+            ],
         );
         let v = add(&mut project, video, 0.0, 10.0);
         let a = add(&mut project, audio, 0.0, 10.0);
         add(&mut project, video, 8.0, 10.0);
         project.event_mut(v).unwrap().media = Some(media);
+        project.event_mut(a).unwrap().media = Some(media);
+        project.event_mut(a).unwrap().audio_stream = Some(2);
         project.event_mut(v).unwrap().fade_out.curve = FadeCurve::Smooth;
         ops::group_events(&mut project, &[v, a]).unwrap();
         ops::stretch_event_end(&mut project, a, secs(7.5)).unwrap();
@@ -122,6 +128,26 @@ mod tests {
         let project = rich_project();
         let json = to_json(&project).unwrap();
         assert_eq!(from_json(&json).unwrap(), project);
+    }
+
+    #[test]
+    fn projects_of_version_1_still_load() {
+        // Written by VegaRS before media could have several audio streams.
+        let project = from_json(include_str!("../tests/fixtures/version-1.vrs")).unwrap();
+
+        let media = &project.media[0];
+        assert_eq!(media.audio, vec![AudioStreamInfo { sample_rate: 48_000, channels: 2, ..Default::default() }]);
+        // Its sound keeps playing the main stream of the file.
+        let sound = &project.tracks[1].events[0];
+        assert_eq!(sound.audio_source(), Some(AudioSource::main(media.id)));
+        assert_eq!(project.all_events().count(), 3);
+
+        // Media that had no sound were written with a null.
+        let json = include_str!("../tests/fixtures/version-1.vrs");
+        let from = json.find("\"audio\": {").unwrap();
+        let to = from + json[from..].find('}').unwrap() + 1;
+        let silent = format!("{}\"audio\": null{}", &json[..from], &json[to..]);
+        assert!(from_json(&silent).unwrap().media[0].audio.is_empty());
     }
 
     #[test]
