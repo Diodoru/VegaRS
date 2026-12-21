@@ -607,9 +607,11 @@ fn pan_crop(transform: &Transform2D, content_aspect: f32, frame_aspect: f32) -> 
 }
 
 /// A headless device for offline rendering and tests; `None` without a
-/// usable graphics adapter.
+/// usable graphics adapter. `wgpu`'s own environment variables apply:
+/// `WGPU_BACKEND=vulkan` picks a back-end, and one the platform does not have
+/// stands for a machine without a graphics card.
 pub fn headless_device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
     let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())).ok()?;
     pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).ok()
 }
