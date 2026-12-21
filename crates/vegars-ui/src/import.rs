@@ -35,7 +35,7 @@ const STILL_LENGTH: Time = Time::from_secs(5);
 pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> MediaId {
     match project.media.iter().find(|media| media.path == path) {
         Some(media) => media.id,
-        None => project.add_media(path, info.duration, info.video, info.audio),
+        None => project.add_media(path, info.duration, info.video, info.audio.iter().cloned()),
     }
 }
 
@@ -72,7 +72,7 @@ pub fn place_media(
         EventSpec { name, media: Some(media), start: placement.at.max(Time::ZERO), length, source_offset: Time::ZERO };
 
     let mut created = Vec::new();
-    let kinds = [(TrackKind::Video, info.video.is_some()), (TrackKind::Audio, info.audio.is_some())];
+    let kinds = [(TrackKind::Video, info.video.is_some()), (TrackKind::Audio, !info.audio.is_empty())];
     for (kind, _) in kinds.into_iter().filter(|(_, present)| *present) {
         let track = target_track(project, kind, placement.track_index);
         created.push(ops::insert_event(project, track, spec.clone())?);
@@ -93,7 +93,11 @@ mod tests {
         MediaInfo {
             duration: Time::from_secs(12),
             video: video.then_some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 }),
-            audio: audio.then_some(AudioStreamInfo { sample_rate: 48_000, channels: 2 }),
+            audio: audio
+                .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, index: usize::from(video), title: None })
+                .into_iter()
+                .collect(),
+            main_audio: audio.then_some(usize::from(video)),
         }
     }
 

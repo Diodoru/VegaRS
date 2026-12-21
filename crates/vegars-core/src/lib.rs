@@ -30,7 +30,7 @@ pub use fx::VideoFx;
 pub use history::{Command, Edit, EditCommand, FnCommand, History};
 pub use ids::{EventId, GroupId, MarkerId, MediaId, RegionId, TrackId};
 pub use marker::{Marker, Region};
-pub use media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
+pub use media::{AudioSource, AudioStreamInfo, MediaSource, VideoStreamInfo};
 pub use persist::PersistError;
 pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};

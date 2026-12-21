@@ -46,11 +46,18 @@ pub fn media_kind(media: &MediaSource) -> EntryKind {
 /// One-line description of a media: duration and streams.
 pub fn describe(media: &MediaSource, project: &Project) -> String {
     let duration = media.duration.to_timecode(project.settings.frame_rate);
-    match (media_kind(media), media.video, media.audio) {
+    let sound = match media.audio.as_slice() {
+        [] => String::new(),
+        [_] => " + audio".to_owned(),
+        streams => format!(" + {} pistes audio", streams.len()),
+    };
+    match (media_kind(media), media.video, media.audio.as_slice()) {
         (EntryKind::Image, Some(video), _) => format!("image {}×{}", video.width, video.height),
-        (_, Some(video), Some(_)) => format!("{duration}   vidéo {}×{} + audio", video.width, video.height),
-        (_, Some(video), None) => format!("{duration}   vidéo {}×{}", video.width, video.height),
-        (_, None, Some(audio)) => format!("{duration}   audio {} Hz", audio.sample_rate),
+        (_, Some(video), _) => format!("{duration}   vidéo {}×{}{sound}", video.width, video.height),
+        (_, None, [audio]) => format!("{duration}   audio {} Hz", audio.sample_rate),
+        (_, None, [audio, rest @ ..]) => {
+            format!("{duration}   {} pistes audio {} Hz", rest.len() + 1, audio.sample_rate)
+        }
         _ => duration,
     }
 }
@@ -177,14 +184,17 @@ mod tests {
         let mut project = Project::new("test");
         project.settings.frame_rate = FrameRate::FPS_25;
         let video = Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
-        let audio = Some(AudioStreamInfo { sample_rate: 48_000, channels: 2 });
-        let clip = project.add_media("clip.mp4", Time::from_secs(12), video, audio);
+        let stream = |index| AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: None };
+        let audio = Some(stream(1));
+        let clip = project.add_media("clip.mp4", Time::from_secs(12), video, audio.clone());
+        let recording = project.add_media("obs.mkv", Time::from_secs(12), video, [stream(1), stream(2), stream(3)]);
         let sound = project.add_media("voix.wav", Time::from_secs(3), None, audio);
         let photo = project.add_media("photo.png", Time::ZERO, video, None);
         let get = |id| project.media(id).unwrap();
 
         assert_eq!(media_kind(get(clip)), EntryKind::Video);
         assert_eq!(describe(get(clip), &project), "00:00:12:00   vidéo 1920×1080 + audio");
+        assert_eq!(describe(get(recording), &project), "00:00:12:00   vidéo 1920×1080 + 3 pistes audio");
         assert_eq!(media_kind(get(sound)), EntryKind::Audio);
         assert_eq!(describe(get(sound), &project), "00:00:03:00   audio 48000 Hz");
         assert_eq!(media_kind(get(photo)), EntryKind::Image);

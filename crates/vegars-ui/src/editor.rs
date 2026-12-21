@@ -400,7 +400,7 @@ impl Editor {
                     self.pending_imports = others;
                     let requests: Vec<(PathBuf, Option<Placement>)> = mine;
                     for (path, placement) in requests {
-                        let info = asset.info;
+                        let info = asset.info.clone();
                         match placement {
                             Some(placement) => {
                                 self.apply_with("Insérer un média", move |project| {
