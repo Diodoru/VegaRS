@@ -8,6 +8,7 @@ use vegars_core::Time;
 
 use crate::editor::Editor;
 use crate::transport::Direction;
+use crate::trimmer::Trimmer;
 
 /// File commands. They need native dialogs, so the application runs them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -36,6 +37,11 @@ pub enum Action {
     ToggleSnapping,
     ToggleEnvelopes,
     ToggleLoop,
+    /// `I` / `O`: start or end the time selection at the cursor.
+    MarkIn,
+    MarkOut,
+    /// `A`: place what is selected in the Trimmer at the cursor.
+    InsertFromTrimmer,
     Split,
     /// `Alt+[`: trim the start of the selected events to the cursor.
     TrimStart,
@@ -60,9 +66,10 @@ pub enum Action {
     Zoom(f64),
 }
 
-/// Read this frame's shortcuts and run them. Does nothing while a text
-/// field has the keyboard. File commands are returned to the caller.
-pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<FileAction> {
+/// Read this frame's shortcuts and run them, in the Trimmer when they are for
+/// it. Does nothing while a text field has the keyboard. File commands are
+/// returned to the caller.
+pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, now: Instant) -> Vec<FileAction> {
     if ctx.egui_wants_keyboard_input() || editor.choosing_shortcut {
         return Vec::new();
     }
@@ -76,6 +83,7 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<Fil
     for action in actions {
         match action {
             Action::File(file_action) => file_actions.push(file_action),
+            other if trimmer.run(editor, other, now) => {}
             other => run(editor, other, now),
         }
     }
@@ -124,6 +132,10 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::ToggleSnapping => editor.toggle_snapping(),
         Action::ToggleEnvelopes => editor.toggle_envelopes(),
         Action::ToggleLoop => editor.toggle_loop(),
+        Action::MarkIn => editor.mark_in(now),
+        Action::MarkOut => editor.mark_out(now),
+        // Run by the Trimmer.
+        Action::InsertFromTrimmer => {}
         Action::Split => editor.split(now),
         Action::TrimStart => editor.trim_to_cursor(now, true),
         Action::TrimEnd => editor.trim_to_cursor(now, false),
@@ -165,7 +177,7 @@ mod tests {
             if typing {
                 ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("field"))).request_focus();
             }
-            handle(ui.ctx(), editor, Instant::now());
+            handle(ui.ctx(), editor, &mut Trimmer::default(), Instant::now());
         });
         output.drop_without_applying_deltas();
         text

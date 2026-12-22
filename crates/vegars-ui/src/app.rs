@@ -16,7 +16,7 @@ use crate::cleanup::CleanupDialog;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
-use crate::import::{MediaDrag, Placement};
+use crate::import::{MediaDrag, Part, Placement};
 use crate::logs;
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
@@ -513,6 +513,26 @@ impl VegarsApp {
         });
     }
 
+    /// Open in the Trimmer what was asked for, and bring its tab to the front.
+    fn update_trimmer(&mut self, now: Instant) {
+        let trimmer = &mut self.panels.trimmer;
+        trimmer.update(&mut self.editor, now);
+        if !trimmer.take_focus() {
+            return;
+        }
+        if let Some(tab) = self.dock.find_tab(&Tab::Trimmer) {
+            // The tab was just found: it exists.
+            self.dock.set_active_tab(tab).ok();
+        }
+        // It plays through a sound output of its own, opened when first needed.
+        if !std::mem::replace(&mut trimmer.has_output, true) {
+            match AudioClock::new() {
+                Ok(clock) => trimmer.editor.set_clock(Box::new(clock)),
+                Err(error) => tracing::warn!(%error, "no sound in the trimmer"),
+            }
+        }
+    }
+
     /// Files dropped on the window from the system: a project file is
     /// opened, media files are imported and placed at the cursor.
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
@@ -529,9 +549,12 @@ impl VegarsApp {
 
     /// Name of the media file being dragged, next to the pointer.
     fn paint_drag_ghost(ctx: &egui::Context) {
-        let Some(drag) = egui::DragAndDrop::payload::<MediaDrag>(ctx) else { return };
+        let whole = egui::DragAndDrop::payload::<MediaDrag>(ctx).map(|drag| drag.0.clone());
+        let Some(path) = whole.or_else(|| egui::DragAndDrop::payload::<Part>(ctx).map(|part| part.path.clone())) else {
+            return;
+        };
         let Some(pos) = ctx.input(|input| input.pointer.latest_pos()) else { return };
-        let name = drag.0.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+        let name = path.file_name().map_or_else(String::new, |name| name.to_string_lossy().into_owned());
         let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("media_drag_ghost"));
         let painter = ctx.layer_painter(layer);
         let galley = painter.layout_no_wrap(name, egui::FontId::proportional(12.0), egui::Color32::WHITE);
@@ -598,11 +621,12 @@ impl eframe::App for VegarsApp {
         self.editor.poll_media();
         self.editor.sync_proxies();
         self.editor.tick(now);
+        self.update_trimmer(now);
         if !self.recovery.is_open() {
             if !self.editor.choosing_shortcut && project_dialog::shortcut_pressed(&ctx) {
                 self.properties.show_window(&self.editor);
             }
-            for action in shortcuts::handle(&ctx, &mut self.editor, now) {
+            for action in shortcuts::handle(&ctx, &mut self.editor, &mut self.panels.trimmer, now) {
                 self.file_action(action);
             }
             self.handle_dropped_files(&ctx);
@@ -643,7 +667,7 @@ impl eframe::App for VegarsApp {
         }
         self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
-        if self.editor.is_playing() {
+        if self.editor.is_playing() || self.panels.trimmer.editor.is_playing() {
             // The playhead and timecode are derived from the clock every frame.
             ctx.request_repaint();
         }

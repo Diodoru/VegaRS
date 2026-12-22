@@ -283,6 +283,8 @@ impl ExplorerState {
 pub enum ExplorerAction {
     /// Double-click on a media file: import it and place it at the cursor.
     Import(PathBuf),
+    /// Look at a media file in the Trimmer.
+    Trim(PathBuf),
     /// Double-click on a `.vrs` file: open that project.
     OpenProject(PathBuf),
 }
@@ -481,6 +483,12 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> 
                             action = Some(ExplorerAction::Import(entry.path.clone()));
                         }
                         import::drag_source(&response, &entry.path);
+                        response.context_menu(|ui| {
+                            if ui.button("Ouvrir dans le Trimmer").clicked() {
+                                action = Some(ExplorerAction::Trim(entry.path.clone()));
+                                ui.close();
+                            }
+                        });
                     }
                     _ => {}
                 }

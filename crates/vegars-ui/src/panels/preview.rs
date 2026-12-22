@@ -7,6 +7,7 @@ use std::time::Instant;
 
 use egui::{pos2, vec2, Align, Align2, Color32, FontId, Rect, RichText, Ui, UiBuilder};
 use vegars_core::Time;
+use vegars_media::ProxyLibrary;
 
 use crate::editor::Editor;
 use crate::icons::{self, icon_button, icon_toggle, Icon};
@@ -27,14 +28,23 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
     );
     let monitor_area = Rect::from_min_max(available.min, pos2(available.right(), controls.top()));
 
-    paint_monitor(ui, editor, monitor_area, now, renderer);
+    paint_monitor(ui, editor, editor.active_proxies(), monitor_area, now, renderer);
     ui.scope_builder(
         UiBuilder::new().max_rect(controls.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(Align::Center)),
         |ui| transport_controls(ui, editor, now),
     );
 }
 
-fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: Option<&mut PreviewRenderer>) {
+/// The picture of the project of `editor` at its playhead. Videos are read
+/// from their proxy when `proxies` has it.
+pub fn paint_monitor(
+    ui: &Ui,
+    editor: &Editor,
+    proxies: Option<&ProxyLibrary>,
+    area: Rect,
+    now: Instant,
+    renderer: Option<&mut PreviewRenderer>,
+) {
     let painter = ui.painter().with_clip_rect(area);
     painter.rect_filled(area, 0.0, theme::TIMELINE_BG);
     let settings = editor.project.settings;
@@ -50,7 +60,7 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
     let reverse = editor.playback_rate() < 0.0;
     let mut decoders = Vec::new();
     let texture = renderer.and_then(|renderer| {
-        let texture = renderer.render(&editor.project, editor.active_proxies(), editor.playhead(now), reverse, pixels);
+        let texture = renderer.render(&editor.project, proxies, editor.playhead(now), reverse, pixels);
         decoders = renderer.decoders(&editor.project);
         texture
     });
