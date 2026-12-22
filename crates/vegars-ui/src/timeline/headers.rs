@@ -6,6 +6,7 @@ use vegars_core::{Edit, Track, TrackId, TrackKind};
 
 use super::layout::Layout;
 use super::pan;
+use super::track_envelope;
 use crate::editor::Editor;
 use crate::icons::{icon_button, Icon};
 use crate::theme;
@@ -127,6 +128,7 @@ fn header_menu(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut Head
             }
         });
     });
+    track_envelope::menu(ui, editor, track.id);
     ui.separator();
     if ui.button("Supprimer la piste").clicked() {
         editor.remove_track(track.id);

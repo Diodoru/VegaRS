@@ -19,7 +19,10 @@ pub use edit::{
     move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, set_preserve_pitch,
     slip_events, stretch_event_end, stretch_event_start, trim_end_to, trim_event_end, trim_event_start, trim_start_to,
 };
-pub use envelope::{offset_envelope, remove_envelope_point, reset_level, set_envelope_point, set_event_gain};
+pub use envelope::{
+    add_track_envelope, offset_envelope, offset_track_envelope, remove_envelope_point, remove_track_envelope,
+    remove_track_envelope_point, reset_level, set_envelope_point, set_event_gain, set_track_envelope_point,
+};
 pub use generated::{
     insert_generated, remove_transform_key, set_event_content, set_event_fx, set_event_transform, set_transform_key,
 };

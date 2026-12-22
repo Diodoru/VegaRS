@@ -4,6 +4,8 @@ use std::time::Instant;
 
 use egui::{pos2, Align2, FontId, Rect, Stroke, Ui};
 
+use vegars_core::{Edit, MasterLimiter};
+
 use crate::editor::Editor;
 use crate::theme;
 
@@ -67,7 +69,36 @@ pub struct MeterState {
     last_update: Option<Instant>,
 }
 
-pub fn show(ui: &mut Ui, state: &mut MeterState, editor: &Editor, now: Instant) {
+/// Kind of gesture, for merging the edits of a drag into one undo step.
+const GESTURE: u64 = 0x4D41_5354_4552_0000;
+
+/// The limiter of the master bus: on or off, and its ceiling.
+fn limiter(ui: &mut Ui, editor: &mut Editor) {
+    let before = editor.project.master;
+    let mut master = before;
+    ui.horizontal_wrapped(|ui| {
+        ui.checkbox(&mut master.limiter.enabled, "Limiteur")
+            .on_hover_text("Empêche le mixage de saturer, sans le déformer (lecture et rendu)");
+        let (low, high) = MasterLimiter::CEILINGS;
+        let ceiling = egui::DragValue::new(&mut master.limiter.ceiling_db)
+            .range(low..=high)
+            .speed(0.05)
+            .fixed_decimals(1)
+            .suffix(" dB");
+        let response = ui.add_enabled(master.limiter.enabled, ceiling).on_hover_text("Plafond (crête réelle)");
+        if response.drag_stopped() || response.lost_focus() {
+            editor.end_live();
+        }
+    });
+    if master.limiter.enabled != before.limiter.enabled {
+        editor.apply(Edit::SetMaster { master });
+    } else if master != before {
+        editor.apply_live(Edit::SetMaster { master }, GESTURE);
+    }
+}
+
+pub fn show(ui: &mut Ui, state: &mut MeterState, editor: &mut Editor, now: Instant) {
+    limiter(ui, editor);
     let dt = state.last_update.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32()).min(0.25);
     state.last_update = Some(now);
     let levels = editor.master_levels(now);

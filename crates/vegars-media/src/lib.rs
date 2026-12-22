@@ -11,6 +11,7 @@
 pub mod chunks;
 pub mod color;
 pub mod decode;
+pub mod dsp;
 pub mod encode;
 pub mod encoders;
 pub mod engine;
