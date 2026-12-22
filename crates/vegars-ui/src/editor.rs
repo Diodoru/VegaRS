@@ -19,6 +19,7 @@ use crate::demo;
 use crate::import::{self, Placement};
 use crate::placeholder;
 use crate::relink::Relinks;
+use crate::shortcut_keys::Keymap;
 use crate::snap;
 use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
@@ -87,6 +88,10 @@ pub struct Editor {
     pub focus_fx: bool,
     /// Show the level envelopes on the events (`V`).
     pub show_envelopes: bool,
+    /// The keyboard shortcuts in use.
+    pub keymap: Keymap,
+    /// The next keys are for the shortcuts window: they run nothing.
+    pub choosing_shortcut: bool,
     /// The copied events (see [`crate::clipboard`]).
     pub clipboard: Option<Clipboard>,
     /// Text to put on the clipboard of the system, at the end of the frame.
@@ -132,6 +137,8 @@ impl Editor {
             loop_playback: false,
             focus_fx: false,
             show_envelopes: true,
+            keymap: Keymap::default(),
+            choosing_shortcut: false,
             clipboard: None,
             system_clipboard: None,
             attributes_requested: false,

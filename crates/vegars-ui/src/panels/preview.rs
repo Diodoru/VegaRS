@@ -11,6 +11,7 @@ use vegars_core::Time;
 use crate::editor::Editor;
 use crate::icons::{self, icon_button, icon_toggle, Icon};
 use crate::preview_gpu::PreviewRenderer;
+use crate::shortcuts::Action;
 use crate::theme;
 use crate::thumbs::fit_rect;
 use crate::transport::Direction;
@@ -82,31 +83,32 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
 
 fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     let size = icons::transport_size();
-    if icon_button(ui, Icon::ToStart, size).on_hover_text("Aller au début, Début").clicked() {
+    let keymap = editor.keymap.clone();
+    let hint = |text: &str, action: Action| keymap.hint(text, action);
+    if icon_button(ui, Icon::ToStart, size).on_hover_text(hint("Aller au début", Action::GoToStart)).clicked() {
         editor.seek(now, Time::ZERO);
     }
-    if icon_button(ui, Icon::Rewind, size).on_hover_text("Lecture arrière, J").clicked() {
+    if icon_button(ui, Icon::Rewind, size).on_hover_text(hint("Lecture arrière", Action::ShuttleReverse)).clicked() {
         editor.shuttle(now, Direction::Reverse);
     }
-    let (icon, hint) =
-        if editor.is_playing() { (Icon::Pause, "Pause, Entrée ou K") } else { (Icon::Play, "Lecture, Entrée") };
-    if icon_button(ui, icon, size).on_hover_text(hint).clicked() {
+    let (icon, text) = if editor.is_playing() { (Icon::Pause, "Pause") } else { (Icon::Play, "Lecture") };
+    if icon_button(ui, icon, size).on_hover_text(hint(text, Action::PlayStay)).clicked() {
         editor.toggle_play_stay(now);
     }
     let stop = ui.add_enabled_ui(editor.is_playing(), |ui| icon_button(ui, Icon::Stop, size)).inner;
-    if stop.on_hover_text("Arrêt et retour au curseur, Espace").clicked() {
+    if stop.on_hover_text(hint("Arrêt et retour au curseur", Action::PlayReturn)).clicked() {
         editor.toggle_play_return(now);
     }
-    if icon_button(ui, Icon::FastForward, size).on_hover_text("Lecture avant, L").clicked() {
+    if icon_button(ui, Icon::FastForward, size).on_hover_text(hint("Lecture avant", Action::ShuttleForward)).clicked() {
         editor.shuttle(now, Direction::Forward);
     }
-    if icon_button(ui, Icon::ToEnd, size).on_hover_text("Aller à la fin, Fin").clicked() {
+    if icon_button(ui, Icon::ToEnd, size).on_hover_text(hint("Aller à la fin", Action::GoToEnd)).clicked() {
         let end = editor.project.duration();
         editor.seek(now, end);
     }
 
     ui.separator();
-    let loop_hint = "Lecture en boucle sur la sélection temporelle, Q";
+    let loop_hint = hint("Lecture en boucle sur la sélection temporelle", Action::ToggleLoop);
     if icon_toggle(ui, Icon::Loop, size, editor.loop_playback).on_hover_text(loop_hint).clicked() {
         editor.toggle_loop();
     }
