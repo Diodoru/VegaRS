@@ -27,7 +27,7 @@ pub mod video;
 pub(crate) mod testutil;
 
 pub use color::ColorMatrix;
-pub use encode::{ExportSettings, Mp4Encoder, EXPORT_AUDIO_RATE};
+pub use encode::{ExportSettings, Mp4Encoder, Nv12Picture, EXPORT_AUDIO_RATE};
 pub use engine::AudioEngine;
 pub use error::MediaError;
 pub use frames::{FrameCache, FramePool};

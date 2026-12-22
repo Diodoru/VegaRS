@@ -10,7 +10,6 @@ use ffmpeg_next::util::color;
 use ffmpeg_next::{codec, encoder, frame, ChannelLayout, Dictionary, Packet, Rational};
 use vegars_core::FrameRate;
 
-use crate::color::{rgba_to_yuv420, ColorMatrix};
 use crate::error::MediaError;
 use crate::probe;
 
@@ -44,6 +43,28 @@ pub struct ExportSettings {
     pub audio_bitrate: usize,
     /// Sample rate of the sound in the file.
     pub audio_rate: u32,
+}
+
+/// A picture to encode, as graphics cards produce it and encoders take it:
+/// BT.709 in video range, 4:2:0, with both chroma channels in one plane.
+#[derive(Clone, Copy)]
+pub struct Nv12Picture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub luma: &'a [u8],
+    /// Cb and Cr, interleaved, at half size.
+    pub chroma: &'a [u8],
+    /// Bytes from a row to the next, in both planes.
+    pub stride: usize,
+}
+
+impl Nv12Picture<'_> {
+    /// Whether the planes hold a whole picture.
+    fn is_complete(&self) -> bool {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let needed = |rows: usize| rows.saturating_sub(1) * self.stride + width;
+        self.stride >= width && self.luma.len() >= needed(height) && self.chroma.len() >= needed(height / 2)
+    }
 }
 
 /// Writes the packets an encoder has ready to the output file.
@@ -114,7 +135,7 @@ impl Mp4Encoder {
         let mut video = codec::context::Context::new_with_codec(h264).encoder().video().map_err(&on_error)?;
         video.set_width(settings.width);
         video.set_height(settings.height);
-        video.set_format(Pixel::YUV420P);
+        video.set_format(Pixel::NV12);
         video.set_time_base(rate.invert());
         video.set_frame_rate(Some(rate));
         video.set_bit_rate(settings.video_bitrate);
@@ -189,22 +210,18 @@ impl Mp4Encoder {
         MediaError::ffmpeg(&self.path)
     }
 
-    /// Encode the next video frame, given as tightly packed opaque RGBA.
-    pub fn write_video(&mut self, rgba: &[u8]) -> Result<(), MediaError> {
+    /// Encode the next video frame.
+    pub fn write_video(&mut self, source: &Nv12Picture<'_>) -> Result<(), MediaError> {
         let (width, height) = (self.settings.width, self.settings.height);
-        let Some(planes) = rgba_to_yuv420(rgba, width, height, ColorMatrix::Bt709) else {
-            return Err(MediaError::Encoder(format!(
-                "a {width}x{height} frame needs {} bytes of RGBA",
-                width * height * 4
-            )));
-        };
-        let mut picture = frame::Video::new(Pixel::YUV420P, width, height);
-        for (plane, data) in planes.iter().enumerate() {
-            let row_bytes = if plane == 0 { width } else { width / 2 } as usize;
+        if (source.width, source.height) != (width, height) || !source.is_complete() {
+            return Err(MediaError::Encoder(format!("a {width}x{height} picture was expected")));
+        }
+        let mut picture = frame::Video::new(Pixel::NV12, width, height);
+        for (plane, data) in [source.luma, source.chroma].into_iter().enumerate() {
             let stride = picture.stride(plane);
-            let target = picture.data_mut(plane);
-            for (row, line) in data.chunks_exact(row_bytes).enumerate() {
-                target[row * stride..row * stride + row_bytes].copy_from_slice(line);
+            let rows = data.chunks(source.stride).take(if plane == 0 { height } else { height / 2 } as usize);
+            for (target, row) in picture.data_mut(plane).chunks_mut(stride).zip(rows) {
+                target[..width as usize].copy_from_slice(&row[..width as usize]);
             }
         }
         picture.set_pts(Some(self.video_frames));
@@ -301,9 +318,21 @@ mod tests {
     use vegars_core::{AudioStreamInfo, Time};
 
     use super::*;
+    use crate::color::{rgba_to_yuv420, ColorMatrix};
     use crate::decode::decode_audio;
     use crate::testutil;
     use crate::video::VideoReader;
+
+    /// The two planes of a picture filled with one colour.
+    fn flat([red, green, blue]: [u8; 3]) -> [Vec<u8>; 2] {
+        let rgba = [red, green, blue, 255].repeat(320 * 180);
+        let [luma, cb, cr] = rgba_to_yuv420(&rgba, 320, 180, ColorMatrix::Bt709).unwrap();
+        [luma, cb.into_iter().zip(cr).flat_map(|(cb, cr)| [cb, cr]).collect()]
+    }
+
+    fn picture([luma, chroma]: &[Vec<u8>; 2]) -> Nv12Picture<'_> {
+        Nv12Picture { width: 320, height: 180, luma, chroma, stride: 320 }
+    }
 
     fn settings() -> ExportSettings {
         ExportSettings {
@@ -321,10 +350,10 @@ mod tests {
         let path = testutil::temp_path("encoded.mp4");
         let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
         // Two seconds: orange picture, 440 Hz tone at half scale.
-        let frame: Vec<u8> = [230, 120, 20, 255].repeat(320 * 180);
+        let frame = flat([230, 120, 20]);
         let samples_per_frame = (EXPORT_AUDIO_RATE / 25) as usize;
         for index in 0..50 {
-            encoder.write_video(&frame).unwrap();
+            encoder.write_video(&picture(&frame)).unwrap();
             let audio: Vec<f32> = (0..samples_per_frame)
                 .flat_map(|sample| {
                     let time = (index * samples_per_frame + sample) as f32 / EXPORT_AUDIO_RATE as f32;
@@ -371,11 +400,11 @@ mod tests {
         let path = testutil::temp_path("cd-rate.mp4");
         let settings = ExportSettings { audio_rate: 44_100, ..settings() };
         let mut encoder = Mp4Encoder::create(&path, &settings).unwrap();
-        let frame: Vec<u8> = [0, 0, 0, 255].repeat(320 * 180);
+        let frame = flat([0; 3]);
         // Two seconds of 440 Hz, left channel only, in blocks of one frame.
         let tone = |n: usize| (n as f32 / EXPORT_AUDIO_RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5;
         for index in 0..50 {
-            encoder.write_video(&frame).unwrap();
+            encoder.write_video(&picture(&frame)).unwrap();
             let block: Vec<f32> = (index * 1920..(index + 1) * 1920).flat_map(|n| [tone(n), 0.0]).collect();
             encoder.write_audio(&block).unwrap();
         }
@@ -408,7 +437,11 @@ mod tests {
         assert!(matches!(Mp4Encoder::create(&path, &odd), Err(MediaError::Encoder(_))));
 
         let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
-        assert!(matches!(encoder.write_video(&[0; 16]), Err(MediaError::Encoder(_))));
+        let short = [vec![0; 16], vec![0; 16]];
+        assert!(matches!(encoder.write_video(&picture(&short)), Err(MediaError::Encoder(_))));
+        let black = flat([0; 3]);
+        let other_size = Nv12Picture { width: 160, ..picture(&black) };
+        assert!(matches!(encoder.write_video(&other_size), Err(MediaError::Encoder(_))));
         drop(encoder);
         std::fs::remove_file(&path).ok();
     }
