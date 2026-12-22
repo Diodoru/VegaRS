@@ -3,7 +3,8 @@
 //! Passes, all into 16-bit float targets holding premultiplied alpha:
 //!
 //! 1. **content** — one layer into the `layer` target: YUV to RGB
-//!    conversion (or picture, or solid colour), colour grading, pan/crop;
+//!    conversion (or picture, or solid colour), chroma key, mask, colour
+//!    grading, pan/crop;
 //! 2. **blur** — two separable Gaussian passes on the layer, when it has blur;
 //! 3. **add** — the layer added to the `track` target, weighted by its gain,
 //!    so that the two sides of a crossfade sum up; the sides of a
@@ -11,19 +12,23 @@
 //! 4. **track** — the track laid over the `accum` target with its opacity, or
 //!    **blend** when it has a blend mode;
 //! 5. **adjust** — for an adjustment event, `accum` graded (and blurred)
-//!    before the track above it is composited;
+//!    before the track above it is composited; **masked** shows the result
+//!    through its mask, if it has one;
 //! 6. **present** — `accum` over black into the 8-bit output texture, which
 //!    the UI displays directly;
 //! 7. **luma**, **chroma** — for exports, `accum` converted to the two planes
 //!    the video encoders take, read back by [`crate::readback`].
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use vegars_core::{BlendMode, MediaId, Time, Transform2D, TransitionKind, VideoFx};
+use vegars_core::keying::chroma;
+use vegars_core::{BlendMode, ChromaKey, Mask, MaskShape, MediaId, Time, Transform2D, TransitionKind, VideoFx};
 use vegars_media::color::range_scale;
 use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
+use crate::lut::Cube;
 use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
 use crate::text::{rasterize, TextSpec};
 
@@ -63,23 +68,56 @@ struct Params {
     grade: [f32; 4],
     misc: [f32; 4],
     extra: [f32; 4],
+    lift: [f32; 4],
+    gamma: [f32; 4],
+    gain: [f32; 4],
+    key: [f32; 4],
+    key_more: [f32; 4],
+    mask: [f32; 4],
+    mask_more: [f32; 4],
 }
 
 impl Params {
     /// A neutral grade: the colour passes through unchanged.
     fn new() -> Self {
-        Self { grade: [1.0, 0.0, 1.0, 0.0], ..Default::default() }
+        Self { grade: [1.0, 0.0, 1.0, 0.0], gamma: [1.0; 4], gain: [1.0; 4], ..Default::default() }
     }
 
     fn with_fx(mut self, fx: &VideoFx) -> Self {
         self.grade = [2.0_f32.powf(fx.exposure), fx.contrast, fx.saturation, fx.temperature];
         self.misc[0] = fx.tint;
+        self.lift[..3].copy_from_slice(&fx.wheels.lift);
+        self.gamma[..3].copy_from_slice(&fx.wheels.gamma.map(|gamma| 1.0 / gamma));
+        self.gain[..3].copy_from_slice(&fx.wheels.gain);
+        self.gain[3] = fx.lut.map_or(0.0, |lut| lut.amount);
+        self
+    }
+
+    fn with_key(mut self, key: &ChromaKey) -> Self {
+        let [cb, cr] = chroma(key.color);
+        self.key = [cb, cr, key.tolerance, key.softness];
+        self.key_more[..2].copy_from_slice(&[f32::from(u8::from(key.enabled)), key.spill]);
+        self
+    }
+
+    /// `aspect` is that of the picture the mask is on.
+    fn with_mask(mut self, mask: &Mask, aspect: f32) -> Self {
+        let shape = match mask.shape {
+            MaskShape::None => 0.0,
+            MaskShape::Ellipse => 1.0,
+            MaskShape::Rectangle => 2.0,
+        };
+        self.key_more[3] = aspect;
+        self.mask = [mask.center[0], mask.center[1], mask.size[0] * aspect / 2.0, mask.size[1] / 2.0];
+        let inverted = f32::from(u8::from(mask.inverted));
+        self.mask_more = [shape, mask.feather, mask.rotation.to_radians(), inverted];
         self
     }
 
     fn bytes(&self) -> Vec<u8> {
-        let rows = [self.row0, self.row1, self.color, self.yuv, self.range, self.grade, self.misc, self.extra];
-        rows.iter().flatten().flat_map(|value| value.to_ne_bytes()).collect()
+        let common = [self.row0, self.row1, self.color, self.yuv, self.range, self.grade, self.misc, self.extra];
+        let effects = [self.lift, self.gamma, self.gain, self.key, self.key_more, self.mask, self.mask_more];
+        common.iter().chain(&effects).flatten().flat_map(|value| value.to_ne_bytes()).collect()
     }
 }
 
@@ -114,6 +152,12 @@ struct YuvTargets {
     chroma_view: wgpu::TextureView,
 }
 
+/// A colour table on the graphics card.
+struct LutTexture {
+    view: wgpu::TextureView,
+    size: usize,
+}
+
 /// Textures of something uploaded: up to three planes, and its aspect ratio.
 struct Picture {
     views: Vec<wgpu::TextureView>,
@@ -134,6 +178,7 @@ pub struct Compositor {
     add: wgpu::RenderPipeline,
     over: wgpu::RenderPipeline,
     adjust: wgpu::RenderPipeline,
+    masked: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     transition: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
@@ -141,6 +186,10 @@ pub struct Compositor {
     chroma: wgpu::RenderPipeline,
     /// 1x1 texture bound where a pass has no use for a texture slot.
     blank: wgpu::TextureView,
+    /// The same for the slot of the LUT.
+    blank_lut: wgpu::TextureView,
+    /// The LUTs read so far; `None` for those that cannot be.
+    luts: HashMap<PathBuf, Option<Arc<LutTexture>>>,
     targets: Option<Targets>,
     /// Uploaded frames, keyed by the address of the frame they hold alive.
     frames: Vec<(Arc<VideoFrame>, Arc<Picture>)>,
@@ -187,6 +236,16 @@ impl Compositor {
                 texture_entry(2),
                 texture_entry(3),
                 texture_entry(4),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -236,6 +295,7 @@ impl Compositor {
         let over =
             pipeline("track", "vs_full", "fs_track", WORK_FORMAT, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let adjust = pipeline("adjust", "vs_full", "fs_adjust", WORK_FORMAT, replace);
+        let masked = pipeline("masked", "vs_full", "fs_masked", WORK_FORMAT, replace);
         let present = pipeline("present", "vs_full", "fs_present", OUTPUT_FORMAT, replace);
         let transition = pipeline("transition", "vs_full", "fs_transition", WORK_FORMAT, additive);
         let blend = pipeline("blend", "vs_full", "fs_blend", WORK_FORMAT, replace);
@@ -254,7 +314,10 @@ impl Compositor {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let blank_lut = lut_texture(&device, &queue, 1, &[0; 8]);
         let mut compositor = Self {
+            blank_lut,
+            luts: HashMap::new(),
             blank: device
                 .create_texture(&Self::texture_descriptor((1, 1), wgpu::TextureFormat::R8Unorm, true))
                 .create_view(&Default::default()),
@@ -268,6 +331,7 @@ impl Compositor {
             add,
             over,
             adjust,
+            masked,
             present,
             transition,
             blend,
@@ -438,6 +502,30 @@ impl Compositor {
         picture
     }
 
+    /// The LUT in the file at `path`, read the first time it is asked for.
+    fn lut(&mut self, path: &Path) -> Option<Arc<LutTexture>> {
+        if let Some(known) = self.luts.get(path) {
+            return known.clone();
+        }
+        let read = match Cube::read(path) {
+            Ok(cube) => {
+                let view = lut_texture(&self.device, &self.queue, cube.size as u32, &cube.texels());
+                Some(Arc::new(LutTexture { view, size: cube.size }))
+            }
+            Err(error) => {
+                tracing::warn!(path = %path.display(), error, "LUT not read");
+                None
+            }
+        };
+        self.luts.insert(path.to_owned(), read.clone());
+        read
+    }
+
+    /// Try the LUTs that could not be read again.
+    pub fn retry_failed(&mut self) {
+        self.luts.retain(|_, lut| lut.is_some());
+    }
+
     /// Run one pass: draw with `pipeline` into `target`, reading up to three textures.
     fn pass(
         &self,
@@ -447,6 +535,21 @@ impl Compositor {
         params: &Params,
         textures: &[&wgpu::TextureView],
     ) {
+        self.pass_with_lut(pipeline, target, clear, params, textures, None);
+    }
+
+    /// The same, for a pass that grades: with the LUT of `fx`, if it has one.
+    fn pass_with_lut(
+        &self,
+        pipeline: &wgpu::RenderPipeline,
+        target: &wgpu::TextureView,
+        clear: bool,
+        params: &Params,
+        textures: &[&wgpu::TextureView],
+        lut: Option<&LutTexture>,
+    ) {
+        let mut params = *params;
+        params.key_more[2] = lut.map_or(0.0, |lut| lut.size as f32);
         self.queue.write_buffer(&self.uniforms, 0, &params.bytes());
         let texture =
             |index: usize| wgpu::BindingResource::TextureView(textures.get(index).copied().unwrap_or(&self.blank));
@@ -459,6 +562,10 @@ impl Compositor {
                 wgpu::BindGroupEntry { binding: 2, resource: texture(0) },
                 wgpu::BindGroupEntry { binding: 3, resource: texture(1) },
                 wgpu::BindGroupEntry { binding: 4, resource: texture(2) },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: wgpu::BindingResource::TextureView(lut.map_or(&self.blank_lut, |lut| &lut.view)),
+                },
             ],
         });
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -553,10 +660,12 @@ impl Compositor {
         let frame_aspect = size.0 as f32 / size.1 as f32;
         let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { return false };
         let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
+        params = params.with_key(&layer.fx.key).with_mask(&layer.fx.mask, aspect);
         params.row0[..3].copy_from_slice(&[a, b, tx]);
         params.row1[..3].copy_from_slice(&[c, d, ty]);
         let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
-        self.pass(&self.content, &targets.layer.view, true, &params, &views);
+        let lut = layer.lut.as_deref().and_then(|path| self.lut(path));
+        self.pass_with_lut(&self.content, &targets.layer.view, true, &params, &views, lut.as_deref());
         let radius = layer.fx.blur * blur_scale;
         if radius > 0.05 {
             self.blur_pass(&targets.layer.view, &targets.scratch.view, size, radius);
@@ -618,8 +727,26 @@ impl Compositor {
         for track in &scene.tracks {
             for adjustment in &track.adjustments {
                 let mut params = Params::new().with_fx(&adjustment.fx);
+                let lut = adjustment.lut.as_deref().and_then(|path| self.lut(path));
+                if adjustment.fx.mask.shape != MaskShape::None {
+                    // Graded and blurred whole, then shown through the mask.
+                    params.misc[1] = 1.0;
+                    let below = [&targets.accum.view];
+                    self.pass_with_lut(&self.adjust, &targets.spare.view, false, &params, &below, lut.as_deref());
+                    let radius = blur_radius(&adjustment.fx, 1.0);
+                    if radius > 0.05 {
+                        self.blur_pass(&targets.spare.view, &targets.scratch.view, size, radius);
+                    }
+                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, size.0 as f32 / size.1 as f32);
+                    mix.misc[1] = adjustment.amount;
+                    let both = [&targets.accum.view, &targets.spare.view];
+                    self.pass(&self.masked, &targets.scratch.view, false, &mix, &both);
+                    std::mem::swap(&mut targets.accum, &mut targets.scratch);
+                    continue;
+                }
                 params.misc[1] = adjustment.amount;
-                self.pass(&self.adjust, &targets.spare.view, false, &params, &[&targets.accum.view]);
+                let below = [&targets.accum.view];
+                self.pass_with_lut(&self.adjust, &targets.spare.view, false, &params, &below, lut.as_deref());
                 std::mem::swap(&mut targets.accum, &mut targets.spare);
                 let radius = blur_radius(&adjustment.fx, adjustment.amount);
                 if radius > 0.05 {
@@ -731,6 +858,28 @@ impl Compositor {
         }
         pixels
     }
+}
+
+/// A 3D texture of `size` steps in each direction, of 16-bit floats.
+fn lut_texture(device: &wgpu::Device, queue: &wgpu::Queue, size: u32, texels: &[u8]) -> wgpu::TextureView {
+    let extent = wgpu::Extent3d { width: size, height: size, depth_or_array_layers: size };
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("vegars lut"),
+        size: extent,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: WORK_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    queue.write_texture(
+        texture.as_image_copy(),
+        texels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size * 8), rows_per_image: Some(size) },
+        extent,
+    );
+    texture.create_view(&Default::default())
 }
 
 /// The pan/crop matrix of a layer (see [`Transform2D::matrix`]).

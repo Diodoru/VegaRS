@@ -4,7 +4,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vegars_core::{BlendMode, Direction, MediaId, Time, Transform2D, Transition, TransitionKind, VideoFx};
+use vegars_core::{
+    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, Time, Transform2D, Transition, TransitionKind, VideoFx,
+    Wheels,
+};
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
 use vegars_media::{PixelLayout, VideoFrame};
 
@@ -61,6 +64,7 @@ fn solid(color: [f32; 3], gain: f32) -> Layer {
         content: LayerContent::Solid { color: [color[0], color[1], color[2], 1.0] },
         gain,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     }
 }
@@ -74,6 +78,7 @@ fn media(id: u64) -> Layer {
         content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false },
         gain: 1.0,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     }
 }
@@ -132,7 +137,12 @@ fn colour_grading_matches_the_cpu_reference() {
         VideoFx { saturation: 0.0, ..Default::default() },
         VideoFx { saturation: 1.8, ..Default::default() },
         VideoFx { temperature: 0.7, tint: -0.4, ..Default::default() },
-        VideoFx { exposure: 0.4, contrast: -0.3, saturation: 1.3, temperature: -0.5, tint: 0.6, blur: 0.0 },
+        VideoFx { exposure: 0.4, contrast: -0.3, saturation: 1.3, temperature: -0.5, tint: 0.6, ..Default::default() },
+        VideoFx {
+            wheels: Wheels { lift: [0.1, 0.0, -0.05], gamma: [1.4, 0.8, 1.0], gain: [0.9, 1.1, 1.3] },
+            contrast: 0.2,
+            ..Default::default()
+        },
     ];
     for fx in grades {
         for color in [ORANGE, TEAL, [0.5, 0.5, 0.5]] {
@@ -144,9 +154,107 @@ fn colour_grading_matches_the_cpu_reference() {
 }
 
 #[test]
+fn keyed_colours_let_the_track_below_through() {
+    let key = ChromaKey { enabled: true, ..Default::default() };
+    let fx = VideoFx { key, contrast: 0.1, ..Default::default() };
+    // The background, its shades up to the subject, and colours to keep.
+    let shades = (0..=8).map(|step| {
+        let t = step as f32 / 8.0;
+        [0.8 * t, 0.69 - 0.09 * t, 0.25 + 0.25 * t]
+    });
+    for color in shades.chain([ORANGE, TEAL, [0.45, 0.6, 0.5]]) {
+        let above = track(vec![Layer { fx, ..solid(color, 1.0) }]);
+        let Some(picture) = render(&Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), above] }) else { return };
+        let (rgb, alpha) = key.apply(color);
+        let graded = fx.grade(rgb);
+        let expected = [0, 1, 2].map(|i| graded[i] * alpha + ORANGE[i] * (1.0 - alpha));
+        assert!(close(picture.centre(), expected), "{color:?}: {:?}, not {expected:?}", picture.centre());
+    }
+}
+
+/// Points of a 64 by 36 picture where a mask is checked: away from its edges
+/// when they are sharp.
+fn checked(mask: Mask, aspect: f32) -> impl Iterator<Item = ((u32, u32), f32)> {
+    let points = (1..36).step_by(5).flat_map(|y| (1..64).step_by(6).map(move |x| (x, y)));
+    points.filter_map(move |(x, y)| {
+        let at = |dx: f32, dy: f32| mask.coverage([(x as f32 + 0.5 + dx) / 64.0, (y as f32 + 0.5 + dy) / 36.0], aspect);
+        let around = [at(-1.0, 0.0), at(1.0, 0.0), at(0.0, -1.0), at(0.0, 1.0)];
+        let sharp = around.iter().any(|value| (value - at(0.0, 0.0)).abs() > 0.3);
+        (!sharp).then(|| ((x, y), at(0.0, 0.0)))
+    })
+}
+
+#[test]
+fn a_mask_shows_part_of_a_layer() {
+    let ellipse = Mask { shape: MaskShape::Ellipse, center: [0.4, 0.55], feather: 0.3, ..Default::default() };
+    let bar = Mask { shape: MaskShape::Rectangle, size: [0.7, 0.3], rotation: 30.0, feather: 0.0, ..ellipse };
+    for mask in [ellipse, bar, Mask { inverted: true, ..ellipse }] {
+        let fx = VideoFx { mask, ..Default::default() };
+        let tracks = vec![track(vec![solid(TEAL, 1.0)]), track(vec![Layer { fx, ..solid(ORANGE, 1.0) }])];
+        let Some(picture) = render(&Scene { tracks }) else { return };
+        for ((x, y), shown) in checked(mask, 64.0 / 36.0) {
+            let expected = [0, 1, 2].map(|i| ORANGE[i] * shown + TEAL[i] * (1.0 - shown));
+            assert!(close(picture.at(x, y), expected), "{mask:?} at ({x}, {y}): {:?}", picture.at(x, y));
+        }
+    }
+}
+
+#[test]
+fn a_masked_adjustment_changes_only_a_part() {
+    let mask = Mask { shape: MaskShape::Rectangle, size: [0.5, 0.5], feather: 0.0, ..Default::default() };
+    // Blurred too: on a flat colour it changes nothing, but it takes one more pass.
+    let fx = VideoFx { saturation: 0.0, blur: 6.0, mask, ..Default::default() };
+    let adjust =
+        TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, lut: None, amount: 0.8 }], ..Default::default() };
+    let Some(picture) = render(&Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), adjust] }) else { return };
+    let graded = fx.grade(ORANGE);
+    assert!(close(picture.centre(), [0, 1, 2].map(|i| ORANGE[i] * 0.2 + graded[i] * 0.8)), "{:?}", picture.centre());
+    assert!(close(picture.at(3, 3), ORANGE) && close(picture.at(60, 18), ORANGE));
+}
+
+#[test]
+fn luts_apply_to_layers_and_to_adjustments() {
+    let path = std::env::temp_dir().join(format!("vegars-lut-{}.cube", std::process::id()));
+    // Five steps: warmer lights and bluer shadows.
+    let step = |n: usize| n as f32 / 4.0;
+    let colors = (0..125).map(|n| [step(n % 5), step(n / 5 % 5), step(n / 25)]);
+    let lines: String =
+        colors.map(|[r, g, b]| format!("{} {} {}\n", r * r, 0.1 + 0.8 * g, 0.3 + 0.5 * b * r)).collect();
+    std::fs::write(&path, format!("LUT_3D_SIZE 5\n{lines}")).unwrap();
+    let cube = crate::lut::Cube::read(&path).unwrap();
+    let lut = |amount| Some(vegars_core::LutUse { id: vegars_core::LutId(1), amount });
+    for color in [ORANGE, TEAL, [0.02, 0.97, 0.5], [1.0; 3], [0.0; 3]] {
+        let fx = VideoFx { lut: lut(0.6), contrast: 0.2, ..Default::default() };
+        let graded = fx.grade(color);
+        let looked_up = cube.apply(graded);
+        let expected = [0, 1, 2].map(|i| graded[i] * 0.4 + looked_up[i] * 0.6);
+        let layer = Layer { fx, lut: Some(path.clone()), ..solid(color, 1.0) };
+        let Some(picture) = render(&Scene { tracks: vec![track(vec![layer])] }) else { return };
+        assert!(close(picture.centre(), expected), "{color:?}: {:?}, not {expected:?}", picture.centre());
+
+        let adjustments = vec![Adjustment { fx, lut: Some(path.clone()), amount: 1.0 }];
+        let above = TrackScene { level: 1.0, adjustments, ..Default::default() };
+        let picture = render(&Scene { tracks: vec![track(vec![solid(color, 1.0)]), above] }).unwrap();
+        assert!(close(picture.centre(), expected), "{color:?}: {:?}, not {expected:?}", picture.centre());
+    }
+    // A file that is gone leaves the picture as it is.
+    let layer = Layer {
+        fx: VideoFx { lut: lut(1.0), ..Default::default() },
+        lut: Some("Z:/absente.cube".into()),
+        ..solid(ORANGE, 1.0)
+    };
+    assert!(close(render(&Scene { tracks: vec![track(vec![layer])] }).unwrap().centre(), ORANGE));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn an_adjustment_event_grades_the_tracks_below_it_only() {
     let fx = VideoFx { saturation: 0.0, ..Default::default() };
-    let adjust = |amount| TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount }], ..Default::default() };
+    let adjust = |amount| TrackScene {
+        level: 1.0,
+        adjustments: vec![Adjustment { fx, lut: None, amount }],
+        ..Default::default()
+    };
     let below = || track(vec![solid(ORANGE, 1.0)]);
 
     let Some(full) = render(&Scene { tracks: vec![below(), adjust(1.0)] }) else { return };
@@ -265,7 +373,7 @@ fn blur_spreads_edges_and_leaves_flat_areas_alone() {
     let mut adjusted = scene(0.0);
     adjusted.tracks.push(TrackScene {
         level: 1.0,
-        adjustments: vec![Adjustment { fx, amount: 1.0 }],
+        adjustments: vec![Adjustment { fx, lut: None, amount: 1.0 }],
         ..Default::default()
     });
     let through = render_with(&adjusted, &mut frames, (32, 32)).unwrap();
@@ -304,6 +412,7 @@ fn titles_are_drawn_over_the_picture() {
         },
         gain: 1.0,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     };
     let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title])] };

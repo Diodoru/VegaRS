@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventSpec};
 use crate::ids::{EventId, GroupId, MediaId, TrackId};
+use crate::lut::Lut;
 use crate::marker::{Marker, Region};
 use crate::master::MasterBus;
 use crate::media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
@@ -49,6 +50,8 @@ pub struct Project {
     pub name: String,
     pub settings: ProjectSettings,
     pub media: Vec<Arc<MediaSource>>,
+    #[serde(default)]
+    pub luts: Vec<Lut>,
     /// Tracks from top to bottom.
     pub tracks: Vec<Arc<Track>>,
     pub markers: Vec<Marker>,
@@ -73,6 +76,7 @@ impl Project {
             name: name.into(),
             settings: ProjectSettings::default(),
             media: Vec::new(),
+            luts: Vec::new(),
             tracks: Vec::new(),
             markers: Vec::new(),
             regions: Vec::new(),
