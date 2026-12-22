@@ -219,6 +219,28 @@ pub enum Edit {
     RemoveRegion {
         id: RegionId,
     },
+    MoveMarker {
+        id: MarkerId,
+        time: Time,
+    },
+    RenameMarker {
+        id: MarkerId,
+        label: String,
+    },
+    /// Move a region as a whole.
+    MoveRegion {
+        id: RegionId,
+        start: Time,
+    },
+    SetRegionRange {
+        id: RegionId,
+        start: Time,
+        end: Time,
+    },
+    RenameRegion {
+        id: RegionId,
+        label: String,
+    },
 }
 
 impl Edit {
@@ -264,6 +286,11 @@ impl Edit {
             Edit::RemoveMarker { .. } => "Delete Marker",
             Edit::AddRegion { .. } => "Insert Region",
             Edit::RemoveRegion { .. } => "Delete Region",
+            Edit::MoveMarker { .. } => "Move Marker",
+            Edit::RenameMarker { .. } => "Rename Marker",
+            Edit::MoveRegion { .. } => "Move Region",
+            Edit::SetRegionRange { .. } => "Resize Region",
+            Edit::RenameRegion { .. } => "Rename Region",
         }
     }
 
@@ -340,6 +367,11 @@ impl Edit {
             Edit::RemoveRegion { id } => {
                 ops::remove_region(project, *id)?;
             }
+            Edit::MoveMarker { id, time } => ops::marker::move_marker(project, *id, *time)?,
+            Edit::RenameMarker { id, label } => ops::marker::rename_marker(project, *id, label.clone())?,
+            Edit::MoveRegion { id, start } => ops::marker::move_region(project, *id, *start)?,
+            Edit::SetRegionRange { id, start, end } => ops::marker::set_region_range(project, *id, *start, *end)?,
+            Edit::RenameRegion { id, label } => ops::marker::rename_region(project, *id, label.clone())?,
         }
         Ok(())
     }
@@ -739,6 +771,8 @@ mod tests {
         let (mut project, track) = project_with_track();
         let a = add(&mut project, track, 0.0, 10.0);
         let b = add(&mut project, track, 20.0, 10.0);
+        let marker = ops::add_marker(&mut project, secs(1.0), "").unwrap();
+        let region = ops::add_region(&mut project, secs(1.0), secs(2.0), "").unwrap();
         let mut history = History::default();
         let mut states = vec![project.clone()];
 
@@ -798,6 +832,13 @@ mod tests {
             Edit::SetPreservePitch { ids: vec![b], preserve: false },
             Edit::AddMarker { time: secs(3.0), label: "intro".into() },
             Edit::AddRegion { start: secs(3.0), end: secs(6.0), label: "verse".into() },
+            Edit::MoveMarker { id: marker, time: secs(8.0) },
+            Edit::RenameMarker { id: marker, label: "outro".into() },
+            Edit::RemoveMarker { id: marker },
+            Edit::MoveRegion { id: region, start: secs(8.0) },
+            Edit::SetRegionRange { id: region, start: secs(7.0), end: secs(12.0) },
+            Edit::RenameRegion { id: region, label: "chorus".into() },
+            Edit::RemoveRegion { id: region },
             Edit::DeleteEvents { ids: vec![b] },
             Edit::RemoveTrack { track },
         ];
