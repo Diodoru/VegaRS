@@ -1,6 +1,6 @@
 //! Media pool entries ("Project Media").
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -57,6 +57,13 @@ pub struct MediaSource {
     /// The audio streams, in file order.
     #[serde(default, deserialize_with = "none_one_or_many")]
     pub audio: Vec<AudioStreamInfo>,
+}
+
+impl MediaSource {
+    /// The name a media takes from its file.
+    pub fn name_of(path: &Path) -> String {
+        path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+    }
 }
 
 /// Read the audio streams written as a list or, by version 1 of the project

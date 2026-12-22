@@ -16,6 +16,7 @@ use crate::import::{MediaDrag, Placement};
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::project_dialog::{self, ProjectDialog};
+use crate::relink;
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
@@ -443,6 +444,12 @@ impl eframe::App for VegarsApp {
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
         self.properties.ui(&ctx, &mut self.editor);
+        relink::show(&ctx, &mut self.editor);
+        if std::mem::take(&mut self.editor.relinks.retry_failed) {
+            if let Some(preview) = &self.panels.preview {
+                preview.retry_failed();
+            }
+        }
         self.guard_close(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);

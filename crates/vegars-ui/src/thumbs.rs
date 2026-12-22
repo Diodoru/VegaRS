@@ -28,6 +28,11 @@ impl Thumbnails {
         self.cache.set_waker(waker);
     }
 
+    /// Try the thumbnails that could not be extracted again.
+    pub fn retry_failed(&self) {
+        self.cache.retry_failed();
+    }
+
     /// Texture of the thumbnail of `path` at `time`, once it is ready.
     /// Until then its extraction is queued and `None` is returned.
     pub fn texture(&self, ctx: &egui::Context, path: &Path, time: Time) -> Option<TextureHandle> {
