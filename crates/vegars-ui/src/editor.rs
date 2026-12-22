@@ -747,6 +747,11 @@ fn label_fr(label: &str) -> &str {
         "Delete Marker" => "Supprimer le marqueur",
         "Insert Region" => "Insérer une région",
         "Delete Region" => "Supprimer la région",
+        "Move Marker" => "Déplacer le marqueur",
+        "Rename Marker" => "Renommer le marqueur",
+        "Move Region" => "Déplacer la région",
+        "Resize Region" => "Redimensionner la région",
+        "Rename Region" => "Renommer la région",
         other => other,
     }
 }

@@ -5,6 +5,7 @@ use egui::{pos2, Align2, Color32, FontId, Painter, Rect, Shape, Stroke};
 use vegars_core::{FrameRate, Project, Time};
 
 use super::layout::Layout;
+use super::markers;
 use super::view::TimelineView;
 use crate::theme;
 
@@ -71,14 +72,14 @@ pub fn paint_markers(painter: &Painter, layout: &Layout, view: &TimelineView, pr
     let bar = layout.marker_bar;
     let area = layout.time_area();
     let painter = painter.with_clip_rect(area);
-    let font = FontId::proportional(10.0);
+    let font = FontId::proportional(markers::FONT_SIZE);
 
     for region in &project.regions {
         let (left, right) = (layout.time_to_x(view, region.start), layout.time_to_x(view, region.end));
         if right < area.left() || left > area.right() {
             continue;
         }
-        let rect = Rect::from_min_max(pos2(left, bar.top() + 1.0), pos2(right, bar.bottom() - 1.0));
+        let rect = markers::region_rect(layout, view, region);
         painter.rect_filled(rect, 2.0, theme::REGION.gamma_multiply(0.45));
         for x in [left, right] {
             painter.vline(x, bar.top()..=area.bottom(), Stroke::new(1.0, theme::REGION.gamma_multiply(0.6)));
@@ -102,7 +103,7 @@ pub fn paint_markers(painter: &Painter, layout: &Layout, view: &TimelineView, pr
             continue;
         }
         painter.vline(x, bar.top()..=area.bottom(), Stroke::new(1.0, theme::MARKER.gamma_multiply(0.7)));
-        let flag = Rect::from_min_max(pos2(x, bar.top() + 1.0), pos2(x + 14.0, bar.bottom() - 2.0));
+        let flag = markers::flag_rect(layout, view, marker);
         painter.rect_filled(flag, 2.0, theme::MARKER);
         painter.text(flag.center(), Align2::CENTER_CENTER, marker.number, font.clone(), Color32::BLACK);
         if !marker.label.is_empty() {
