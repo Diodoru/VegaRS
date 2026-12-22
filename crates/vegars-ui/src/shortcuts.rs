@@ -1,9 +1,9 @@
-//! Vegas Pro keyboard shortcuts.
+//! What keyboard shortcuts do. Which keys run what is in [`crate::shortcut_keys`].
 
 use std::time::Instant;
 
 use egui::text_selection::LabelSelectionState;
-use egui::{Event, Key, Modifiers};
+use egui::Event;
 use vegars_core::Time;
 
 use crate::editor::Editor;
@@ -58,66 +58,17 @@ pub enum Action {
     Zoom(f64),
 }
 
-/// Shortcuts in matching order. Combinations with modifiers come first:
-/// egui matches modifiers loosely, so `Ctrl+L` would otherwise also be `L`.
-///
-/// `Ctrl+C`, `Ctrl+X` and `Ctrl+V` are not here: they never arrive as keys
-/// (see [`clipboard_actions`]).
-const BINDINGS: [(Modifiers, Key, Action); 42] = [
-    (Modifiers::ALT, Key::OpenBracket, Action::TrimStart),
-    (Modifiers::ALT, Key::CloseBracket, Action::TrimEnd),
-    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, Action::File(FileAction::SaveAs)),
-    (Modifiers::COMMAND, Key::S, Action::File(FileAction::Save)),
-    (Modifiers::COMMAND, Key::O, Action::File(FileAction::Open)),
-    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::Z, Action::Redo),
-    (Modifiers::COMMAND, Key::Z, Action::Undo),
-    (Modifiers::COMMAND, Key::Y, Action::Redo),
-    (Modifiers::COMMAND, Key::A, Action::SelectAll),
-    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V, Action::PasteAttributes),
-    (Modifiers::COMMAND, Key::D, Action::Duplicate),
-    (Modifiers::COMMAND, Key::L, Action::ToggleAutoRipple),
-    (Modifiers::NONE, Key::F8, Action::ToggleSnapping),
-    (Modifiers::NONE, Key::V, Action::ToggleEnvelopes),
-    (Modifiers::NONE, Key::Q, Action::ToggleLoop),
-    (Modifiers::NONE, Key::S, Action::Split),
-    (Modifiers::NONE, Key::Delete, Action::Delete),
-    (Modifiers::NONE, Key::G, Action::Group),
-    (Modifiers::NONE, Key::U, Action::Ungroup),
-    (Modifiers::NONE, Key::M, Action::Marker),
-    (Modifiers::NONE, Key::R, Action::Region),
-    (Modifiers::NONE, Key::Space, Action::PlayReturn),
-    (Modifiers::NONE, Key::Enter, Action::PlayStay),
-    (Modifiers::NONE, Key::J, Action::ShuttleReverse),
-    (Modifiers::NONE, Key::K, Action::Pause),
-    (Modifiers::NONE, Key::L, Action::ShuttleForward),
-    (Modifiers::NONE, Key::ArrowLeft, Action::StepFrames(-1)),
-    (Modifiers::NONE, Key::ArrowRight, Action::StepFrames(1)),
-    (Modifiers::NONE, Key::Home, Action::GoToStart),
-    (Modifiers::NONE, Key::End, Action::GoToEnd),
-    (Modifiers::NONE, Key::ArrowUp, Action::Zoom(1.25)),
-    (Modifiers::NONE, Key::ArrowDown, Action::Zoom(0.8)),
-    (Modifiers::NONE, Key::Num1, Action::GoToMarker(1)),
-    (Modifiers::NONE, Key::Num2, Action::GoToMarker(2)),
-    (Modifiers::NONE, Key::Num3, Action::GoToMarker(3)),
-    (Modifiers::NONE, Key::Num4, Action::GoToMarker(4)),
-    (Modifiers::NONE, Key::Num5, Action::GoToMarker(5)),
-    (Modifiers::NONE, Key::Num6, Action::GoToMarker(6)),
-    (Modifiers::NONE, Key::Num7, Action::GoToMarker(7)),
-    (Modifiers::NONE, Key::Num8, Action::GoToMarker(8)),
-    (Modifiers::NONE, Key::Num9, Action::GoToMarker(9)),
-    (Modifiers::NONE, Key::Num0, Action::GoToMarker(10)),
-];
-
 /// Read this frame's shortcuts and run them. Does nothing while a text
 /// field has the keyboard. File commands are returned to the caller.
 pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<FileAction> {
-    if ctx.egui_wants_keyboard_input() {
+    if ctx.egui_wants_keyboard_input() || editor.choosing_shortcut {
         return Vec::new();
     }
+    let bindings = editor.keymap.bindings();
     let mut actions = clipboard_actions(ctx);
     ctx.input_mut(|input| {
-        let pressed = BINDINGS.iter().filter(|(modifiers, key, _)| input.consume_key(*modifiers, *key));
-        actions.extend(pressed.map(|binding| binding.2));
+        let pressed = bindings.iter().filter(|(shortcut, _)| input.consume_key(shortcut.modifiers(), shortcut.key));
+        actions.extend(pressed.map(|(_, action)| *action));
     });
     let mut file_actions = Vec::new();
     for action in actions {
@@ -203,28 +154,6 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn modified_shortcuts_are_matched_before_plain_keys() {
-        let position = |wanted: Action| BINDINGS.iter().position(|binding| binding.2 == wanted).unwrap();
-        assert!(position(Action::ToggleAutoRipple) < position(Action::ShuttleForward));
-        assert!(position(Action::Redo) < position(Action::Undo));
-        assert!(position(Action::PasteAttributes) < position(Action::ToggleEnvelopes));
-        // Ctrl+Maj+S before Ctrl+S, itself before S.
-        assert!(position(Action::File(FileAction::SaveAs)) < position(Action::File(FileAction::Save)));
-        assert!(position(Action::File(FileAction::Save)) < position(Action::Split));
-        let first_plain = BINDINGS.iter().position(|binding| binding.0 == Modifiers::NONE).unwrap();
-        assert!(BINDINGS[first_plain..].iter().all(|binding| binding.0 == Modifiers::NONE));
-    }
-
-    #[test]
-    fn no_key_is_bound_twice_with_the_same_modifiers() {
-        for (index, a) in BINDINGS.iter().enumerate() {
-            for b in &BINDINGS[index + 1..] {
-                assert!(!(a.0 == b.0 && a.1 == b.1), "{:?} bound twice", a.1);
-            }
-        }
-    }
-
     /// Run one frame with `events`, with or without a focused text field.
     fn frame(ctx: &egui::Context, editor: &mut Editor, events: Vec<Event>, typing: bool) -> String {
         let mut text = "titre".to_owned();
@@ -263,6 +192,28 @@ mod tests {
         assert!(text.contains("whatever"), "{text}");
         frame(&ctx, &mut editor, vec![Event::Cut], true);
         assert_eq!(count(&editor), 16);
+    }
+
+    #[test]
+    fn keys_run_the_command_the_user_gave_them() {
+        use egui::{Key, Modifiers};
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let press = |key, modifiers| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        frame(&ctx, &mut editor, vec![press(Key::L, Modifiers::COMMAND)], false);
+        assert!(editor.project.auto_ripple && !editor.is_playing(), "Ctrl+L is not L");
+
+        let saved = crate::shortcut_keys::Saved::from([("marker".into(), vec!["Alt+B".into()])]);
+        editor.keymap = crate::shortcut_keys::Keymap::from_saved(&saved);
+        frame(&ctx, &mut editor, vec![press(Key::M, Modifiers::NONE)], false);
+        assert!(editor.project.markers.is_empty());
+        // Nothing runs while the user is choosing a shortcut.
+        editor.choosing_shortcut = true;
+        frame(&ctx, &mut editor, vec![press(Key::B, Modifiers::ALT)], false);
+        assert!(editor.project.markers.is_empty());
+        editor.choosing_shortcut = false;
+        frame(&ctx, &mut editor, vec![press(Key::B, Modifiers::ALT)], false);
+        assert_eq!(editor.project.markers.len(), 1);
     }
 
     #[test]
