@@ -26,6 +26,14 @@ use crate::transport::{Clock, Direction, PlaybackClock};
 /// Snapping distance, in screen pixels.
 pub const SNAP_PIXELS: f32 = 9.0;
 
+/// Where the user wants to go from the current project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leave {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
 /// The first video of the project does not have the properties of the
 /// project: an offer to adapt them.
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +59,9 @@ pub struct Editor {
     pub thumbnails: Thumbnails,
     /// File the project was opened from or last saved to.
     pub project_path: Option<PathBuf>,
+    /// Set to leave the project. The application does it at the end of the
+    /// frame, after asking what to do with unsaved changes.
+    pub leave_request: Option<Leave>,
     /// The project as it was last saved, opened or created.
     saved: Project,
     /// Files being imported, and where to place each on the timeline
@@ -98,6 +109,7 @@ impl Editor {
             library: Arc::new(MediaLibrary::new()),
             thumbnails: Thumbnails::default(),
             project_path: None,
+            leave_request: None,
             pending_imports: Vec::new(),
             relinks: Relinks::default(),
             adapt_to_first_video: true,

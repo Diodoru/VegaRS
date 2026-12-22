@@ -15,7 +15,7 @@ use std::time::Instant;
 use egui::{Id, Ui, WidgetText};
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 
-use crate::editor::Editor;
+use crate::editor::{Editor, Leave};
 use crate::import::Placement;
 use crate::panels::explorer::{ExplorerAction, ExplorerState};
 use crate::panels::media::MediaPanelState;
@@ -123,7 +123,7 @@ impl TabViewer for Viewer<'_> {
                     self.editor.import_media(path, Some(placement));
                 }
                 Some(ExplorerAction::OpenProject(path)) => {
-                    self.editor.open_project(&path, self.now);
+                    self.editor.leave_request = Some(Leave::Open(path));
                 }
                 None => {}
             },
