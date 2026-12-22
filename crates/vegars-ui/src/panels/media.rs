@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use egui::{pos2, Align2, FontId, Rect, Response, RichText, ScrollArea, Sense, Ui};
-use vegars_core::{MediaSource, Project};
+use vegars_core::{MediaId, MediaSource, Project};
 use vegars_media::poster_time;
 
 use super::explorer::{self, kind_of, EntryKind};
@@ -63,7 +63,7 @@ pub fn describe(media: &MediaSource, project: &Project) -> String {
 }
 
 /// A cell of the grid: thumbnail (or icon) above the name.
-fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource) -> Response {
+fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource, offline: bool) -> Response {
     let (rect, response) = ui.allocate_exact_size(CELL, Sense::click());
     if !ui.is_rect_visible(rect) {
         return response;
@@ -81,6 +81,11 @@ fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource) -> Response {
         (Some(texture), _) => thumbs::paint_fit(painter, &texture, picture),
         (None, Some(icon)) => icons::paint(painter, picture, icon, explorer::icon_color(kind)),
         (None, None) => {}
+    }
+    if offline {
+        painter.rect_filled(picture, 2.0, theme::TIMELINE_BG.gamma_multiply(0.75));
+        let font = FontId::proportional(12.0);
+        painter.text(picture.center(), Align2::CENTER_CENTER, "Hors ligne", font, theme::METER_HIGH);
     }
     painter.with_clip_rect(rect.shrink(3.0)).text(
         pos2(rect.center().x, rect.bottom() - 11.0),
@@ -106,10 +111,22 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             editor.generate_test_clips();
         }
         ui.label(RichText::new(format!("{} média(s)", editor.project.media.len())).color(theme::TEXT_DIM));
+        let missing: Vec<MediaId> = editor.offline_media().map(|media| media.id).collect();
+        if let Some(first) = missing.first() {
+            let text = format!("Relocaliser ({} hors ligne)...", missing.len());
+            if ui
+                .button(RichText::new(text).color(theme::METER_HIGH))
+                .on_hover_text("Indiquer où se trouve le premier fichier manquant ; ceux du même dossier suivront")
+                .clicked()
+            {
+                editor.relinks.requested = Some(*first);
+            }
+        }
     });
     ui.separator();
 
     let mut to_timeline: Option<PathBuf> = None;
+    let mut to_relink: Option<MediaId> = None;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if editor.project.media.is_empty() {
             ui.weak("Aucun média. Double-cliquez sur un fichier de l'explorateur ou déposez-le ici.");
@@ -118,7 +135,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
         let mut entry = |ui: &mut Ui, response: Response, media: &MediaSource| {
             let asset = editor.library.get(&media.path);
             let state = match &asset {
-                None => "\nHors ligne : le fichier n'a pas pu être lu".to_owned(),
+                None if editor.is_offline(media) => "\nHors ligne : clic droit > Relocaliser le média...".to_owned(),
+                None => "\nLecture du fichier...".to_owned(),
                 Some(asset) if !asset.is_ready() => {
                     format!("\nAnalyse audio : {:.0} %", asset.audio_progress() * 100.0)
                 }
@@ -133,6 +151,12 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             if response.double_clicked() {
                 to_timeline = Some(media.path.clone());
             }
+            response.context_menu(|ui| {
+                if ui.button("Relocaliser le média...").clicked() {
+                    to_relink = Some(media.id);
+                    ui.close();
+                }
+            });
             import::drag_source(ui, &response, &media.path);
         };
         match state.view {
@@ -140,7 +164,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     for media in &media_list {
-                        let response = grid_cell(ui, editor, media);
+                        let response = grid_cell(ui, editor, media, editor.is_offline(media));
                         entry(ui, response, media);
                     }
                 });
@@ -148,7 +172,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             ViewMode::List => {
                 ui.spacing_mut().item_spacing.y = 1.0;
                 for media in &media_list {
-                    let text = format!("{}     {}", media.name, describe(media, &editor.project));
+                    let offline = if editor.is_offline(media) { "HORS LIGNE   " } else { "" };
+                    let text = format!("{}     {offline}{}", media.name, describe(media, &editor.project));
                     let kind = media_kind(media);
                     let poster = poster_time(media.duration);
                     let response = explorer::file_row(ui, &editor.thumbnails, &media.path, kind, poster, &text, false);
@@ -157,6 +182,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             }
         }
     });
+    if to_relink.is_some() {
+        editor.relinks.requested = to_relink;
+    }
     if let Some(path) = to_timeline {
         let placement = Placement { at: editor.cursor, track_index: None };
         editor.import_media(path, Some(placement));

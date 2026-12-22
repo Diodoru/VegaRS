@@ -17,6 +17,7 @@ use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks};
 use crate::demo;
 use crate::import::{self, Placement};
 use crate::placeholder;
+use crate::relink::Relinks;
 use crate::snap;
 use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
@@ -55,6 +56,8 @@ pub struct Editor {
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Offline media being given another file (see [`crate::relink`]).
+    pub relinks: Relinks,
     /// Offer to adapt the project to its first video when they differ.
     pub adapt_to_first_video: bool,
     /// The offer waiting for an answer.
@@ -96,6 +99,7 @@ impl Editor {
             thumbnails: Thumbnails::default(),
             project_path: None,
             pending_imports: Vec::new(),
+            relinks: Relinks::default(),
             adapt_to_first_video: true,
             settings_offer: None,
             snapping: true,
@@ -122,6 +126,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
+        self.relinks = Relinks::default();
         self.settings_offer = None;
         self.saved = self.project.clone();
         self.status = "Nouveau projet".to_owned();
@@ -172,6 +177,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();
+        self.relinks = Relinks::default();
         self.settings_offer = None;
         self.project_path = Some(path.to_owned());
         for media in &self.project.media {
@@ -399,9 +405,7 @@ impl Editor {
     /// it is added to the project media and, with a `placement`, placed on
     /// the timeline (see [`Editor::poll_media`]).
     pub fn import_media(&mut self, path: PathBuf, placement: Option<Placement>) {
-        let name =
-            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-        self.status = format!("Import de {name}...");
+        self.status = format!("Import de {}...", MediaSource::name_of(&path));
         self.pending_imports.push((path.clone(), placement));
         self.library.import(path);
     }
@@ -415,7 +419,13 @@ impl Editor {
                 LibraryEvent::AudioReady(_) => {}
                 LibraryEvent::Failed { path, error } => {
                     self.pending_imports.retain(|(pending, _)| *pending != path);
-                    self.status = format!("Import impossible : {error}");
+                    self.cancel_relinks(&path);
+                    let in_project = self.project.media.iter().any(|media| media.path == path);
+                    self.status = if in_project && self.library.get(&path).is_none() {
+                        format!("Média hors ligne : {}", path.display())
+                    } else {
+                        format!("Import impossible : {error}")
+                    };
                 }
             }
         }
@@ -423,6 +433,7 @@ impl Editor {
 
     /// A file was recognised: do what it was imported for.
     fn media_probed(&mut self, path: &Path, info: &MediaInfo) {
+        self.finish_relinks(path, info);
         import::refresh_media(&mut self.project, path, info);
         let had_video = self.project.media.iter().any(|media| is_video(media));
         let (mine, others): (Vec<_>, Vec<_>) =
@@ -727,7 +738,7 @@ pub fn same_content(a: &Project, b: &Project) -> bool {
         && a.markers == b.markers
         && a.regions == b.regions
         && a.settings == b.settings
-        && a.media.len() == b.media.len()
+        && a.media.iter().map(|media| &media.path).eq(b.media.iter().map(|media| &media.path))
 }
 
 /// Tracks of `kind` that are heard/seen once mute and solo are applied,
