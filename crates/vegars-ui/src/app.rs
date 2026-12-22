@@ -167,10 +167,12 @@ impl VegarsApp {
         }
     }
 
-    /// Leave the project when asked to. With unsaved changes, ask what to do first.
+    /// Leave the project when asked to. With unsaved changes, or renders that
+    /// quitting would stop, ask what to do first.
     fn guard_leave(&mut self, ctx: &egui::Context, now: Instant) {
         let dirty = self.editor.is_dirty();
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && dirty {
+        let rendering = self.render.queue.is_busy() || self.editor.precompositions.are_waiting();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || rendering) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leaving = Some(Leave::Quit);
         }
@@ -180,6 +182,18 @@ impl VegarsApp {
             None => {}
         }
         let Some(leaving) = self.leaving.clone() else { return };
+        let stops_renders = rendering && leaving == Leave::Quit;
+        if !dirty {
+            // Only the renders are in the way, unless they ended meanwhile.
+            let quit = if stops_renders { ask_to_stop_renders(ctx) } else { Some(true) };
+            if let Some(quit) = quit {
+                self.leaving = None;
+                if quit {
+                    self.leave(leaving, ctx, now);
+                }
+            }
+            return;
+        }
         let mut choice = None;
         egui::Window::new("Modifications non enregistrées")
             .collapsible(false)
@@ -194,6 +208,9 @@ impl VegarsApp {
                     Leave::Quit => "Voulez-vous les enregistrer avant de quitter ?",
                     Leave::New | Leave::Open(_) => "Voulez-vous les enregistrer avant de changer de projet ?",
                 });
+                if stops_renders {
+                    ui.colored_label(theme::METER_MID, "Un rendu est en cours : quitter l'annulera.");
+                }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (label, answer) in [
@@ -638,6 +655,29 @@ impl VegarsApp {
             });
         });
     }
+}
+
+/// Ask whether to quit although it stops the renders. `None` until the answer.
+fn ask_to_stop_renders(ctx: &egui::Context) -> Option<bool> {
+    let mut answer = None;
+    egui::Window::new("Rendu en cours")
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            ui.label("Quitter maintenant annule le rendu en cours et ceux de la file.");
+            ui.label("Sans réponse, VegaRS se fermera quand ils seront terminés.");
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button("Continuer le rendu").clicked() {
+                    answer = Some(false);
+                }
+                if ui.button("Quitter quand même").clicked() {
+                    answer = Some(true);
+                }
+            });
+        });
+    answer
 }
 
 impl eframe::App for VegarsApp {
