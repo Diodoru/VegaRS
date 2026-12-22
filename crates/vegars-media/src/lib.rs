@@ -30,7 +30,7 @@ pub use color::ColorMatrix;
 pub use encode::{ExportSettings, Mp4Encoder, EXPORT_AUDIO_RATE};
 pub use engine::AudioEngine;
 pub use error::MediaError;
-pub use frames::FrameCache;
+pub use frames::{FrameCache, FramePool};
 pub use library::{AudioAsset, LibraryEvent, MediaAsset, MediaLibrary};
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 pub use peaks::Peaks;

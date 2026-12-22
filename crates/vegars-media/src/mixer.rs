@@ -158,6 +158,38 @@ fn track_gains(track: &Track) -> [f32; 2] {
     [track.level * (1.0 - pan).min(1.0), track.level * (1.0 + pan).min(1.0)]
 }
 
+/// Longest run of frames over which levels are interpolated. Longer blocks
+/// are cut in runs of this length, so that the mix does not depend on how
+/// much is asked for at once: an export sounds like playback.
+const RUN_FRAMES: usize = 256;
+
+/// Length of the ramp, in seconds, that avoids a click where an event starts
+/// after silence or ends before it.
+const DECLICK: f64 = 0.001;
+
+/// The instants where the level of an event of `track` can jump, from `low`
+/// to `high` included: levels are only interpolated between two of them.
+fn level_breaks(track: &Track, low: Time, high: Time) -> Vec<Time> {
+    let mut breaks = vec![low, high];
+    let edges = track.events.iter().flat_map(|event| [event.start, event.end()]);
+    breaks.extend(edges.filter(|edge| low < *edge && *edge < high));
+    breaks.sort_unstable();
+    breaks.dedup();
+    breaks
+}
+
+/// Whether the sound of the track stops short at the start and at the end of
+/// `event`: nothing else plays there. Where another event takes over, a cut
+/// must stay a cut.
+fn open_edges(track: &Track, event: &Event) -> [bool; 2] {
+    let (start, end) = (event.start, event.end());
+    let others = || track.events.iter().filter(|other| other.id != event.id);
+    [
+        !others().any(|other| other.start < start && start <= other.end()),
+        !others().any(|other| other.start <= end && end < other.end()),
+    ]
+}
+
 /// Mix interleaved stereo frames into `out`.
 ///
 /// The first frame is the mix at timeline position `start` (in seconds) and
@@ -165,8 +197,8 @@ fn track_gains(track: &Track) -> [f32; 2] {
 /// speed divided by the output sample rate, negative when playing in reverse.
 /// Returns the peak level of each channel.
 ///
-/// Event levels are evaluated at both ends of the block and interpolated in
-/// between, which also smooths the entry and exit of events over one block.
+/// Levels are evaluated every [`RUN_FRAMES`] frames, and wherever an event
+/// starts or ends, and interpolated in between: cuts are exact to the sample.
 pub fn mix_block(project: &Project, sources: &Sources, start: f64, step: f64, out: &mut [f32]) -> [f32; 2] {
     mix_block_with(project, sources, None, start, step, out)
 }
@@ -181,14 +213,30 @@ pub fn mix_block_with(
     step: f64,
     out: &mut [f32],
 ) -> [f32; 2] {
+    let mut peaks = [0.0_f32; 2];
+    for (index, run) in out.chunks_mut(RUN_FRAMES * 2).enumerate() {
+        let run_start = start + step * (index * RUN_FRAMES) as f64;
+        let run_peaks = mix_run(project, sources, stretched, run_start, step, run);
+        peaks = [peaks[0].max(run_peaks[0]), peaks[1].max(run_peaks[1])];
+    }
+    peaks
+}
+
+/// Mix one run of at most [`RUN_FRAMES`] frames.
+fn mix_run(
+    project: &Project,
+    sources: &Sources,
+    stretched: Option<&StretchCache>,
+    start: f64,
+    step: f64,
+    out: &mut [f32],
+) -> [f32; 2] {
     out.fill(0.0);
     let frames = out.len() / 2;
-    if frames == 0 {
-        return [0.0; 2];
-    }
     let end = start + step * frames as f64;
-    let (low, high) = (start.min(end), start.max(end));
-    let (start_time, end_time) = (Time::from_secs_f64(start), Time::from_secs_f64(end));
+    let (low, high) = (Time::from_secs_f64(start.min(end)), Time::from_secs_f64(start.max(end)));
+    // Index of the first frame at or past `time`, in playing order.
+    let frame_at = |time: Time| (((time.as_secs_f64() - start) / step - 1e-6).ceil().max(0.0) as usize).min(frames);
 
     let any_solo = project.tracks.iter().any(|track| track.kind == TrackKind::Audio && track.solo);
     let audible = project
@@ -198,36 +246,45 @@ pub fn mix_block_with(
 
     for track in audible {
         let gains = track_gains(track);
-        for event in &track.events {
-            let (event_start, event_end) = (event.start.as_secs_f64(), event.end().as_secs_f64());
-            if event_end <= low || event_start >= high {
-                continue;
-            }
+        let breaks = level_breaks(track, low, high);
+        for event in track.events.iter().filter(|event| event.start < high && low < event.end()) {
             let Some(source) = event.audio_source().and_then(|source| sources.get(&source)) else { continue };
-            let level_start = event_level(track, event, start_time);
-            let level_end = event_level(track, event, end_time);
-            if level_start == 0.0 && level_end == 0.0 {
-                continue;
-            }
+            let (event_start, event_end) = (event.start.as_secs_f64(), event.end().as_secs_f64());
             let source_offset = event.source_offset.as_secs_f64();
             let pitch_kept = stretched.and_then(|cache| cache.get(event));
-            for (index, frame) in out.as_chunks_mut::<2>().0.iter_mut().enumerate() {
-                let time = start + step * index as f64;
-                if time < event_start || time >= event_end {
+            let [open_start, open_end] = open_edges(track, event);
+
+            for span in breaks.windows(2) {
+                let (from, to) = (span[0], span[1]);
+                // An event covers a span entirely or not at all.
+                let (level_from, level_to) =
+                    (event_level(track, event, from), event_level(track, event, to - Time::from_ticks(1)));
+                if level_from == 0.0 && level_to == 0.0 {
                     continue;
                 }
-                let elapsed = if event.reversed { event_end - time } else { time - event_start };
-                let source_seconds = source_offset + elapsed * event.rate;
-                let progress = index as f32 / frames as f32;
-                let level = level_start + (level_end - level_start) * progress;
-                let [left, right] = match pitch_kept {
-                    // The stretched audio plays at normal speed: one second
-                    // of it stands for `rate` seconds of source.
-                    Some((audio, from)) => audio.sample((source_seconds - from) / event.rate * f64::from(PCM_RATE)),
-                    None => source.sample(source_seconds * f64::from(PCM_RATE)),
-                };
-                frame[0] += left * level * gains[0];
-                frame[1] += right * level * gains[1];
+                let (from_seconds, length) = (from.as_secs_f64(), (to - from).as_secs_f64());
+                let covered = if step > 0.0 { frame_at(from)..frame_at(to) } else { frame_at(to)..frame_at(from) };
+                for index in covered {
+                    let time = start + step * index as f64;
+                    let progress = ((time - from_seconds) / length).clamp(0.0, 1.0) as f32;
+                    let mut level = level_from + (level_to - level_from) * progress;
+                    if open_start {
+                        level *= ((time - event_start) / DECLICK).clamp(0.0, 1.0) as f32;
+                    }
+                    if open_end {
+                        level *= ((event_end - time) / DECLICK).clamp(0.0, 1.0) as f32;
+                    }
+                    let elapsed = if event.reversed { event_end - time } else { time - event_start };
+                    let source_seconds = source_offset + elapsed * event.rate;
+                    let [left, right] = match pitch_kept {
+                        // The stretched audio plays at normal speed: one second
+                        // of it stands for `rate` seconds of source.
+                        Some((audio, from)) => audio.sample((source_seconds - from) / event.rate * f64::from(PCM_RATE)),
+                        None => source.sample(source_seconds * f64::from(PCM_RATE)),
+                    };
+                    out[index * 2] += left * level * gains[0];
+                    out[index * 2 + 1] += right * level * gains[1];
+                }
             }
         }
     }
@@ -424,6 +481,46 @@ mod tests {
         for time in [8.2, 9.0, 9.7] {
             assert!(near(fixture.left(time, 8)[0], 0.5), "at {time}");
         }
+    }
+
+    #[test]
+    fn a_cut_is_exact_whatever_the_block_size_and_the_direction() {
+        // The same sound split at 1 s and 2.0001 s, off any block boundary.
+        let mut fixture = Fixture::new();
+        for (start, length) in [(0.0, 1.0), (1.0, 1.0001), (2.0001, 1.0)] {
+            fixture.add(constant(16_384, 16_384, 10.0), start, length);
+        }
+        // Playback, then exports at 60 and 25 frames per second.
+        for block in [256, 800, 1920] {
+            for speed in [1.0, -1.0] {
+                let mut position = if speed > 0.0 { 0.5 } else { 2.5 };
+                while (0.5..=2.5).contains(&position) {
+                    let out = fixture.mix(position, speed, block);
+                    assert!(out.iter().all(|sample| near(*sample, 0.5)), "block {block} at {position}, speed {speed}");
+                    position += speed * block as f64 / RATE;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_level_does_not_dip_where_an_event_covers_another() {
+        let mut fixture = Fixture::new();
+        fixture.add(constant(16_384, 16_384, 10.0), 0.0, 4.0);
+        fixture.add(constant(16_384, 16_384, 10.0), 1.003, 1.0);
+        assert!(fixture.left(0.9, 60_000).iter().all(|sample| near(*sample, 0.5)));
+    }
+
+    #[test]
+    fn sound_next_to_silence_starts_and_stops_with_a_short_ramp() {
+        let mut fixture = Fixture::new();
+        fixture.add(constant(16_384, 16_384, 10.0), 1.0, 1.0);
+        let out = fixture.left(0.99, (RATE * 1.02) as usize);
+        assert!(out.windows(2).all(|pair| (pair[1] - pair[0]).abs() < 0.02), "no jump");
+        // At full level one millisecond in, and until one millisecond before the end.
+        let sounding = out.iter().filter(|sample| near(**sample, 0.5)).count();
+        assert!((sounding as f64 / RATE - 0.998).abs() < 1e-3, "{sounding}");
+        assert_eq!((out[0], out[out.len() - 1]), (0.0, 0.0));
     }
 
     #[test]

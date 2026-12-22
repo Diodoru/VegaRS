@@ -247,6 +247,11 @@ impl VideoReader {
         self.frame_rate
     }
 
+    /// Index of the last frame read, if any.
+    pub fn position(&self) -> Option<i64> {
+        self.last.as_ref().map(|frame| frame.index)
+    }
+
     /// Whether the file is a still image: it has a single frame.
     pub fn is_still(&self) -> bool {
         self.still
