@@ -35,6 +35,7 @@ pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<E
         right.source_offset = source_at_cut;
     }
     right.fade_in.length = Time::ZERO;
+    right.transition = None;
     right.clamp_fades();
     let (cut, whole) = (at - left.start, left.length);
     right.slice_envelope(cut, whole);

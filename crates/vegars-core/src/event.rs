@@ -9,6 +9,7 @@ use crate::ids::{EventId, GroupId, MediaId};
 use crate::media::AudioSource;
 use crate::time::Time;
 use crate::transform::{self, Transform2D, TransformKey};
+use crate::transition::Transition;
 
 /// Slowest and fastest playback rates reachable by time-stretching.
 pub const MIN_RATE: f64 = 0.25;
@@ -157,6 +158,10 @@ pub struct Event {
     /// empty they animate the pan/crop instead of `transform`.
     #[serde(default)]
     pub transform_keys: Vec<TransformKey>,
+    /// How this event replaces the one it overlaps at its start; `None` for
+    /// a plain crossfade. Kept while nothing overlaps.
+    #[serde(default)]
+    pub transition: Option<Transition>,
 }
 
 fn yes() -> bool {
@@ -185,6 +190,7 @@ impl Event {
             preserve_pitch: true,
             transform: Transform2D::default(),
             transform_keys: Vec::new(),
+            transition: None,
         }
     }
 

@@ -4,12 +4,12 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vegars_core::{MediaId, Time, Transform2D, VideoFx};
+use vegars_core::{BlendMode, Direction, MediaId, Time, Transform2D, Transition, TransitionKind, VideoFx};
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
 use vegars_media::{PixelLayout, VideoFrame};
 
 use crate::compositor::{Compositor, FrameSource};
-use crate::scene::{Adjustment, Layer, LayerContent, Scene, TrackScene};
+use crate::scene::{Adjustment, Layer, LayerContent, Scene, TrackScene, TransitionScene};
 use crate::testutil::device;
 
 #[derive(Default)]
@@ -66,7 +66,7 @@ fn solid(color: [f32; 3], gain: f32) -> Layer {
 }
 
 fn track(layers: Vec<Layer>) -> TrackScene {
-    TrackScene { level: 1.0, adjustments: Vec::new(), layers }
+    TrackScene { level: 1.0, layers, ..Default::default() }
 }
 
 fn media(id: u64) -> Layer {
@@ -146,7 +146,7 @@ fn colour_grading_matches_the_cpu_reference() {
 #[test]
 fn an_adjustment_event_grades_the_tracks_below_it_only() {
     let fx = VideoFx { saturation: 0.0, ..Default::default() };
-    let adjust = |amount| TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount }], layers: Vec::new() };
+    let adjust = |amount| TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount }], ..Default::default() };
     let below = || track(vec![solid(ORANGE, 1.0)]);
 
     let Some(full) = render(&Scene { tracks: vec![below(), adjust(1.0)] }) else { return };
@@ -266,7 +266,7 @@ fn blur_spreads_edges_and_leaves_flat_areas_alone() {
     adjusted.tracks.push(TrackScene {
         level: 1.0,
         adjustments: vec![Adjustment { fx, amount: 1.0 }],
-        layers: Vec::new(),
+        ..Default::default()
     });
     let through = render_with(&adjusted, &mut frames, (32, 32)).unwrap();
     assert!((through.at(16, 16)[0] - 0.5).abs() < 0.08);
@@ -327,4 +327,102 @@ fn resizing_reports_when_the_output_texture_changes() {
     assert_eq!(compositor.size(), (64, 36));
     assert!(compositor.resize(32, 18));
     assert!(compositor.output_view().is_some());
+}
+
+/// Left half `left`, right half `right`, as an RGBA picture of the frame's shape.
+fn halves(left: [f32; 3], right: [f32; 3]) -> Arc<VideoFrame> {
+    let texel = |[r, g, b]: [f32; 3]| [r, g, b, 1.0].map(|channel| (channel * 255.0).round() as u8);
+    let row: Vec<u8> = (0..64).flat_map(|x| texel(if x < 32 { left } else { right })).collect();
+    frame(64, 36, PixelLayout::Rgba, vec![row.repeat(36)])
+}
+
+const RED: [f32; 3] = [0.8, 0.1, 0.1];
+const GREEN: [f32; 3] = [0.1, 0.7, 0.2];
+const BLUE: [f32; 3] = [0.1, 0.2, 0.9];
+const YELLOW: [f32; 3] = [0.9, 0.8, 0.1];
+
+/// From red | green to blue | yellow.
+fn transition(kind: TransitionKind, direction: Direction, progress: f32) -> Option<Picture> {
+    let mut frames = Frames::default();
+    frames.0.insert(MediaId(1), halves(RED, GREEN));
+    frames.0.insert(MediaId(2), halves(BLUE, YELLOW));
+    let transition = TransitionScene {
+        transition: Transition { kind, direction },
+        progress,
+        outgoing: media(1),
+        incoming: media(2),
+    };
+    let track = TrackScene { level: 1.0, transition: Some(transition), ..Default::default() };
+    render_with(&Scene { tracks: vec![track] }, &mut frames, (64, 36))
+}
+
+#[test]
+fn every_transition_starts_with_one_picture_and_ends_with_the_other() {
+    for kind in TransitionKind::ALL {
+        for direction in Direction::ALL {
+            for (progress, left, right) in [(0.0, RED, GREEN), (1.0, BLUE, YELLOW)] {
+                let Some(picture) = transition(kind, direction, progress) else { return };
+                for (x, y) in [(1, 1), (20, 18), (28, 34)] {
+                    let case = format!("{kind:?} {direction:?} at {progress}, ({x}, {y})");
+                    assert!(close(picture.at(x, y), left), "{case}: {:?}", picture.at(x, y));
+                    assert!(close(picture.at(63 - x, y), right), "{case}: {:?}", picture.at(63 - x, y));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn transitions_go_through_what_their_name_says() {
+    use Direction::{Down, Left, Right};
+    let Some(black) = transition(TransitionKind::DipToBlack, Left, 0.5) else { return };
+    let at = |kind, direction, progress, x, y| transition(kind, direction, progress).unwrap().at(x, y);
+    assert!(close(black.centre(), [0.0; 3]));
+    assert!(close(at(TransitionKind::DipToWhite, Left, 0.5, 10, 10), [1.0; 3]));
+    assert!(close(at(TransitionKind::DipToBlack, Left, 0.25, 10, 10), RED.map(|channel| channel / 2.0)));
+    assert!(close(at(TransitionKind::Flash, Left, 0.5, 10, 10), [1.0; 3]));
+
+    // A wipe to the right uncovers the left first; downwards, the top.
+    assert!(close(at(TransitionKind::Wipe, Right, 0.25, 4, 18), BLUE));
+    assert!(close(at(TransitionKind::Wipe, Right, 0.25, 40, 18), GREEN));
+    assert!(close(at(TransitionKind::Wipe, Down, 0.5, 4, 4), BLUE));
+    assert!(close(at(TransitionKind::Wipe, Down, 0.5, 4, 32), RED));
+
+    // Pushed to the left by half a frame: the right half of one picture, then
+    // the left half of the other.
+    assert!(close(at(TransitionKind::Push, Left, 0.5, 10, 18), GREEN));
+    assert!(close(at(TransitionKind::Push, Left, 0.5, 50, 18), BLUE));
+    // Slid over, the first picture does not move.
+    assert!(close(at(TransitionKind::Slide, Left, 0.5, 10, 18), RED));
+    assert!(close(at(TransitionKind::Slide, Left, 0.5, 50, 18), BLUE));
+
+    // The zoom keeps the vertical edge in the middle, and mixes both pictures.
+    let zoom = at(TransitionKind::Zoom, Left, 0.5, 26, 18);
+    assert!(close(zoom, [0, 1, 2].map(|i| (RED[i] + BLUE[i]) / 2.0)), "{zoom:?}");
+    // Swinging, everything is blurred together.
+    let whip = transition(TransitionKind::WhipPan, Left, 0.5).unwrap();
+    let steps = (1..64).map(|x| {
+        let (a, b) = (whip.at(x - 1, 18), whip.at(x, 18));
+        (0..3).map(|i| (a[i] - b[i]).abs()).fold(0.0, f32::max)
+    });
+    assert!(steps.fold(0.0, f32::max) < 0.12, "no sharp edge is left");
+}
+
+#[test]
+fn blend_modes_match_the_cpu_reference() {
+    for blend in BlendMode::ALL {
+        for (below, above) in [(ORANGE, TEAL), (TEAL, ORANGE), ([0.9, 0.5, 0.0], [0.7, 0.2, 1.0])] {
+            for level in [1.0, 0.4] {
+                let upper = TrackScene { level, blend, ..track(vec![solid(above, 1.0)]) };
+                let scene = Scene { tracks: vec![track(vec![solid(below, 1.0)]), upper] };
+                let Some(picture) = render(&scene) else { return };
+                let blended = blend.blend(below, above);
+                let expected = [0, 1, 2].map(|i| below[i] + (blended[i] - below[i]) * level);
+                assert!(close(picture.centre(), expected), "{blend:?} at {level}: {:?}", picture.centre());
+            }
+        }
+    }
+    // Over nothing, a track shows as it is, whatever its mode.
+    let alone = TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
+    assert!(close(render(&Scene { tracks: vec![alone] }).unwrap().centre(), ORANGE));
 }
