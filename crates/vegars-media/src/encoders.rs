@@ -12,6 +12,7 @@ use ffmpeg_next::util::color;
 use ffmpeg_next::{codec, encoder, frame, Dictionary, Packet, Rational};
 use vegars_core::FrameRate;
 
+use crate::color::ColorMatrix;
 use crate::error::MediaError;
 use crate::probe;
 
@@ -108,6 +109,20 @@ pub(crate) struct VideoFormat {
     pub height: u32,
     pub frame_rate: FrameRate,
     pub rate: RateControl,
+    /// What the pixels stand for.
+    pub matrix: ColorMatrix,
+    pub full_range: bool,
+    /// Frames between two key frames, for files read in any order; `None` for
+    /// the usual two seconds, for files played from start to end.
+    pub key_interval: Option<u32>,
+}
+
+impl VideoFormat {
+    /// Pictures as exports produce them: BT.709 in video range.
+    pub fn export(width: u32, height: u32, frame_rate: FrameRate, rate: RateControl) -> Self {
+        let matrix = ColorMatrix::Bt709;
+        Self { width, height, frame_rate, rate, matrix, full_range: false, key_interval: None }
+    }
 }
 
 impl VideoEncoder {
@@ -186,9 +201,19 @@ impl VideoEncoder {
             RateControl::Bitrate(bits) => bits,
             RateControl::Quality(_) => 0,
         });
-        video.set_gop((format.frame_rate.as_f64() * 2.0).round().max(1.0) as u32);
-        video.set_colorspace(color::Space::BT709);
-        video.set_color_range(color::Range::MPEG);
+        match format.key_interval {
+            Some(frames) => {
+                video.set_gop(frames);
+                // Frames that depend on later ones would slow seeking down.
+                video.set_max_b_frames(0);
+            }
+            None => video.set_gop((format.frame_rate.as_f64() * 2.0).round().max(1.0) as u32),
+        }
+        video.set_colorspace(match format.matrix {
+            ColorMatrix::Bt709 => color::Space::BT709,
+            ColorMatrix::Bt601 => color::Space::SMPTE170M,
+        });
+        video.set_color_range(if format.full_range { color::Range::JPEG } else { color::Range::MPEG });
         if global_header {
             video.set_flags(codec::Flags::GLOBAL_HEADER);
         }
@@ -202,12 +227,8 @@ impl VideoEncoder {
     /// Whether the encoder really works here: a few pictures go through it.
     pub fn works(self) -> bool {
         // Hardware encoders refuse tiny pictures.
-        let format = VideoFormat {
-            width: 640,
-            height: 360,
-            frame_rate: FrameRate::FPS_30,
-            rate: RateControl::Quality(self.codec.default_quality()),
-        };
+        let quality = RateControl::Quality(self.codec.default_quality());
+        let format = VideoFormat::export(640, 360, FrameRate::FPS_30, quality);
         let trial = || -> Result<bool, ffmpeg::Error> {
             let mut encoder = self.open(&format, false)?;
             let mut packets = 0;
@@ -320,8 +341,7 @@ mod tests {
     #[test]
     fn an_encoder_that_refuses_the_pictures_is_replaced() {
         // No hardware encoder takes pictures this small, on any machine.
-        let format =
-            VideoFormat { width: 16, height: 16, frame_rate: FrameRate::FPS_25, rate: RateControl::Quality(40) };
+        let format = VideoFormat::export(16, 16, FrameRate::FPS_25, RateControl::Quality(40));
         let wanted = VideoEncoder::find("hevc_nvenc").unwrap();
         let (used, _) = open_or_fall_back(wanted, &format, true).unwrap();
         assert_eq!(used, FALLBACK);
