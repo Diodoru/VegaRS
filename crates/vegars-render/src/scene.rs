@@ -12,7 +12,12 @@ use vegars_core::{
 #[derive(Clone, Debug, PartialEq)]
 pub enum LayerContent {
     /// A frame of a video or image file, at a position in that media.
-    Media { media: MediaId, source: Time },
+    Media {
+        media: MediaId,
+        source: Time,
+        /// The event plays its media backwards.
+        reversed: bool,
+    },
     /// A flat RGBA colour (straight alpha, `0..=1`).
     Solid { color: [f32; 4] },
     /// A title.
@@ -124,7 +129,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
                 project.media(media)?.video?;
-                LayerContent::Media { media, source: event.source_time_at(time) }
+                LayerContent::Media { media, source: event.source_time_at(time), reversed: event.reversed }
             }
             None => {
                 let [r, g, b] = placeholder_rgb(content_seed(event));
@@ -298,7 +303,10 @@ mod tests {
         }
 
         let scene = build_scene(&project, secs(12.0));
-        assert_eq!(scene.tracks[0].layers[0].content, LayerContent::Media { media: clip, source: secs(9.0) });
+        assert_eq!(
+            scene.tracks[0].layers[0].content,
+            LayerContent::Media { media: clip, source: secs(9.0), reversed: false }
+        );
 
         project.event_mut(id).unwrap().media = Some(sound);
         assert!(build_scene(&project, secs(12.0)).tracks.is_empty());
