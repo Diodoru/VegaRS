@@ -22,6 +22,7 @@ use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
 use crate::track::TrackKind;
 use crate::transform::{Transform2D, TransformKey};
+use crate::transition::{BlendMode, Transition};
 
 /// An undoable change to a project.
 pub trait Command: fmt::Debug + Send {
@@ -171,6 +172,15 @@ pub enum Edit {
         ids: Vec<EventId>,
         curve: FadeCurve,
     },
+    /// How events replace the one they overlap; `None` for a plain crossfade.
+    SetTransition {
+        ids: Vec<EventId>,
+        transition: Option<Transition>,
+    },
+    SetTrackBlend {
+        track: TrackId,
+        blend: BlendMode,
+    },
     /// Flat level of events without keyframes.
     SetEventGain {
         ids: Vec<EventId>,
@@ -289,6 +299,9 @@ impl Edit {
             Edit::SetFadeIn { .. } => "Fade In",
             Edit::SetFadeOut { .. } => "Fade Out",
             Edit::SetFadeCurves { .. } => "Fade Curve",
+            Edit::SetTransition { transition: None, .. } => "Delete Transition",
+            Edit::SetTransition { .. } => "Transition",
+            Edit::SetTrackBlend { .. } => "Track Blend Mode",
             Edit::SetEventGain { .. } | Edit::OffsetEnvelope { .. } => "Event Level",
             Edit::SetEnvelopePoint { .. } => "Envelope Point",
             Edit::RemoveEnvelopePoint { .. } => "Delete Envelope Point",
@@ -364,6 +377,8 @@ impl Edit {
             Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
             Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
             Edit::SetFadeCurves { ids, curve } => ops::set_fade_curves(project, ids, *curve)?,
+            Edit::SetTransition { ids, transition } => ops::set_transition(project, ids, *transition)?,
+            Edit::SetTrackBlend { track, blend } => ops::set_track_blend(project, *track, *blend)?,
             Edit::SetEventGain { ids, gain } => ops::set_event_gain(project, ids, *gain)?,
             Edit::SetEnvelopePoint { id, index, point } => ops::set_envelope_point(project, *id, *index, *point)?,
             Edit::RemoveEnvelopePoint { id, index } => ops::remove_envelope_point(project, *id, *index)?,

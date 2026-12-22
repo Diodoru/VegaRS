@@ -13,6 +13,7 @@ pub mod ripple;
 pub mod settings;
 pub mod split;
 pub mod track;
+pub mod transition;
 
 pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
 pub use edit::{
@@ -30,3 +31,4 @@ pub use ripple::{delete_events, insert_event, insert_events};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
 pub use track::{duplicate_track, rename_track, set_track_color};
+pub use transition::{set_track_blend, set_transition};
