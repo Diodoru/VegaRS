@@ -805,6 +805,7 @@ fn label_fr(label: &str) -> &str {
         "Insert Track Envelope" => "Insérer une enveloppe de piste",
         "Delete Track Envelope" => "Supprimer l'enveloppe de piste",
         "Track Envelope" => "Enveloppe de piste",
+        "Track FX" => "Effets de la piste",
         "Master Bus" => "Bus master",
         "Relink Media" => "Relocaliser un média",
         "Project Properties" => "Propriétés du projet",

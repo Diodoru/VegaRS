@@ -362,7 +362,11 @@ impl RenderDialog {
             let (done, total) = job.progress().frames();
             ui.add(
                 ProgressBar::new(job.progress().fraction())
-                    .text(format!("{done} / {total} images"))
+                    .text(if job.progress().is_measuring() {
+                        "Mesure du volume sonore...".to_owned()
+                    } else {
+                        format!("{done} / {total} images")
+                    })
                     .desired_width(440.0),
             );
             if ui.button("Annuler").clicked() {

@@ -11,9 +11,10 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use vegars_core::{event_gain_at, AudioSource, Event, Project, Time, Track, TrackKind};
+use vegars_core::{event_gain_at, AudioSource, Event, Project, Time, Track, TrackId, TrackKind};
 
 use crate::dsp::limiter::Limiter;
+use crate::dsp::track_fx::TrackFx;
 use crate::gate::Gate;
 use crate::pcm::{PcmSnapshot, PcmWindow, PCM_RATE};
 use crate::stretch::StretchMap;
@@ -256,14 +257,31 @@ pub struct Mixer {
     next: Option<(f64, f64)>,
     /// `None` when the master bus has no limiter.
     limiter: Option<Limiter>,
-    /// The sound of the track being mixed.
-    bus: Vec<f32>,
+    /// Gain of the mix before the limiter.
+    gain: f32,
+    /// Effects at work, for the tracks that have some.
+    fx: HashMap<TrackId, TrackFx>,
+    /// The sound of each audible track.
+    buses: Vec<Vec<f32>>,
 }
 
 impl Mixer {
     /// A mixer for a device or a file playing `sample_rate` frames per second.
     pub fn new(sample_rate: u32) -> Self {
-        Self { sample_rate: f64::from(sample_rate), next: None, limiter: None, bus: Vec::new() }
+        Self {
+            sample_rate: f64::from(sample_rate),
+            next: None,
+            limiter: None,
+            gain: 1.0,
+            fx: HashMap::new(),
+            buses: Vec::new(),
+        }
+    }
+
+    /// Turn the whole mix up or down before the limiter.
+    pub fn with_gain(mut self, gain: f32) -> Self {
+        self.gain = gain;
+        self
     }
 
     /// Mix interleaved stereo frames into `out`.
@@ -290,6 +308,7 @@ impl Mixer {
         let continues = self.next.is_some_and(|(next, same)| same == step && (next - start).abs() < step.abs() / 2.0);
         if !continues || limiting != self.limiter.is_some() {
             self.limiter = limiting.then(|| Limiter::new(self.sample_rate));
+            self.fx.clear();
             // The limiter gives back what it received a few milliseconds
             // earlier: feed it that much in advance, for the sound to be heard
             // at its place.
@@ -323,6 +342,7 @@ impl Mixer {
         }
         let ceiling = project.master.limiter.ceiling();
         for frame in out.as_chunks_mut::<2>().0 {
+            *frame = frame.map(|sample| sample * self.gain);
             if let Some(limiter) = &mut self.limiter {
                 *frame = limiter.push(*frame, ceiling);
             }
@@ -349,15 +369,41 @@ impl Mixer {
             .tracks
             .iter()
             .filter(|track| track.kind == TrackKind::Audio && !track.mute && (!any_solo || track.solo));
-        for track in audible {
-            self.bus.clear();
-            self.bus.resize(out.len(), 0.0);
-            if !mix_events(track, sources, stretched, start, step, &mut self.bus) {
+        let audible: Vec<&Track> = audible.map(|track| track.as_ref()).collect();
+        self.fx.retain(|id, _| audible.iter().any(|track| track.id == *id && track.audio_fx.is_active()));
+
+        self.buses.resize_with(audible.len(), Vec::new);
+        let mut heard = Vec::with_capacity(audible.len());
+        for (track, bus) in audible.iter().zip(&mut self.buses) {
+            bus.clear();
+            bus.resize(out.len(), 0.0);
+            heard.push(mix_events(track, sources, stretched, start, step, bus));
+        }
+        // What ducks a track is listened to before any effect, so that the
+        // order of the tracks does not matter.
+        let time = Time::from_secs_f64(start);
+        let keys: Vec<Vec<f32>> = audible
+            .iter()
+            .map(|track| {
+                let ducking = track.audio_fx.ducking;
+                let source = ducking.source.filter(|_| ducking.enabled);
+                let Some(index) = audible.iter().position(|other| Some(other.id) == source) else { return Vec::new() };
+                let level = audible[index].level_at(time);
+                let frames = self.buses[index].as_chunks::<2>().0.iter();
+                frames.map(|[left, right]| left.abs().max(right.abs()) * level).collect()
+            })
+            .collect();
+
+        for (((track, bus), heard), key) in audible.iter().zip(&mut self.buses).zip(heard).zip(&keys) {
+            if track.audio_fx.is_active() {
+                // Also in silence: effects have to settle down.
+                self.fx.entry(track.id).or_default().process(&track.audio_fx, self.sample_rate, key, bus);
+            } else if !heard {
                 continue;
             }
-            let from = track_gains(track, Time::from_secs_f64(start));
+            let from = track_gains(track, time);
             let to = track_gains(track, Time::from_secs_f64(end));
-            for (index, (mixed, sample)) in out.iter_mut().zip(&self.bus).enumerate() {
+            for (index, (mixed, sample)) in out.iter_mut().zip(bus.iter()).enumerate() {
                 let (progress, channel) = ((index / 2) as f32 / frames as f32, index % 2);
                 *mixed += sample * (from[channel] + (to[channel] - from[channel]) * progress);
             }
@@ -431,7 +477,7 @@ fn mix_events(
 
 #[cfg(test)]
 mod tests {
-    use vegars_core::{ops, EventId, EventSpec, TrackId};
+    use vegars_core::{ops, EventId, EventSpec};
 
     use super::*;
     use crate::pcm::PcmStore;
@@ -625,6 +671,51 @@ mod tests {
                 last = Some(*sample);
             }
         }
+    }
+
+    #[test]
+    fn music_makes_room_for_the_voice_whatever_the_order_of_the_tracks() {
+        for voice_first in [true, false] {
+            let mut fixture = Fixture::new();
+            let second = fixture.project.add_track(TrackKind::Audio, "Audio 2");
+            let (voice, music) = if voice_first { (fixture.track, second) } else { (second, fixture.track) };
+            // On different channels, to tell them apart.
+            fixture.add_on(voice, constant(0, 8192, 10.0), 4.0, 2.0);
+            fixture.add_on(music, constant(16_384, 0, 20.0), 0.0, 10.0);
+            let mut fx = vegars_core::AudioFx::default();
+            fx.ducking = vegars_core::Ducking { enabled: true, source: Some(voice), amount_db: 12.0, ..fx.ducking };
+            ops::set_track_audio_fx(&mut fixture.project, music, fx).unwrap();
+
+            let music_at = |fixture: &Fixture, seconds: f64| {
+                let out = fixture.mix(0.0, 1.0, (seconds * RATE) as usize);
+                out[out.len() - 2]
+            };
+            assert!(near(music_at(&fixture, 3.9), 0.5), "nobody speaks");
+            assert!(near(music_at(&fixture, 5.5), 0.5 * 0.2512), "{}", music_at(&fixture, 5.5));
+            assert!(near(music_at(&fixture, 9.9), 0.5), "{}", music_at(&fixture, 9.9));
+            // A voice that is not heard does not count.
+            fixture.project.track_mut(voice).unwrap().mute = true;
+            assert!(near(music_at(&fixture, 5.5), 0.5));
+            fixture.project.track_mut(voice).unwrap().mute = false;
+            fixture.project.track_mut(voice).unwrap().level = 0.001;
+            assert!(near(music_at(&fixture, 5.5), 0.5));
+        }
+    }
+
+    #[test]
+    fn effects_start_afresh_when_playback_jumps() {
+        let mut fixture = Fixture::new();
+        fixture.add(tone(), 0.0, 3.0);
+        let mut fx = vegars_core::AudioFx::default();
+        fx.compressor = vegars_core::Compressor { enabled: true, threshold_db: -30.0, ..fx.compressor };
+        ops::set_track_audio_fx(&mut fixture.project, fixture.track, fx).unwrap();
+        let fresh = fixture.mix(2.0, 1.0, 4800);
+        let mut mixer = Mixer::new(PCM_RATE);
+        let mut out = vec![0.0; 9600];
+        for start in [0.0, 0.1, 2.0] {
+            mixer.mix(&fixture.project, &fixture.sources, None, start, 1.0 / RATE, &mut out);
+        }
+        assert_eq!(out, fresh);
     }
 
     #[test]

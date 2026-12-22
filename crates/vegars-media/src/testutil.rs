@@ -68,6 +68,19 @@ fn run_ffmpeg(name: &str, arguments: &[&str]) -> Option<PathBuf> {
     status.success().then_some(path)
 }
 
+/// Integrated loudness of a file according to the `ffmpeg` executable, in LUFS.
+pub fn loudness_of(path: &Path) -> Option<f32> {
+    let output = Command::new(ffmpeg_executable()?)
+        .args(["-hide_banner", "-nostats", "-i"])
+        .arg(path)
+        .args(["-af", "ebur128", "-f", "null", "-"])
+        .output()
+        .ok()?;
+    // The summary comes last: "I:         -23.0 LUFS".
+    let log = String::from_utf8_lossy(&output.stderr).into_owned();
+    log.rsplit_once("I:")?.1.split_whitespace().next()?.parse().ok()
+}
+
 /// A 64x48 still image filled with `color` (an FFmpeg colour name or `0xRRGGBB`).
 pub fn make_test_image(name: &str, color: &str) -> Option<PathBuf> {
     let source = format!("color=c={color}:size=64x48");

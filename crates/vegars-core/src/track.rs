@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::audio_fx::AudioFx;
 use crate::envelope::{Envelope, EnvelopeKind};
 use crate::event::Event;
 use crate::ids::{EventId, TrackId};
@@ -48,6 +49,9 @@ pub struct Track {
     /// [`Track::sort_events`] to preserve the ordering.
     pub events: Vec<Event>,
     pub envelopes: Vec<Envelope>,
+    /// Effects of an audio track.
+    #[serde(default)]
+    pub audio_fx: AudioFx,
     /// Height of the track lane in the timeline, in points.
     #[serde(default = "default_height")]
     pub height: f32,
@@ -74,6 +78,7 @@ impl Track {
             pan: 0.0,
             events: Vec::new(),
             envelopes: Vec::new(),
+            audio_fx: AudioFx::default(),
             height: DEFAULT_TRACK_HEIGHT,
         }
     }
