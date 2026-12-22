@@ -116,6 +116,7 @@ fn header_menu(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut Head
         state.start_rename(track);
         ui.close();
     }
+    super::blend::menu(ui, editor, track);
     ui.menu_button("Couleur de la piste", |ui| {
         ui.horizontal(|ui| {
             for [r, g, b] in TRACK_COLORS {
@@ -186,6 +187,10 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
             editor.apply(Edit::SetTrackSolo { track: track.id, solo: !track.solo });
         }
         ui.label(RichText::new(level_text(track)).color(theme::TEXT_DIM).small());
+        if track.blend != vegars_core::BlendMode::Normal {
+            let name = RichText::new(super::blend::name(track.blend)).color(theme::ACCENT).small();
+            ui.add(egui::Label::new(name).truncate()).on_hover_text("Mode de fusion de la piste");
+        }
         if track.kind == TrackKind::Audio {
             ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| pan::show(ui, editor, track));
         }
