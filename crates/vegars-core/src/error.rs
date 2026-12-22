@@ -26,6 +26,8 @@ pub enum EditError {
     TrackOutOfRange,
     #[error("events cannot move between video and audio tracks")]
     TrackKindMismatch,
+    #[error("invalid project properties: {0}")]
+    InvalidSettings(&'static str),
     #[error("nothing to do: {0}")]
     NothingToDo(&'static str),
 }
