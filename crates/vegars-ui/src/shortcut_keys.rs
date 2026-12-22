@@ -138,6 +138,7 @@ pub const COMMANDS: &[Command] = &[
     command("trim_end", "Rogner la fin au curseur", Action::TrimEnd, &[alt(Key::CloseBracket)]),
     command("group", "Grouper", Action::Group, &[plain(Key::G)]),
     command("ungroup", "Dégrouper", Action::Ungroup, &[plain(Key::U)]),
+    command("precompose", "Précomposer la sélection", Action::Precompose, &[]),
     command("marker", "Insérer un marqueur", Action::Marker, &[plain(Key::M)]),
     command("region", "Insérer une région", Action::Region, &[plain(Key::R)]),
     command("play_return", "Lecture / arrêt et retour au curseur", Action::PlayReturn, &[plain(Key::Space)]),

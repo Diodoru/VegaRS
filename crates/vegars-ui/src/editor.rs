@@ -18,6 +18,7 @@ use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks, ProxyLibrary};
 use crate::demo;
 use crate::import::{self, Placement};
 use crate::placeholder;
+use crate::precompositions::Precompositions;
 use crate::relink::Relinks;
 use crate::shortcut_keys::Keymap;
 use crate::snap;
@@ -74,6 +75,8 @@ pub struct Editor {
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Events being replaced with their render (see [`crate::precompositions`]).
+    pub precompositions: Precompositions,
     /// Offline media being given another file (see [`crate::relink`]).
     pub relinks: Relinks,
     /// Offer to adapt the project to its first video when they differ.
@@ -130,6 +133,7 @@ impl Editor {
             project_path: None,
             leave_request: None,
             pending_imports: Vec::new(),
+            precompositions: Precompositions::default(),
             relinks: Relinks::default(),
             adapt_to_first_video: true,
             settings_offer: None,
@@ -469,6 +473,7 @@ impl Editor {
                 LibraryEvent::Failed { path, error } => {
                     tracing::warn!(path = %path.display(), error, "media not read");
                     self.pending_imports.retain(|(pending, _)| *pending != path);
+                    self.precompositions.forget(&path);
                     self.cancel_relinks(&path);
                     let in_project = self.project.media.iter().any(|media| media.path == path);
                     self.status = if in_project && self.library.get(&path).is_none() {
@@ -511,6 +516,7 @@ impl Editor {
         if self.adapt_to_first_video && !had_video {
             self.offer_settings_of(path);
         }
+        self.finish_precompositions(path, info);
     }
 
     /// Offer to give the project the frame size and rate of the video at

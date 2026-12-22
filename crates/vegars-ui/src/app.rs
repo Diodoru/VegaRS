@@ -357,6 +357,8 @@ impl VegarsApp {
                 item(ui, "Coller les attributs...", Action::PasteAttributes);
                 item(ui, "Dupliquer", Action::Duplicate);
                 ui.separator();
+                item(ui, "Précomposer la sélection...", Action::Precompose);
+                ui.separator();
                 item(ui, "Découper", Action::Split);
                 item(ui, "Rogner le début au curseur", Action::TrimStart);
                 item(ui, "Rogner la fin au curseur", Action::TrimEnd);
@@ -612,6 +614,9 @@ impl eframe::App for VegarsApp {
         self.recover(&ctx, now);
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
+        if std::mem::take(&mut self.editor.precompositions.requested) {
+            self.render.precompose(&mut self.editor, gpu.is_some());
+        }
         self.render.ui(&ctx, &mut self.editor, gpu);
         self.attributes.ui(&ctx, &mut self.editor);
         self.shortcuts.ui(&ctx, &mut self.editor);
