@@ -7,6 +7,7 @@ use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
 
 use super::markers::{self, Mark};
 use crate::editor::Editor;
+use crate::panels::video_fx;
 use crate::shortcuts::{self, Action};
 
 /// What was under the pointer when the context menu was opened.
@@ -108,6 +109,11 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
         if ui.add(button).on_hover_text(hint).clicked() {
             editor.freeze_frame(now);
             ui.close();
+        }
+        for (text, fill) in [("Ajuster au cadre", false), ("Remplir le cadre", true)] {
+            if entry(ui, text, "") {
+                video_fx::frame_pictures(editor, &pictures, fill, now);
+            }
         }
         let mut animated =
             pictures.iter().all(|id| editor.project.event(*id).is_some_and(|event| !event.velocity.is_empty()));
