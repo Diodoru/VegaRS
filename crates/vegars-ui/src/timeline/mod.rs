@@ -1,6 +1,7 @@
 //! The timeline panel: track headers on the left, ruler on top, and the
 //! custom-painted lanes with their events.
 
+pub mod audio_fx;
 pub mod envelope;
 pub mod events;
 pub mod headers;
