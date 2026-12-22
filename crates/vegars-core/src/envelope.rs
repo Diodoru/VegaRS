@@ -16,6 +16,27 @@ pub enum EnvelopeKind {
     Opacity,
 }
 
+impl EnvelopeKind {
+    /// The value that changes nothing: envelopes apply on top of the volume,
+    /// the pan or the opacity of the track itself.
+    pub fn neutral(self) -> f32 {
+        match self {
+            EnvelopeKind::Volume | EnvelopeKind::Opacity => 1.0,
+            EnvelopeKind::Pan => 0.0,
+        }
+    }
+
+    /// Lowest and highest values.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            // +6 dB, like events.
+            EnvelopeKind::Volume => (0.0, 2.0),
+            EnvelopeKind::Pan => (-1.0, 1.0),
+            EnvelopeKind::Opacity => (0.0, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopePoint {
     pub time: Time,
@@ -109,7 +130,7 @@ impl Envelope {
     /// Shift every point at or after `from` by `delta` (used by ripple edits).
     pub fn shift_after(&mut self, from: Time, delta: Time) {
         for point in self.points.iter_mut().filter(|p| p.time >= from) {
-            point.time += delta;
+            point.time = (point.time + delta).max(Time::ZERO);
         }
         self.points.sort_by_key(|p| p.time);
     }

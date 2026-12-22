@@ -10,12 +10,13 @@
 use std::collections::VecDeque;
 use std::fmt;
 
-use crate::envelope::EnvelopePoint;
+use crate::envelope::{EnvelopeKind, EnvelopePoint};
 use crate::error::{EditError, EditResult};
 use crate::event::{EventContent, EventSpec};
 use crate::fade::FadeCurve;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
+use crate::master::MasterBus;
 use crate::media::MediaSource;
 use crate::ops;
 use crate::project::{Project, ProjectSettings};
@@ -75,6 +76,34 @@ pub enum Edit {
     SetTrackPan {
         track: TrackId,
         pan: f32,
+    },
+    AddTrackEnvelope {
+        track: TrackId,
+        kind: EnvelopeKind,
+    },
+    RemoveTrackEnvelope {
+        track: TrackId,
+        kind: EnvelopeKind,
+    },
+    /// Add (`index` is `None`) or move a point of a track envelope.
+    SetTrackEnvelopePoint {
+        track: TrackId,
+        kind: EnvelopeKind,
+        index: Option<usize>,
+        point: EnvelopePoint,
+    },
+    RemoveTrackEnvelopePoint {
+        track: TrackId,
+        kind: EnvelopeKind,
+        index: usize,
+    },
+    OffsetTrackEnvelope {
+        track: TrackId,
+        kind: EnvelopeKind,
+        delta: f32,
+    },
+    SetMaster {
+        master: MasterBus,
     },
     /// Give the media with the id of `source` another file: it becomes `source`.
     RelinkMedia {
@@ -269,6 +298,11 @@ impl Edit {
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
             Edit::SetTrackPan { .. } => "Track Pan",
+            Edit::AddTrackEnvelope { .. } => "Insert Track Envelope",
+            Edit::RemoveTrackEnvelope { .. } => "Delete Track Envelope",
+            Edit::SetTrackEnvelopePoint { .. } | Edit::OffsetTrackEnvelope { .. } => "Track Envelope",
+            Edit::RemoveTrackEnvelopePoint { .. } => "Delete Envelope Point",
+            Edit::SetMaster { .. } => "Master Bus",
             Edit::RelinkMedia { .. } => "Relink Media",
             Edit::SetProjectSettings { .. } => "Project Properties",
             Edit::InsertEvent { .. } => "Insert Event",
@@ -333,6 +367,18 @@ impl Edit {
             Edit::SetTrackPan { track, pan } => {
                 project.track_mut(*track)?.pan = pan.clamp(-1.0, 1.0);
             }
+            Edit::AddTrackEnvelope { track, kind } => ops::add_track_envelope(project, *track, *kind)?,
+            Edit::RemoveTrackEnvelope { track, kind } => ops::remove_track_envelope(project, *track, *kind)?,
+            Edit::SetTrackEnvelopePoint { track, kind, index, point } => {
+                ops::set_track_envelope_point(project, *track, *kind, *index, *point)?;
+            }
+            Edit::RemoveTrackEnvelopePoint { track, kind, index } => {
+                ops::remove_track_envelope_point(project, *track, *kind, *index)?;
+            }
+            Edit::OffsetTrackEnvelope { track, kind, delta } => {
+                ops::offset_track_envelope(project, *track, *kind, *delta)?;
+            }
+            Edit::SetMaster { master } => project.master = *master,
             Edit::RelinkMedia { source } => ops::relink_media(project, source.clone())?,
             Edit::SetProjectSettings { settings } => ops::set_project_settings(project, *settings)?,
             Edit::InsertEvent { track, spec } => {
