@@ -27,6 +27,7 @@ use crate::render_dialog::RenderDialog;
 use crate::shortcut_keys::Keymap;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::shortcuts_dialog::ShortcutsDialog;
+use crate::silences::SilencesDialog;
 use crate::theme;
 
 /// Answer to the "unsaved changes" question.
@@ -42,6 +43,7 @@ pub struct VegarsApp {
     dock: DockState<Tab>,
     panels: Panels,
     render: RenderDialog,
+    silences: SilencesDialog,
     attributes: AttributesDialog,
     shortcuts: ShortcutsDialog,
     /// User preferences, mirrored to `config.json`.
@@ -123,6 +125,7 @@ impl VegarsApp {
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
             render,
+            silences: SilencesDialog::default(),
             attributes: AttributesDialog::default(),
             shortcuts: ShortcutsDialog::default(),
             config,
@@ -366,6 +369,12 @@ impl VegarsApp {
                 ui.separator();
                 item(ui, "Grouper", Action::Group);
                 item(ui, "Dégrouper", Action::Ungroup);
+                ui.separator();
+                let hint = "Couper les pauses d'une piste audio, avec l'image et les sons groupés";
+                if ui.button("Supprimer les silences...").on_hover_text(hint).clicked() {
+                    self.silences.show_window(editor);
+                    ui.close();
+                }
                 if let Some(action) = action {
                     shortcuts::run(editor, action, now);
                 }
@@ -610,6 +619,7 @@ impl eframe::App for VegarsApp {
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
+        self.silences.ui(&ctx, &mut self.editor);
         self.attributes.ui(&ctx, &mut self.editor);
         self.shortcuts.ui(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.focus_fx) {

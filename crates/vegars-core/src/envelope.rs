@@ -127,6 +127,30 @@ impl Envelope {
         value_at(&self.points, time)
     }
 
+    /// Cut the time from `from` to `to` out of the envelope. What is on either
+    /// side keeps its values: they meet in a step where they differ.
+    pub fn remove_range(&mut self, from: Time, to: Time) {
+        let (Some(before), Some(after)) = (self.value_at(from), self.value_at(to)) else { return };
+        let inside = |point: &EnvelopePoint| from < point.time && point.time < to;
+        let level = before == after && !self.points.iter().any(inside);
+        let curve = self.points[self.points.partition_point(|point| point.time <= to).saturating_sub(1)].curve;
+        let points = std::mem::take(&mut self.points);
+        let (left, right): (Vec<_>, Vec<_>) =
+            points.into_iter().filter(|point| point.time < from || point.time >= to).partition(|p| p.time < from);
+        self.points = left;
+        let mut start = from;
+        if !level && from > Time::ZERO {
+            self.points.push(EnvelopePoint { time: from, value: before, curve: FadeCurve::Linear });
+            start = from + Time::from_ticks(1);
+        }
+        if !level {
+            self.points.push(EnvelopePoint { time: start, value: after, curve });
+        }
+        for point in right {
+            self.set_point(EnvelopePoint { time: (point.time - (to - from)).max(start), ..point });
+        }
+    }
+
     /// Shift every point at or after `from` by `delta` (used by ripple edits).
     pub fn shift_after(&mut self, from: Time, delta: Time) {
         for point in self.points.iter_mut().filter(|p| p.time >= from) {

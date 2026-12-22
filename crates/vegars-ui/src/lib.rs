@@ -28,6 +28,7 @@ pub mod render_dialog;
 pub mod shortcut_keys;
 pub mod shortcuts;
 pub mod shortcuts_dialog;
+pub mod silences;
 pub mod snap;
 pub mod theme;
 pub mod thumbs;
