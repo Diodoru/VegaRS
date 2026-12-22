@@ -6,6 +6,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::keyframe::{Interpolation, Keyframe};
+use crate::time::Time;
+
 /// Settings missing from a project file, because they did not exist when it
 /// was saved, are neutral.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -59,6 +62,21 @@ impl VideoFx {
         }
     }
 
+    /// The effects `t` of the way from `self` to `other`.
+    pub fn lerp(&self, other: &VideoFx, t: f32) -> VideoFx {
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        // A motion that overshoots must not leave the ranges.
+        VideoFx {
+            exposure: mix(self.exposure, other.exposure),
+            contrast: mix(self.contrast, other.contrast),
+            saturation: mix(self.saturation, other.saturation),
+            temperature: mix(self.temperature, other.temperature),
+            tint: mix(self.tint, other.tint),
+            blur: mix(self.blur, other.blur),
+        }
+        .clamped()
+    }
+
     /// Apply the colour grade to an RGB value in `0..=1`. Order: exposure,
     /// white balance, contrast, saturation. Blur is spatial and has no
     /// effect on a single colour.
@@ -76,6 +94,36 @@ impl VideoFx {
         }
         let luma = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
         out.map(|value| (luma + (value - luma) * self.saturation).clamp(0.0, 1.0))
+    }
+}
+
+/// The effects of an event at one of its instants.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FxKey {
+    /// Position of the keyframe, from the start of the event.
+    pub time: Time,
+    pub fx: VideoFx,
+    /// Shape of the change from this keyframe to the next.
+    pub interpolation: Interpolation,
+}
+
+impl Keyframe for FxKey {
+    type Value = VideoFx;
+
+    fn time(&self) -> Time {
+        self.time
+    }
+
+    fn value(&self) -> VideoFx {
+        self.fx
+    }
+
+    fn interpolation(&self) -> Interpolation {
+        self.interpolation
+    }
+
+    fn mix(from: &VideoFx, to: &VideoFx, t: f32) -> VideoFx {
+        from.lerp(to, t)
     }
 }
 

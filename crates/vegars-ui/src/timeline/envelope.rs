@@ -60,6 +60,8 @@ pub fn line(layout: &Layout, view: &TimelineView, event: &Event, area: Rect, max
         let (from, span) = (event.start + pair[0].time, pair[1].time - pair[0].time);
         times.extend((0..=STEPS).map(|step| from + Time::from_ticks(span.ticks() * step / STEPS)));
     }
+    // Curves cut with the event keep an end outside of it.
+    times.retain(|time| event.start <= *time && *time < event.end());
     times.push(event.end());
     times.sort();
     times.dedup();

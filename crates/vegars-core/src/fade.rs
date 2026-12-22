@@ -17,11 +17,25 @@ pub enum FadeCurve {
     Smooth,
     /// Inverse S-curve, steep at both ends.
     Sharp,
+    /// Nothing, then everything at once. For envelopes only: as a fade it
+    /// would be no fade.
+    Hold,
 }
 
 impl FadeCurve {
+    /// The curves of fades and crossfades.
     pub const ALL: [FadeCurve; 5] =
         [FadeCurve::Linear, FadeCurve::Fast, FadeCurve::Slow, FadeCurve::Smooth, FadeCurve::Sharp];
+
+    /// The curves from one point of an envelope to the next.
+    pub const BETWEEN_POINTS: [FadeCurve; 6] =
+        [FadeCurve::Linear, FadeCurve::Smooth, FadeCurve::Fast, FadeCurve::Slow, FadeCurve::Sharp, FadeCurve::Hold];
+
+    /// Whether a part of the curve is another curve of the same kind, so that
+    /// it can be cut anywhere without changing its shape.
+    pub(crate) fn can_be_cut(self) -> bool {
+        matches!(self, FadeCurve::Linear | FadeCurve::Hold)
+    }
 
     /// Gain of a fade-in at progress `x` (clamped to `0..=1`). Every curve is
     /// monotonic with `eval(0) == 0` and `eval(1) == 1`; a fade-out evaluates
@@ -37,6 +51,7 @@ impl FadeCurve {
                 let d = 2.0 * x - 1.0;
                 0.5 + 0.5 * d * d * d
             }
+            FadeCurve::Hold => f32::from(x >= 1.0),
         }
     }
 }
@@ -51,6 +66,7 @@ impl FadeCurve {
             FadeCurve::Slow => x * x * x / 3.0,
             FadeCurve::Smooth => x * x * x - x * x * x * x / 2.0,
             FadeCurve::Sharp => x / 2.0 + ((2.0 * x - 1.0).powi(4) - 1.0) / 16.0,
+            FadeCurve::Hold => 0.0,
         }
     }
 }
