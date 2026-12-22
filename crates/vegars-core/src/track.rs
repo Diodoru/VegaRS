@@ -122,6 +122,32 @@ impl Track {
         self.envelopes.iter().find(|e| e.kind == kind)
     }
 
+    /// Kinds of envelopes that make sense on this track.
+    pub fn envelope_kinds(&self) -> &'static [EnvelopeKind] {
+        match self.kind {
+            TrackKind::Video => &[EnvelopeKind::Opacity],
+            TrackKind::Audio => &[EnvelopeKind::Volume, EnvelopeKind::Pan],
+        }
+    }
+
+    fn envelope_value(&self, kind: EnvelopeKind, time: Time) -> f32 {
+        self.envelope(kind).and_then(|envelope| envelope.value_at(time)).unwrap_or(kind.neutral())
+    }
+
+    /// Level of the track at `time`: its fader and its envelope.
+    pub fn level_at(&self, time: Time) -> f32 {
+        let kind = match self.kind {
+            TrackKind::Video => EnvelopeKind::Opacity,
+            TrackKind::Audio => EnvelopeKind::Volume,
+        };
+        self.level * self.envelope_value(kind, time)
+    }
+
+    /// Stereo pan of the track at `time`: its slider moved by its envelope.
+    pub fn pan_at(&self, time: Time) -> f32 {
+        (self.pan + self.envelope_value(EnvelopeKind::Pan, time)).clamp(-1.0, 1.0)
+    }
+
     /// The envelope of the given kind, created empty if missing.
     pub fn envelope_mut(&mut self, kind: EnvelopeKind) -> &mut Envelope {
         let index = match self.envelopes.iter().position(|e| e.kind == kind) {

@@ -1,9 +1,10 @@
 //! Event levels: the flat gain and the keyframed level envelope drawn on
-//! each event (opacity for video, volume for audio).
+//! each event (opacity for video, volume for audio). Track envelopes, whose
+//! times are positions on the timeline.
 
-use crate::envelope::{self, EnvelopePoint};
+use crate::envelope::{self, EnvelopeKind, EnvelopePoint};
 use crate::error::{EditError, EditResult};
-use crate::ids::EventId;
+use crate::ids::{EventId, TrackId};
 use crate::project::Project;
 use crate::time::Time;
 
@@ -71,6 +72,97 @@ pub fn offset_envelope(project: &mut Project, id: EventId, delta: f32) -> EditRe
         point.value = (point.value + delta).clamp(0.0, max);
     }
     Ok(())
+}
+
+/// The points of an envelope of `track`, which must have some.
+fn track_points(project: &Project, track: TrackId, kind: EnvelopeKind) -> EditResult<Vec<EnvelopePoint>> {
+    let track = project.track(track).ok_or(EditError::TrackNotFound(track))?;
+    let points = track.envelope(kind).map(|envelope| envelope.points().to_vec()).unwrap_or_default();
+    if points.is_empty() {
+        return Err(EditError::NothingToDo("the track has no such envelope"));
+    }
+    Ok(points)
+}
+
+/// Replace the points of an envelope of `track`; without any, it goes away.
+fn set_track_points(
+    project: &mut Project,
+    track: TrackId,
+    kind: EnvelopeKind,
+    points: Vec<EnvelopePoint>,
+) -> EditResult<()> {
+    let track = project.track_mut(track)?;
+    track.envelopes.retain(|envelope| envelope.kind != kind);
+    if !points.is_empty() {
+        let envelope = track.envelope_mut(kind);
+        points.into_iter().for_each(|point| envelope.set_point(point));
+    }
+    Ok(())
+}
+
+fn within(kind: EnvelopeKind, point: EnvelopePoint) -> EnvelopePoint {
+    let (low, high) = kind.range();
+    EnvelopePoint { time: point.time.max(Time::ZERO), value: point.value.clamp(low, high), ..point }
+}
+
+/// Give an envelope to a track: a flat line that changes nothing yet.
+pub fn add_track_envelope(project: &mut Project, track: TrackId, kind: EnvelopeKind) -> EditResult<()> {
+    let found = project.track(track).ok_or(EditError::TrackNotFound(track))?;
+    if !found.envelope_kinds().contains(&kind) {
+        return Err(EditError::TrackKindMismatch);
+    }
+    if found.envelope(kind).is_some_and(|envelope| !envelope.points().is_empty()) {
+        return Err(EditError::NothingToDo("the track already has this envelope"));
+    }
+    let point = EnvelopePoint { time: Time::ZERO, value: kind.neutral(), curve: Default::default() };
+    set_track_points(project, track, kind, vec![point])
+}
+
+pub fn remove_track_envelope(project: &mut Project, track: TrackId, kind: EnvelopeKind) -> EditResult<()> {
+    track_points(project, track, kind)?;
+    set_track_points(project, track, kind, Vec::new())
+}
+
+/// Add a point (`index` is `None`) or move the point at `index`.
+pub fn set_track_envelope_point(
+    project: &mut Project,
+    track: TrackId,
+    kind: EnvelopeKind,
+    index: Option<usize>,
+    point: EnvelopePoint,
+) -> EditResult<()> {
+    let mut points = track_points(project, track, kind)?;
+    if let Some(index) = index {
+        if index >= points.len() {
+            return Err(EditError::NothingToDo("no such keyframe"));
+        }
+        points.remove(index);
+    }
+    points.push(within(kind, point));
+    // The point set last wins over one at the same time.
+    set_track_points(project, track, kind, points)
+}
+
+/// Remove a point; the envelope goes away with its last one.
+pub fn remove_track_envelope_point(
+    project: &mut Project,
+    track: TrackId,
+    kind: EnvelopeKind,
+    index: usize,
+) -> EditResult<()> {
+    let mut points = track_points(project, track, kind)?;
+    if index >= points.len() {
+        return Err(EditError::NothingToDo("no such keyframe"));
+    }
+    points.remove(index);
+    set_track_points(project, track, kind, points)
+}
+
+/// Raise or lower a whole envelope of a track.
+pub fn offset_track_envelope(project: &mut Project, track: TrackId, kind: EnvelopeKind, delta: f32) -> EditResult<()> {
+    let points = track_points(project, track, kind)?;
+    let moved = points.into_iter().map(|point| within(kind, EnvelopePoint { value: point.value + delta, ..point }));
+    set_track_points(project, track, kind, moved.collect())
 }
 
 /// Remove every keyframe and return to unity level.
@@ -169,5 +261,58 @@ mod tests {
         // Stretching to half the length plays the same shape twice as fast.
         stretch_event_end(&mut project, event, secs(5.0)).unwrap();
         assert!((level(&project, 3.5) - 0.5).abs() < 1e-6);
+    }
+
+    fn points(project: &Project, track: TrackId, kind: EnvelopeKind) -> Vec<(f64, f32)> {
+        let envelope = project.track(track).unwrap().envelope(kind);
+        envelope.map_or(Vec::new(), |envelope| {
+            envelope.points().iter().map(|point| (point.time.as_secs_f64(), point.value)).collect()
+        })
+    }
+
+    #[test]
+    fn a_track_envelope_lives_on_the_timeline() {
+        let (mut project, _) = project_with_track();
+        let track = project.add_track(crate::TrackKind::Audio, "A");
+        let kind = EnvelopeKind::Volume;
+        let at = |time: f64, value: f32| EnvelopePoint { time: secs(time), value, curve: Default::default() };
+        assert!(set_track_envelope_point(&mut project, track, kind, None, at(1.0, 1.0)).is_err());
+
+        add_track_envelope(&mut project, track, kind).unwrap();
+        assert!(add_track_envelope(&mut project, track, kind).is_err());
+        project.track_mut(track).unwrap().level = 0.5;
+        assert_eq!(project.track(track).unwrap().level_at(secs(7.0)), 0.5);
+
+        set_track_envelope_point(&mut project, track, kind, None, at(10.0, 9.0)).unwrap();
+        assert_eq!(points(&project, track, kind), [(0.0, 1.0), (10.0, 2.0)]);
+        assert_eq!(project.track(track).unwrap().level_at(secs(5.0)), 0.75);
+        // Moved past the other one, and onto it.
+        set_track_envelope_point(&mut project, track, kind, Some(0), at(12.0, 0.5)).unwrap();
+        assert_eq!(points(&project, track, kind), [(10.0, 2.0), (12.0, 0.5)]);
+        set_track_envelope_point(&mut project, track, kind, Some(0), at(12.0, 0.2)).unwrap();
+        assert_eq!(points(&project, track, kind), [(12.0, 0.2)]);
+        offset_track_envelope(&mut project, track, kind, -0.5).unwrap();
+        assert_eq!(points(&project, track, kind), [(12.0, 0.0)]);
+        remove_track_envelope_point(&mut project, track, kind, 0).unwrap();
+        assert!(project.track(track).unwrap().envelopes.is_empty());
+        assert!(remove_track_envelope(&mut project, track, kind).is_err());
+    }
+
+    #[test]
+    fn a_pan_envelope_moves_the_slider_and_tracks_only_take_their_kinds() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(crate::TrackKind::Audio, "A");
+        add_track_envelope(&mut project, audio, EnvelopeKind::Pan).unwrap();
+        let point = EnvelopePoint { time: Time::ZERO, value: -0.75, curve: Default::default() };
+        set_track_envelope_point(&mut project, audio, EnvelopeKind::Pan, Some(0), point).unwrap();
+        project.track_mut(audio).unwrap().pan = 0.25;
+        assert_eq!(project.track(audio).unwrap().pan_at(secs(1.0)), -0.5);
+        project.track_mut(audio).unwrap().pan = -0.75;
+        assert_eq!(project.track(audio).unwrap().pan_at(secs(1.0)), -1.0);
+
+        add_track_envelope(&mut project, video, EnvelopeKind::Opacity).unwrap();
+        for (track, kind) in [(video, EnvelopeKind::Pan), (audio, EnvelopeKind::Opacity)] {
+            assert_eq!(add_track_envelope(&mut project, track, kind), Err(EditError::TrackKindMismatch));
+        }
     }
 }

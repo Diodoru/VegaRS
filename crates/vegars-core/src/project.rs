@@ -15,6 +15,7 @@ use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventSpec};
 use crate::ids::{EventId, GroupId, MediaId, TrackId};
 use crate::marker::{Marker, Region};
+use crate::master::MasterBus;
 use crate::media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
 use crate::time::{FrameRate, Time};
 use crate::track::{Track, TrackKind};
@@ -55,6 +56,8 @@ pub struct Project {
     /// Auto-ripple toggle (`Ctrl+L`).
     pub auto_ripple: bool,
     pub ripple_scope: RippleScope,
+    #[serde(default = "MasterBus::absent")]
+    pub master: MasterBus,
     next_id: u64,
 }
 
@@ -75,6 +78,7 @@ impl Project {
             regions: Vec::new(),
             auto_ripple: false,
             ripple_scope: RippleScope::default(),
+            master: MasterBus::default(),
             next_id: 1,
         }
     }

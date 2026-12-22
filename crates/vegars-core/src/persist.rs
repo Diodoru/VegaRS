@@ -13,8 +13,11 @@ use crate::project::Project;
 pub const PROJECT_EXTENSION: &str = "vrs";
 
 const FORMAT: &str = "vegars-project";
-/// Version 2 lists every audio stream of a media, where version 1 had one at most.
-const VERSION: u32 = 2;
+/// Version 2 lists every audio stream of a media, where version 1 had one at
+/// most. Version 3 came with track automation, audio effects, transitions and
+/// blend modes: an earlier VegaRS would open such a project and lose them
+/// without a word.
+const VERSION: u32 = 3;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
@@ -141,6 +144,8 @@ mod tests {
         let sound = &project.tracks[1].events[0];
         assert_eq!(sound.audio_source(), Some(AudioSource::main(media.id)));
         assert_eq!(project.all_events().count(), 3);
+        // Nothing new is applied to its sound.
+        assert!(!project.master.limiter.enabled && Project::new("new").master.limiter.enabled);
 
         // Media that had no sound were written with a null.
         let json = include_str!("../tests/fixtures/version-1.vrs");
