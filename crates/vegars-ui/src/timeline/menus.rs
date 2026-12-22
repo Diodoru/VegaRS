@@ -53,35 +53,35 @@ pub(super) fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
 /// Menu of an event. It acts on the selection, which contains the event
 /// that was right-clicked.
 fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
-    for (text, shortcut, action) in [
-        ("Couper", "Ctrl+X", Action::Cut),
-        ("Copier", "Ctrl+C", Action::Copy),
-        ("Coller au curseur", "Ctrl+V", Action::Paste),
-        ("Coller les attributs...", "Ctrl+Maj+V", Action::PasteAttributes),
-        ("Dupliquer", "Ctrl+D", Action::Duplicate),
+    for (text, action) in [
+        ("Couper", Action::Cut),
+        ("Copier", Action::Copy),
+        ("Coller au curseur", Action::Paste),
+        ("Coller les attributs...", Action::PasteAttributes),
+        ("Dupliquer", Action::Duplicate),
     ] {
-        if entry(ui, text, shortcut) {
+        if entry(ui, text, &editor.keymap.text(action)) {
             shortcuts::run(editor, action, now);
         }
     }
     ui.separator();
-    if entry(ui, "Découper au curseur", "S") {
+    if entry(ui, "Découper au curseur", &editor.keymap.text(Action::Split)) {
         shortcuts::run(editor, Action::Split, now);
     }
-    if entry(ui, "Rogner le début au curseur", "Alt+[") {
+    if entry(ui, "Rogner le début au curseur", &editor.keymap.text(Action::TrimStart)) {
         editor.trim_to_cursor(now, true);
     }
-    if entry(ui, "Rogner la fin au curseur", "Alt+]") {
+    if entry(ui, "Rogner la fin au curseur", &editor.keymap.text(Action::TrimEnd)) {
         editor.trim_to_cursor(now, false);
     }
-    if entry(ui, "Supprimer", "Suppr") {
+    if entry(ui, "Supprimer", &editor.keymap.text(Action::Delete)) {
         editor.delete_selection();
     }
     ui.separator();
-    if entry(ui, "Grouper", "G") {
+    if entry(ui, "Grouper", &editor.keymap.text(Action::Group)) {
         editor.group_selection();
     }
-    if entry(ui, "Dégrouper", "U") {
+    if entry(ui, "Dégrouper", &editor.keymap.text(Action::Ungroup)) {
         editor.ungroup_selection();
     }
     ui.separator();
@@ -157,10 +157,10 @@ fn lane_menu(ui: &mut Ui, editor: &mut Editor, track_index: Option<usize>, time:
         editor.insert_generated(EventContent::default_text(), track_index, Some(time));
     }
     ui.separator();
-    if entry(ui, "Insérer un marqueur ici", "M") {
+    if entry(ui, "Insérer un marqueur ici", &editor.keymap.text(Action::Marker)) {
         editor.apply(Edit::AddMarker { time, label: String::new() });
     }
-    if entry(ui, "Tout sélectionner", "Ctrl+A") {
+    if entry(ui, "Tout sélectionner", &editor.keymap.text(Action::SelectAll)) {
         editor.select_all();
     }
 }
