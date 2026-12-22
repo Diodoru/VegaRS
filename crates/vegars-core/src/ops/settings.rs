@@ -1,7 +1,14 @@
 //! Project properties: frame size, frame rate and sample rate.
 
 use crate::error::{EditError, EditResult};
+use crate::media::VideoStreamInfo;
 use crate::project::{Project, ProjectSettings};
+use crate::time::FrameRate;
+
+/// How far, relatively, the measured rate of a video may be from a usual
+/// frame rate to be taken for it. Phones and screen recorders write files
+/// whose average rate wanders around the one they were set to.
+const RATE_TOLERANCE: f64 = 0.025;
 
 impl ProjectSettings {
     /// Smallest and largest side of the frame, in pixels.
@@ -27,6 +34,25 @@ impl ProjectSettings {
         }
         Ok(())
     }
+
+    /// These settings adapted to a video: its frame size and frame rate. What
+    /// a project cannot have, such as an enormous picture, stays as it is.
+    /// The sample rate is about the export and does not come from the video.
+    pub fn matching(&self, video: &VideoStreamInfo) -> Self {
+        let sized = Self { width: video.width & !1, height: video.height & !1, ..*self };
+        let sized = if sized.validate().is_ok() { sized } else { *self };
+
+        let measured = video.frame_rate.as_f64();
+        let distance = |rate: &FrameRate| (rate.as_f64() - measured).abs() / rate.as_f64();
+        let usual = FrameRate::STANDARD.into_iter().min_by(|a, b| distance(a).total_cmp(&distance(b)));
+        let frame_rate = usual.filter(|rate| distance(rate) <= RATE_TOLERANCE).unwrap_or(video.frame_rate);
+        let timed = Self { frame_rate, ..sized };
+        if timed.validate().is_ok() {
+            timed
+        } else {
+            sized
+        }
+    }
 }
 
 /// Change the properties of the project. Events stay where they are: the
@@ -44,7 +70,6 @@ pub fn set_project_settings(project: &mut Project, settings: ProjectSettings) ->
 mod tests {
     use super::*;
     use crate::project::testutil::*;
-    use crate::time::FrameRate;
 
     #[test]
     fn settings_change_without_moving_events() {
@@ -58,6 +83,25 @@ mod tests {
         assert_eq!(project.settings, wanted);
         assert_eq!(span(&project, event), before);
         assert!(matches!(set_project_settings(&mut project, wanted), Err(EditError::NothingToDo(_))));
+    }
+
+    #[test]
+    fn settings_adapt_to_a_video() {
+        let project = ProjectSettings { frame_rate: FrameRate::FPS_25, ..Default::default() };
+        let adapted = |width, height, frame_rate| {
+            let settings = project.matching(&VideoStreamInfo { width, height, frame_rate });
+            settings.validate().unwrap();
+            assert_eq!(settings.sample_rate, project.sample_rate);
+            (settings.width, settings.height, settings.frame_rate)
+        };
+        assert_eq!(adapted(2560, 1440, FrameRate::FPS_60), (2560, 1440, FrameRate::FPS_60));
+        assert_eq!(adapted(1080, 1920, FrameRate::NTSC_59_94), (1080, 1920, FrameRate::NTSC_59_94));
+        // A phone: odd size, and an average rate a little under 30.
+        assert_eq!(adapted(607, 1081, FrameRate::new(29_530, 1000)), (606, 1080, FrameRate::NTSC_29_97));
+        // Unusual but valid rates are kept, absurd values are not.
+        assert_eq!(adapted(640, 480, FrameRate::new(15, 1)), (640, 480, FrameRate::new(15, 1)));
+        assert_eq!(adapted(11_520, 5760, FrameRate::new(90_000, 1)), (1920, 1080, FrameRate::FPS_25));
+        assert_eq!(adapted(1280, 720, FrameRate { num: 30, den: 0 }), (1280, 720, FrameRate::FPS_25));
     }
 
     #[test]
