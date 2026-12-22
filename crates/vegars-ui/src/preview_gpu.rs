@@ -11,7 +11,7 @@ use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use vegars_core::{Event, MediaId, Project, Time};
 use vegars_media::{FrameCache, ProxyLibrary, VideoFrame};
-use vegars_render::{build_scene, Compositor, FrameSource};
+use vegars_render::{build_scene, Compositor, FrameSource, ScopeKind, Scopes};
 
 /// Smallest side of the rendered picture, in pixels.
 const MIN_SIDE: u32 = 16;
@@ -58,13 +58,16 @@ pub struct PreviewRenderer {
     compositor: Compositor,
     frames: FrameCache,
     texture: Option<egui::TextureId>,
+    /// The video scopes and their textures, in the order of [`ScopeKind::ALL`];
+    /// made the first time they are shown.
+    scopes: Option<(Scopes, [egui::TextureId; 4])>,
 }
 
 impl PreviewRenderer {
     /// A renderer drawing with the device of the window.
     pub fn new(state: &RenderState) -> Self {
         let compositor = Compositor::new(state.device.clone(), state.queue.clone());
-        Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None }
+        Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None, scopes: None }
     }
 
     /// A renderer for another monitor of the same window.
@@ -121,6 +124,27 @@ impl PreviewRenderer {
             sum.iter_mut().zip(pixel).for_each(|(sum, channel)| *sum += channel);
         }
         Some(sum.map(|channel| channel / ((2 * AROUND + 1) * (2 * AROUND + 1)) as f32))
+    }
+
+    /// Draw the scopes of `kinds` for the picture last rendered.
+    pub fn update_scopes(&mut self, kinds: &[ScopeKind]) {
+        let (scopes, _) = self.scopes.get_or_insert_with(|| {
+            let scopes = Scopes::new(self.state.device.clone(), self.state.queue.clone());
+            let mut renderer = self.state.renderer.write();
+            let filter = wgpu::FilterMode::Linear;
+            let mut register = |kind| renderer.register_native_texture(&self.state.device, scopes.view(kind), filter);
+            let textures = ScopeKind::ALL.map(&mut register);
+            drop(renderer);
+            (scopes, textures)
+        });
+        if let Some(picture) = self.compositor.output_view() {
+            scopes.update(picture, kinds);
+        }
+    }
+
+    /// The drawing of a scope, once it was updated.
+    pub fn scope(&self, kind: ScopeKind) -> Option<egui::TextureId> {
+        self.scopes.as_ref().map(|(_, textures)| textures[kind as usize])
     }
 
     /// Composite `project` at `time` for a monitor of `available` physical
