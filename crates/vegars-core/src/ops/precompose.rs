@@ -1,0 +1,239 @@
+//! Precomposing: events rendered to a file, which then takes their place.
+
+use std::sync::Arc;
+
+use crate::envelope::Envelope;
+use crate::error::{EditError, EditResult};
+use crate::event::{Event, EventSpec};
+use crate::ids::{EventId, MediaId, TrackId};
+use crate::master::{MasterBus, MasterLimiter};
+use crate::ops::group_events;
+use crate::project::Project;
+use crate::time::Time;
+use crate::track::{Track, TrackKind};
+use crate::transition::BlendMode;
+
+/// Where the picture or the sound of the file goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Destination {
+    On(TrackId),
+    /// On a new track, right above this one.
+    Above(TrackId),
+}
+
+/// Events to be rendered to a file and replaced with it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Precomposition {
+    /// What to render: the events alone.
+    pub project: Project,
+    /// The part of the timeline they take, in whole frames.
+    pub range: (Time, Time),
+    /// The events as they were, and their tracks.
+    replaced: Vec<(TrackId, Event)>,
+    picture: Option<Destination>,
+    sound: Option<Destination>,
+}
+
+/// Whether a track lets its events through unchanged.
+fn is_neutral(track: &Track) -> bool {
+    let empty = |envelope: &Envelope| envelope.points().is_empty();
+    let as_is = track.level == 1.0 && track.pan == 0.0 && track.blend == BlendMode::Normal && !track.mute;
+    as_is && track.envelopes.iter().all(empty) && !track.audio_fx.is_active()
+}
+
+/// Have `track` let its events through unchanged.
+fn neutralise(track: &mut Track) {
+    let fresh = Track::new(track.id, track.kind, "");
+    track.envelopes.clear();
+    (track.level, track.pan, track.blend, track.mute) = (fresh.level, fresh.pan, fresh.blend, fresh.mute);
+    track.audio_fx = fresh.audio_fx;
+}
+
+/// Prepare the events of `ids`, and the members of their groups, for being
+/// rendered to a file.
+///
+/// The settings of the tracks must apply once. When the pictures (or the
+/// sounds) are all on one track, its settings are left out of the file, which
+/// goes on that track. Otherwise those of every track are in the file, and it
+/// goes on a track that changes nothing: one of them, or a new one.
+pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precomposition> {
+    let ids = project.expand_groups(ids);
+    let mut replaced = Vec::with_capacity(ids.len());
+    for id in &ids {
+        let (track, event) = project.find_event(*id).ok_or(EditError::EventNotFound(*id))?;
+        replaced.push((track.id, event.clone()));
+    }
+    let start = replaced.iter().map(|(_, event)| event.start).min();
+    let end = replaced.iter().map(|(_, event)| event.end()).max();
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err(EditError::NothingToDo("no event to precompose"));
+    };
+
+    let mut alone = project.clone();
+    alone.master = MasterBus { limiter: MasterLimiter { enabled: true, ceiling_db: 0.0 }, loudness: None };
+    for track in &mut alone.tracks {
+        let track = Arc::make_mut(track);
+        track.events.retain(|event| ids.contains(&event.id));
+        track.solo = false;
+    }
+    let mut destination = |kind: TrackKind| {
+        let used = |track: &&mut Arc<Track>| track.kind == kind && !track.events.is_empty();
+        let mut used: Vec<&mut Arc<Track>> = alone.tracks.iter_mut().filter(used).collect();
+        match used.as_mut_slice() {
+            [] => None,
+            [only] => {
+                neutralise(Arc::make_mut(only));
+                Some(Destination::On(only.id))
+            }
+            several => {
+                let neutral = several.iter().find(|track| is_neutral(track)).map(|track| track.id);
+                Some(neutral.map_or(Destination::Above(several[0].id), Destination::On))
+            }
+        }
+    };
+    let (picture, sound) = (destination(TrackKind::Video), destination(TrackKind::Audio));
+
+    let rate = project.settings.frame_rate;
+    let first = Time::from_frames(start.to_frames(rate), rate);
+    let last = Time::from_frames(end.to_frames(rate), rate);
+    let last = if last < end { Time::from_frames(end.to_frames(rate) + 1, rate) } else { last };
+    Ok(Precomposition { project: alone, range: (first, last), replaced, picture, sound })
+}
+
+impl Precomposition {
+    /// Put the rendered file, now `media`, in place of the events. `stream`
+    /// is its audio stream. Returns the new events, grouped.
+    ///
+    /// It is an error if the events changed since: the file does not show them
+    /// as they are.
+    pub fn replace(
+        &self,
+        project: &mut Project,
+        name: &str,
+        media: MediaId,
+        stream: Option<usize>,
+    ) -> EditResult<Vec<EventId>> {
+        for (track, event) in &self.replaced {
+            if project.track(*track).and_then(|track| track.event(event.id)) != Some(event) {
+                return Err(EditError::EventNotFound(event.id));
+            }
+        }
+        for (_, event) in &self.replaced {
+            project.track_of_event_mut(event.id)?.remove_event(event.id);
+        }
+        let mut created = Vec::new();
+        for (destination, kind) in [(self.picture, TrackKind::Video), (self.sound, TrackKind::Audio)] {
+            let track = match destination {
+                None => continue,
+                Some(Destination::On(track)) => track,
+                Some(Destination::Above(track)) => {
+                    let index = project.track_index(track).ok_or(EditError::TrackNotFound(track))?;
+                    let id = TrackId(project.alloc_id());
+                    project.tracks.insert(index, Arc::new(Track::new(id, kind, name)));
+                    id
+                }
+            };
+            let (start, end) = self.range;
+            let spec = EventSpec {
+                name: name.to_owned(),
+                media: Some(media),
+                start,
+                length: end - start,
+                source_offset: Time::ZERO,
+            };
+            let id = project.add_event(track, spec)?;
+            if kind == TrackKind::Audio {
+                project.event_mut(id)?.audio_stream = stream;
+            }
+            created.push(id);
+        }
+        if created.len() > 1 {
+            group_events(project, &created)?;
+        }
+        Ok(created)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::project::testutil::*;
+    use crate::time::FrameRate;
+
+    /// Two video tracks and an audio one; a grouped clip from 2 to 6 s, a
+    /// title above it from 5 to 8 s, and a clip that is not to be touched.
+    fn fixture() -> (Project, [TrackId; 3], [EventId; 4]) {
+        let (mut project, titles) = project_with_track();
+        project.settings.frame_rate = FrameRate::FPS_25;
+        let clips = project.add_track(TrackKind::Video, "Clips");
+        let sounds = project.add_track(TrackKind::Audio, "Audio 1");
+        let title = add(&mut project, titles, 5.0, 3.01);
+        let clip = add(&mut project, clips, 2.0, 4.0);
+        let sound = add(&mut project, sounds, 2.0, 4.0);
+        let other = add(&mut project, clips, 10.0, 4.0);
+        group_events(&mut project, &[clip, sound]).unwrap();
+        (project, [titles, clips, sounds], [title, clip, sound, other])
+    }
+
+    #[test]
+    fn a_file_takes_the_place_of_the_events() {
+        let (mut project, [titles, clips, sounds], [title, clip, _, other]) = fixture();
+        project.track_mut(sounds).unwrap().level = 0.5;
+        project.track_mut(titles).unwrap().solo = true;
+        let plan = precompose(&project, &[title, clip]).unwrap();
+        // The end is brought to a whole frame.
+        assert_eq!(plan.range, (secs(2.0), secs(8.04)));
+        assert_eq!(plan.project.all_events().count(), 3);
+        assert!(plan.project.tracks.iter().all(|track| !track.solo));
+        // A single audio track: its level stays on the timeline.
+        assert_eq!(plan.project.track(sounds).unwrap().level, 1.0);
+
+        let media = project.add_media("precomp.mp4", secs(6.04), None, []);
+        let created = plan.replace(&mut project, "Intro", media, Some(1)).unwrap();
+        assert_eq!(created.len(), 2);
+        let track_of = |id| project.find_event(id).unwrap().0.id;
+        assert_eq!([track_of(created[0]), track_of(created[1])], [titles, sounds]);
+        for id in &created {
+            assert_eq!(span(&project, *id), (2.0, 8.04));
+        }
+        assert_eq!(project.event(created[1]).unwrap().audio_stream, Some(1));
+        assert_eq!(project.expand_groups(&created[..1]).len(), 2);
+        assert_eq!(project.track(sounds).unwrap().level, 0.5);
+        assert_eq!(project.track(clips).unwrap().events[0].id, other);
+    }
+
+    #[test]
+    fn track_settings_apply_once() {
+        let (mut project, [titles, clips, _], [title, clip, ..]) = fixture();
+        // On its own, the track keeps its settings and the file has none.
+        project.track_mut(titles).unwrap().blend = BlendMode::Multiply;
+        let plan = precompose(&project, &[title]).unwrap();
+        assert_eq!(plan.project.track(titles).unwrap().blend, BlendMode::Normal);
+        assert_eq!((plan.picture, plan.sound), (Some(Destination::On(titles)), None));
+
+        // Among several, they are in the file, which goes on the neutral one.
+        let plan = precompose(&project, &[title, clip]).unwrap();
+        assert_eq!(plan.project.track(titles).unwrap().blend, BlendMode::Multiply);
+        assert_eq!(plan.picture, Some(Destination::On(clips)));
+
+        // Without a neutral one, a track is made for it.
+        project.track_mut(clips).unwrap().level = 0.3;
+        let plan = precompose(&project, &[title, clip]).unwrap();
+        let media = project.add_media("precomp.mp4", secs(6.0), None, []);
+        let created = plan.replace(&mut project, "Intro", media, None).unwrap();
+        assert_eq!((project.tracks[0].name.as_str(), project.tracks[0].events[0].id), ("Intro", created[0]));
+        assert_eq!((project.tracks.len(), project.tracks[0].level), (4, 1.0));
+    }
+
+    #[test]
+    fn events_changed_meanwhile_are_left_alone() {
+        let (mut project, _, [title, clip, ..]) = fixture();
+        let plan = precompose(&project, &[title, clip]).unwrap();
+        let media = project.add_media("precomp.mp4", secs(6.0), None, []);
+        project.event_mut(title).unwrap().gain = 0.5;
+        let before = project.clone();
+        assert_eq!(plan.replace(&mut project, "Intro", media, None), Err(EditError::EventNotFound(title)));
+        assert_eq!(project, before);
+        assert!(precompose(&project, &[]).is_err());
+    }
+}

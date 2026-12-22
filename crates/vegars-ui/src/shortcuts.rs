@@ -65,6 +65,8 @@ pub enum Action {
     StepFrames(i64),
     GoToStart,
     GoToEnd,
+    /// Render the selected events to a file that takes their place.
+    Precompose,
     Zoom(f64),
 }
 
@@ -159,6 +161,8 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
             let end = editor.project.duration();
             editor.seek(now, end);
         }
+        // The application asks for the file.
+        Action::Precompose => editor.precompositions.requested = true,
         Action::Zoom(factor) => {
             // Keyboard zoom keeps the cursor in place.
             let x = editor.view.time_to_x(editor.cursor);

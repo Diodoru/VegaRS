@@ -141,6 +141,7 @@ pub const COMMANDS: &[Command] = &[
     command("freeze_frame", "Figer l'image au curseur", Action::FreezeFrame, &[]),
     command("group", "Grouper", Action::Group, &[plain(Key::G)]),
     command("ungroup", "Dégrouper", Action::Ungroup, &[plain(Key::U)]),
+    command("precompose", "Précomposer la sélection", Action::Precompose, &[]),
     command("marker", "Insérer un marqueur", Action::Marker, &[plain(Key::M)]),
     command("region", "Insérer une région", Action::Region, &[plain(Key::R)]),
     command("play_return", "Lecture / arrêt et retour au curseur", Action::PlayReturn, &[plain(Key::Space)]),
