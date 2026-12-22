@@ -36,6 +36,8 @@ pub struct UserConfig {
     pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
     /// Never offer to adapt a project to its first video.
     pub keep_project_settings: bool,
+    /// The project being worked on, to find its backup after a crash.
+    pub last_project: Option<PathBuf>,
 }
 
 /// Environment variable that moves the configuration folder, for a portable
@@ -136,6 +138,7 @@ mod tests {
             layout: Some("(tabs: [1, 2, 3])".to_owned()),
             saved_layouts: [None, Some("slot 2".to_owned()), None],
             keep_project_settings: true,
+            last_project: Some(PathBuf::from("D:/films/voyage.vrs")),
         }
     }
 

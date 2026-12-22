@@ -16,6 +16,7 @@ use crate::import::{MediaDrag, Placement};
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::project_dialog::{self, ProjectDialog};
+use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
 use crate::relink;
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
@@ -45,6 +46,10 @@ pub struct VegarsApp {
     allow_close: bool,
     /// The "Propriétés du projet" window.
     properties: ProjectDialog,
+    /// The question about the backups left by a crash.
+    recovery: RecoveryDialog,
+    /// Tells other VegaRS windows that this one is running.
+    _instance: Option<InstanceLock>,
 }
 
 impl VegarsApp {
@@ -77,6 +82,12 @@ impl VegarsApp {
             render.select_preset(preset);
         }
         editor.adapt_to_first_video = !config.keep_project_settings;
+        let config_dir = config::config_dir();
+        let instance = recovery::lock_instance(config_dir.as_deref());
+        let mut recovery = RecoveryDialog::default();
+        if instance.is_some() {
+            recovery.ask(recovery::left_behind(config.last_project.as_deref(), config_dir.as_deref()));
+        }
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
@@ -90,6 +101,8 @@ impl VegarsApp {
             leaving: None,
             allow_close: false,
             properties: ProjectDialog::default(),
+            recovery,
+            _instance: instance,
         }
     }
 
@@ -101,6 +114,9 @@ impl VegarsApp {
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
         self.config.keep_project_settings = !self.editor.adapt_to_first_video;
+        if !self.recovery.is_open() {
+            self.config.last_project = self.editor.project_path.clone();
+        }
     }
 
     /// Write the configuration when it changed; checked every few seconds.
@@ -181,10 +197,35 @@ impl VegarsApp {
                 self.editor.new_project(now);
             }
             Leave::Open(path) => {
+                let backup = recovery::protected_project(&path, config::config_dir().as_deref());
+                let opened = match backup {
+                    Some(project) => self.editor.restore_backup(&path, project, now),
+                    None => self.editor.open_project(&path, now),
+                };
                 // A project that cannot be opened leaves the current one in place.
-                if self.editor.open_project(&path, now) {
+                if opened {
                     self.autosave.discard();
+                    self.recovery.ask(recovery::newer_backup(&path));
                 }
+            }
+        }
+    }
+
+    /// Ask about the backups left by a crash, and act on the answer.
+    fn recover(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some((backup, choice)) = self.recovery.ui(ctx) else { return };
+        match choice {
+            Choice::Restore => {
+                if self.editor.restore_backup(&backup.file, backup.project, now) {
+                    self.autosave.adopt(backup.file);
+                }
+            }
+            Choice::Ignore => {}
+            Choice::Delete => {
+                self.editor.status = match std::fs::remove_file(&backup.file) {
+                    Ok(()) => "Sauvegarde automatique supprimée".to_owned(),
+                    Err(error) => format!("Suppression impossible : {error}"),
+                };
             }
         }
     }
@@ -455,13 +496,15 @@ impl eframe::App for VegarsApp {
         let ctx = ui.ctx().clone();
         self.editor.poll_media();
         self.editor.tick(now);
-        if project_dialog::shortcut_pressed(&ctx) {
-            self.properties.show_window(&self.editor);
+        if !self.recovery.is_open() {
+            if project_dialog::shortcut_pressed(&ctx) {
+                self.properties.show_window(&self.editor);
+            }
+            for action in shortcuts::handle(&ctx, &mut self.editor, now) {
+                self.file_action(action);
+            }
+            self.handle_dropped_files(&ctx);
         }
-        for action in shortcuts::handle(&ctx, &mut self.editor, now) {
-            self.file_action(action);
-        }
-        self.handle_dropped_files(&ctx);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -478,6 +521,7 @@ impl eframe::App for VegarsApp {
                 preview.retry_failed();
             }
         }
+        self.recover(&ctx, now);
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
