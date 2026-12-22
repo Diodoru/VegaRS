@@ -10,6 +10,7 @@
 pub mod color;
 pub mod decode;
 pub mod encode;
+pub mod encoders;
 pub mod engine;
 pub mod error;
 pub mod frames;
@@ -27,7 +28,8 @@ pub mod video;
 pub(crate) mod testutil;
 
 pub use color::ColorMatrix;
-pub use encode::{ExportSettings, Mp4Encoder, EXPORT_AUDIO_RATE};
+pub use encode::{ExportSettings, Mp4Encoder, Nv12Picture, EXPORT_AUDIO_RATE};
+pub use encoders::{available_encoders, EncoderFamily, RateControl, VideoCodec, VideoEncoder};
 pub use engine::AudioEngine;
 pub use error::MediaError;
 pub use frames::{FrameCache, FramePool};

@@ -153,3 +153,27 @@ fn fs_adjust(in: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_present(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(textureSample(tex0, samp, in.uv).rgb, 1.0);
 }
+
+// The composite converted for the video encoders: BT.709, video range, 4:2:0.
+// Same maths as `vegars_media::color::rgba_to_yuv420`. params.yuv holds the
+// weights of red, green and blue in the luma.
+fn luma_of(rgb: vec3<f32>) -> f32 {
+    return dot(rgb, params.yuv.xyz);
+}
+
+@fragment
+fn fs_luma(in: VertexOutput) -> @location(0) vec4<f32> {
+    let rgb = clamp(textureSample(tex0, samp, in.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    return vec4<f32>((16.0 + 219.0 * luma_of(rgb)) / 255.0, 0.0, 0.0, 1.0);
+}
+
+// Drawn at half size: each texel is sampled where four pixels meet, which
+// averages them.
+@fragment
+fn fs_chroma(in: VertexOutput) -> @location(0) vec4<f32> {
+    let rgb = clamp(textureSample(tex0, samp, in.uv).rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = luma_of(rgb);
+    let cb = (rgb.b - luma) / (2.0 * (1.0 - params.yuv.z));
+    let cr = (rgb.r - luma) / (2.0 * (1.0 - params.yuv.x));
+    return vec4<f32>((128.0 + 224.0 * cb) / 255.0, (128.0 + 224.0 * cr) / 255.0, 0.0, 1.0);
+}

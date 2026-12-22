@@ -1,4 +1,4 @@
-//! MP4 export: H.264 video and AAC audio muxed with FFmpeg.
+//! MP4 export: video (see [`crate::encoders`]) and AAC audio muxed with FFmpeg.
 
 use std::path::{Path, PathBuf};
 
@@ -6,11 +6,10 @@ use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::sample::{Sample, Type as SampleType};
 use ffmpeg_next::format::Pixel;
 use ffmpeg_next::software::resampling;
-use ffmpeg_next::util::color;
-use ffmpeg_next::{codec, encoder, frame, ChannelLayout, Dictionary, Packet, Rational};
+use ffmpeg_next::{codec, encoder, frame, ChannelLayout, Packet, Rational};
 use vegars_core::FrameRate;
 
-use crate::color::{rgba_to_yuv420, ColorMatrix};
+use crate::encoders::{open_or_fall_back, RateControl, VideoCodec, VideoEncoder, VideoFormat};
 use crate::error::MediaError;
 use crate::probe;
 
@@ -38,12 +37,53 @@ pub struct ExportSettings {
     pub width: u32,
     pub height: u32,
     pub frame_rate: FrameRate,
-    /// Video bit rate, in bits per second.
-    pub video_bitrate: usize,
+    /// Encoder to use; another takes over if it does not work.
+    pub encoder: VideoEncoder,
+    pub rate: RateControl,
     /// Audio bit rate, in bits per second.
     pub audio_bitrate: usize,
     /// Sample rate of the sound in the file.
     pub audio_rate: u32,
+}
+
+/// A picture to encode, as graphics cards produce it and encoders take it:
+/// BT.709 in video range, 4:2:0, with both chroma channels in one plane.
+#[derive(Clone, Copy)]
+pub struct Nv12Picture<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub luma: &'a [u8],
+    /// Cb and Cr, interleaved, at half size.
+    pub chroma: &'a [u8],
+    /// Bytes from a row to the next, in both planes.
+    pub stride: usize,
+}
+
+impl Nv12Picture<'_> {
+    /// Whether the planes hold a whole picture.
+    fn is_complete(&self) -> bool {
+        let (width, height) = (self.width as usize, self.height as usize);
+        let needed = |rows: usize| rows.saturating_sub(1) * self.stride + width;
+        self.stride >= width && self.luma.len() >= needed(height) && self.chroma.len() >= needed(height / 2)
+    }
+}
+
+/// Fill a plane of `picture` from `source`, row by row: `copy` is given the
+/// row to fill and the bytes it comes from.
+fn copy_rows(
+    source: &[u8],
+    source_stride: usize,
+    picture: &mut frame::Video,
+    plane: usize,
+    copy: impl Fn(&mut [u8], &[u8]),
+) {
+    let (width, stride) = (picture.width() as usize, picture.stride(plane));
+    let rows = picture.height() as usize / if plane == 0 { 1 } else { 2 };
+    // Planes that hold a single chroma channel are half as wide.
+    let bytes = if plane > 0 && picture.format() != Pixel::NV12 { width / 2 } else { width };
+    for (target, row) in picture.data_mut(plane).chunks_mut(stride).zip(source.chunks(source_stride)).take(rows) {
+        copy(&mut target[..bytes], &row[..width]);
+    }
 }
 
 /// Writes the packets an encoder has ready to the output file.
@@ -73,6 +113,8 @@ pub struct Mp4Encoder {
     settings: ExportSettings,
     output: ffmpeg::format::context::Output,
     video: encoder::video::Encoder,
+    /// The encoder in use.
+    encoder: VideoEncoder,
     audio: encoder::audio::Encoder,
     /// Time bases of the encoders and of their streams in the file.
     video_bases: (Rational, Rational),
@@ -106,31 +148,24 @@ impl Mp4Encoder {
         let mut output = ffmpeg::format::output(path).map_err(&on_error)?;
         let global_header = output.format().flags().contains(ffmpeg::format::Flags::GLOBAL_HEADER);
 
-        // Video: H.264, tagged BT.709 like the pixels it is given.
-        let h264 = encoder::find_by_name("libx264")
-            .or_else(|| encoder::find(codec::Id::H264))
-            .ok_or_else(|| MediaError::Encoder("no H.264 encoder in this FFmpeg build".to_owned()))?;
+        // Video, tagged BT.709 like the pictures it is given.
         let rate = Rational::new(settings.frame_rate.num as i32, settings.frame_rate.den as i32);
-        let mut video = codec::context::Context::new_with_codec(h264).encoder().video().map_err(&on_error)?;
-        video.set_width(settings.width);
-        video.set_height(settings.height);
-        video.set_format(Pixel::YUV420P);
-        video.set_time_base(rate.invert());
-        video.set_frame_rate(Some(rate));
-        video.set_bit_rate(settings.video_bitrate);
-        video.set_gop((settings.frame_rate.as_f64() * 2.0).round().max(1.0) as u32);
-        video.set_colorspace(color::Space::BT709);
-        video.set_color_range(color::Range::MPEG);
-        if global_header {
-            video.set_flags(codec::Flags::GLOBAL_HEADER);
-        }
-        let mut options = Dictionary::new();
-        options.set("preset", "veryfast");
-        let video = video.open_with(options).map_err(&on_error)?;
+        let format = VideoFormat {
+            width: settings.width,
+            height: settings.height,
+            frame_rate: settings.frame_rate,
+            rate: settings.rate,
+        };
+        let (used, video) = open_or_fall_back(settings.encoder, &format, global_header)?;
         let video_stream = {
-            let mut stream = output.add_stream(h264).map_err(&on_error)?;
+            let mut stream = output.add_stream(video.codec()).map_err(&on_error)?;
             stream.set_parameters(&video);
             stream.set_time_base(rate.invert());
+            if used.codec == VideoCodec::Hevc {
+                // Apple's players only know HEVC in MP4 under this name.
+                // SAFETY: the stream and its parameters belong to `output`, which is alive.
+                unsafe { (*(*stream.as_mut_ptr()).codecpar).codec_tag = u32::from_le_bytes(*b"hvc1") };
+            }
             stream.index()
         };
 
@@ -174,6 +209,7 @@ impl Mp4Encoder {
             settings: *settings,
             output,
             video,
+            encoder: used,
             audio,
             video_bases,
             audio_bases,
@@ -185,26 +221,34 @@ impl Mp4Encoder {
         })
     }
 
+    /// The video encoder in use, which may not be the one asked for.
+    pub fn video_encoder(&self) -> VideoEncoder {
+        self.encoder
+    }
+
     fn error(&self) -> impl Fn(ffmpeg::Error) -> MediaError + '_ {
         MediaError::ffmpeg(&self.path)
     }
 
-    /// Encode the next video frame, given as tightly packed opaque RGBA.
-    pub fn write_video(&mut self, rgba: &[u8]) -> Result<(), MediaError> {
+    /// Encode the next video frame.
+    pub fn write_video(&mut self, source: &Nv12Picture<'_>) -> Result<(), MediaError> {
         let (width, height) = (self.settings.width, self.settings.height);
-        let Some(planes) = rgba_to_yuv420(rgba, width, height, ColorMatrix::Bt709) else {
-            return Err(MediaError::Encoder(format!(
-                "a {width}x{height} frame needs {} bytes of RGBA",
-                width * height * 4
-            )));
-        };
-        let mut picture = frame::Video::new(Pixel::YUV420P, width, height);
-        for (plane, data) in planes.iter().enumerate() {
-            let row_bytes = if plane == 0 { width } else { width / 2 } as usize;
-            let stride = picture.stride(plane);
-            let target = picture.data_mut(plane);
-            for (row, line) in data.chunks_exact(row_bytes).enumerate() {
-                target[row * stride..row * stride + row_bytes].copy_from_slice(line);
+        if (source.width, source.height) != (width, height) || !source.is_complete() {
+            return Err(MediaError::Encoder(format!("a {width}x{height} picture was expected")));
+        }
+        let format = self.encoder.pixel_format();
+        let mut picture = frame::Video::new(format, width, height);
+        copy_rows(source.luma, source.stride, &mut picture, 0, |target, row| target.copy_from_slice(row));
+        if format == Pixel::NV12 {
+            copy_rows(source.chroma, source.stride, &mut picture, 1, |target, row| target.copy_from_slice(row));
+        } else {
+            // One channel per plane.
+            for channel in 0..2 {
+                copy_rows(source.chroma, source.stride, &mut picture, 1 + channel, |target, row| {
+                    for (value, pair) in target.iter_mut().zip(row.as_chunks::<2>().0) {
+                        *value = pair[channel];
+                    }
+                });
             }
         }
         picture.set_pts(Some(self.video_frames));
@@ -301,16 +345,30 @@ mod tests {
     use vegars_core::{AudioStreamInfo, Time};
 
     use super::*;
+    use crate::color::{rgba_to_yuv420, ColorMatrix};
     use crate::decode::decode_audio;
+    use crate::encoders::{available_encoders, FALLBACK};
     use crate::testutil;
     use crate::video::VideoReader;
+
+    /// The two planes of a picture filled with one colour.
+    fn flat([red, green, blue]: [u8; 3]) -> [Vec<u8>; 2] {
+        let rgba = [red, green, blue, 255].repeat(320 * 180);
+        let [luma, cb, cr] = rgba_to_yuv420(&rgba, 320, 180, ColorMatrix::Bt709).unwrap();
+        [luma, cb.into_iter().zip(cr).flat_map(|(cb, cr)| [cb, cr]).collect()]
+    }
+
+    fn picture([luma, chroma]: &[Vec<u8>; 2]) -> Nv12Picture<'_> {
+        Nv12Picture { width: 320, height: 180, luma, chroma, stride: 320 }
+    }
 
     fn settings() -> ExportSettings {
         ExportSettings {
             width: 320,
             height: 180,
             frame_rate: FrameRate::FPS_25,
-            video_bitrate: 2_000_000,
+            encoder: FALLBACK,
+            rate: RateControl::Bitrate(2_000_000),
             audio_bitrate: 128_000,
             audio_rate: 48_000,
         }
@@ -321,10 +379,10 @@ mod tests {
         let path = testutil::temp_path("encoded.mp4");
         let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
         // Two seconds: orange picture, 440 Hz tone at half scale.
-        let frame: Vec<u8> = [230, 120, 20, 255].repeat(320 * 180);
+        let frame = flat([230, 120, 20]);
         let samples_per_frame = (EXPORT_AUDIO_RATE / 25) as usize;
         for index in 0..50 {
-            encoder.write_video(&frame).unwrap();
+            encoder.write_video(&picture(&frame)).unwrap();
             let audio: Vec<f32> = (0..samples_per_frame)
                 .flat_map(|sample| {
                     let time = (index * samples_per_frame + sample) as f32 / EXPORT_AUDIO_RATE as f32;
@@ -367,15 +425,50 @@ mod tests {
     }
 
     #[test]
+    fn every_encoder_of_the_machine_writes_a_readable_file() {
+        let colours = [[230, 120, 20], [20, 90, 200]];
+        for encoder in available_encoders() {
+            for rate in [RateControl::Bitrate(2_000_000), RateControl::Quality(encoder.codec.default_quality())] {
+                let path = testutil::temp_path(&format!("{}.mp4", encoder.id));
+                let settings = ExportSettings { encoder: *encoder, rate, ..settings() };
+                let mut writer = Mp4Encoder::create(&path, &settings).unwrap();
+                assert_eq!(writer.video_encoder(), *encoder);
+                for index in 0..50 {
+                    writer.write_video(&picture(&flat(colours[index / 25]))).unwrap();
+                    writer.write_audio(&[0.0; 1920 * 2]).unwrap();
+                }
+                writer.finish().unwrap();
+
+                let info = probe::probe(&path).unwrap();
+                assert_eq!(info.video.map(|video| video.frame_rate), Some(FrameRate::FPS_25), "{}", encoder.id);
+                assert!((info.duration.as_secs_f64() - 2.0).abs() < 0.1, "{}: {:?}", encoder.id, info.duration);
+                let mut reader = VideoReader::open(&path).unwrap();
+                for (index, colour) in [(5, colours[0]), (24, colours[0]), (25, colours[1]), (49, colours[1])] {
+                    let frame = reader.frame_at(index).unwrap().unwrap();
+                    assert_eq!(frame.index, index, "{}", encoder.id);
+                    let actual = frame.rgba_at(160, 90);
+                    let near = (0..3).all(|i| (actual[i] - f32::from(colour[i]) / 255.0).abs() < 0.05);
+                    assert!(near, "{} {rate:?}, frame {index}: {actual:?}", encoder.id);
+                }
+                drop(reader);
+                let bytes = std::fs::read(&path).unwrap();
+                std::fs::remove_file(&path).ok();
+                let tagged = bytes.windows(4).any(|tag| tag == b"hvc1");
+                assert_eq!(tagged, encoder.codec == VideoCodec::Hevc, "{}", encoder.id);
+            }
+        }
+    }
+
+    #[test]
     fn the_sound_is_converted_to_the_sample_rate_of_the_file() {
         let path = testutil::temp_path("cd-rate.mp4");
         let settings = ExportSettings { audio_rate: 44_100, ..settings() };
         let mut encoder = Mp4Encoder::create(&path, &settings).unwrap();
-        let frame: Vec<u8> = [0, 0, 0, 255].repeat(320 * 180);
+        let frame = flat([0; 3]);
         // Two seconds of 440 Hz, left channel only, in blocks of one frame.
         let tone = |n: usize| (n as f32 / EXPORT_AUDIO_RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5;
         for index in 0..50 {
-            encoder.write_video(&frame).unwrap();
+            encoder.write_video(&picture(&frame)).unwrap();
             let block: Vec<f32> = (index * 1920..(index + 1) * 1920).flat_map(|n| [tone(n), 0.0]).collect();
             encoder.write_audio(&block).unwrap();
         }
@@ -408,7 +501,11 @@ mod tests {
         assert!(matches!(Mp4Encoder::create(&path, &odd), Err(MediaError::Encoder(_))));
 
         let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
-        assert!(matches!(encoder.write_video(&[0; 16]), Err(MediaError::Encoder(_))));
+        let short = [vec![0; 16], vec![0; 16]];
+        assert!(matches!(encoder.write_video(&picture(&short)), Err(MediaError::Encoder(_))));
+        let black = flat([0; 3]);
+        let other_size = Nv12Picture { width: 160, ..picture(&black) };
+        assert!(matches!(encoder.write_video(&other_size), Err(MediaError::Encoder(_))));
         drop(encoder);
         std::fs::remove_file(&path).ok();
     }
