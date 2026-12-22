@@ -5,7 +5,8 @@
 //! unit tested without a GPU. The compositor only executes it.
 
 use vegars_core::{
-    event_gain_at, Event, EventContent, MediaId, Project, TextStyle, Time, Track, TrackKind, Transform2D, VideoFx,
+    event_gain_at, ActiveTransition, BlendMode, Event, EventContent, MediaId, Project, TextStyle, Time, Track,
+    TrackKind, Transform2D, Transition, VideoFx,
 };
 
 /// What a layer shows.
@@ -50,6 +51,16 @@ pub struct Adjustment {
     pub amount: f32,
 }
 
+/// Two layers, one taking the place of the other.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TransitionScene {
+    pub transition: Transition,
+    /// From 0, only the outgoing layer, to 1, only the incoming one.
+    pub progress: f32,
+    pub outgoing: Layer,
+    pub incoming: Layer,
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackScene {
     /// Opacity of the track.
@@ -58,6 +69,10 @@ pub struct TrackScene {
     pub adjustments: Vec<Adjustment>,
     /// The layers of the track. Their gains add up: a crossfade is a weighted sum.
     pub layers: Vec<Layer>,
+    /// Added to the layers.
+    pub transition: Option<TransitionScene>,
+    /// How the track is laid over those below.
+    pub blend: BlendMode,
 }
 
 /// Tracks from the bottom one to the top one; tracks showing nothing are left out.
@@ -139,13 +154,38 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
     })
 }
 
+/// An event as a layer at `time`, `gain` being that of its fades and crossfades.
+fn layer(project: &Project, event: &Event, time: Time, gain: f32) -> Option<Layer> {
+    let content = layer_content(project, event, time)?;
+    Some(Layer { content, gain: gain * event.level_at(time), fx: event.fx, transform: event.transform_at(time) })
+}
+
+/// The transition under way on `track`, if any. Without a picture on both
+/// sides there is nothing to do: the events simply crossfade.
+fn transition(project: &Project, track: &Track, time: Time) -> Option<(ActiveTransition, TransitionScene)> {
+    let active = track.transition_at(time)?;
+    let side = |id, gain| layer(project, track.event(id)?, time, gain);
+    let scene = TransitionScene {
+        transition: active.transition,
+        progress: active.progress,
+        outgoing: side(active.outgoing, active.gains[0])?,
+        incoming: side(active.incoming, active.gains[1])?,
+    };
+    Some((active, scene))
+}
+
 /// Flatten the video tracks of `project` at `time`.
 pub fn build_scene(project: &Project, time: Time) -> Scene {
     let mut scene = Scene::default();
     for track in visible_tracks(project).rev() {
         let level = track.level.clamp(0.0, 1.0);
         let mut flattened = TrackScene { level, ..Default::default() };
-        for event in track.events_at(time) {
+        flattened.blend = track.blend;
+        let (active, scene_of_transition) = transition(project, track, time).unzip();
+        flattened.transition = scene_of_transition;
+        let in_transition =
+            |event: &Event| active.is_some_and(|active| [active.outgoing, active.incoming].contains(&event.id));
+        for event in track.events_at(time).filter(|event| !in_transition(event)) {
             let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
             if gain <= 0.0 {
                 continue;
@@ -156,7 +196,8 @@ pub fn build_scene(project: &Project, time: Time) -> Scene {
                 flattened.layers.push(Layer { content, gain, fx: event.fx, transform: event.transform_at(time) });
             }
         }
-        if !flattened.adjustments.is_empty() || (!flattened.layers.is_empty() && level > 0.0) {
+        let shown = !flattened.layers.is_empty() || flattened.transition.is_some();
+        if !flattened.adjustments.is_empty() || (shown && level > 0.0) {
             scene.tracks.push(flattened);
         }
     }
@@ -216,6 +257,28 @@ mod tests {
         let (mut project, upper, _) = two_tracks();
         add(&mut project, upper, "late", 5.0, 5.0);
         assert_eq!(build_scene(&project, secs(1.0)), Scene::default());
+    }
+
+    #[test]
+    fn a_transition_takes_its_two_events_out_of_the_layers() {
+        let (mut project, upper, _) = two_tracks();
+        add(&mut project, upper, "a", 0.0, 10.0);
+        let b = add(&mut project, upper, "b", 8.0, 10.0);
+        let push = Transition { kind: vegars_core::TransitionKind::Push, direction: Default::default() };
+        ops::set_transition(&mut project, &[b], Some(push)).unwrap();
+        ops::set_event_gain(&mut project, &[b], 0.5).unwrap();
+        ops::set_track_blend(&mut project, upper, BlendMode::Screen).unwrap();
+
+        let scene = build_scene(&project, secs(8.5));
+        let track = &scene.tracks[0];
+        assert!(track.layers.is_empty() && track.blend == BlendMode::Screen);
+        let transition = track.transition.as_ref().unwrap();
+        assert_eq!((transition.transition, transition.progress), (push, 0.25));
+        assert_eq!((transition.outgoing.gain, transition.incoming.gain), (1.0, 0.5));
+        assert_ne!(transition.outgoing.content, transition.incoming.content);
+        // Elsewhere, a layer like any other.
+        let after = build_scene(&project, secs(12.0));
+        assert_eq!((after.tracks[0].layers.len(), &after.tracks[0].transition), (1, &None));
     }
 
     #[test]

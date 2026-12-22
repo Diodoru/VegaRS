@@ -20,8 +20,9 @@ struct Params {
     // exposure gain, contrast, saturation, temperature.
     grade: vec4<f32>,
     // tint, amount (gain of an added layer, strength of an adjustment), blur step x, blur step y.
+    // For a transition: kind, progress, direction x, direction y.
     misc: vec4<f32>,
-    // blur sigma in steps, track level, unused, unused.
+    // blur sigma in steps, track level, blend mode, unused.
     extra: vec4<f32>,
 };
 
@@ -139,6 +140,133 @@ fn fs_track(in: VertexOutput) -> @location(0) vec4<f32> {
     let alpha = min(t.a, 1.0);
     let rgb = t.rgb / max(t.a, 1.0);
     return vec4<f32>(rgb, alpha) * params.extra.y;
+}
+
+// Position in the picture seen as a line of tiles along `direction`: the tile,
+// and the place in it. Odd tiles are mirrored, so that they join up.
+fn tiled(uv: vec2<f32>, direction: vec2<f32>, travel: f32) -> vec3<f32> {
+    let centred = uv - vec2<f32>(0.5);
+    let along = dot(centred, direction);
+    let position = along + 0.5 - travel;
+    let tile = floor(position);
+    var local = position - tile;
+    if (abs(tile % 2.0) > 0.5) {
+        local = 1.0 - local;
+    }
+    return vec3<f32>(centred + direction * (local - 0.5 - along) + vec2<f32>(0.5), tile);
+}
+
+// What is outside of the picture is transparent.
+fn inside(uv: vec2<f32>) -> f32 {
+    return select(0.0, 1.0, all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0)));
+}
+
+fn outgoing(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(tex0, samp, uv, 0.0) * inside(uv);
+}
+
+fn incoming(uv: vec2<f32>) -> vec4<f32> {
+    return textureSampleLevel(tex1, samp, uv, 0.0) * inside(uv);
+}
+
+// Zoom around the centre, the picture being mirrored beyond its edges.
+fn zoomed(uv: vec2<f32>, scale: f32) -> vec2<f32> {
+    let position = (uv - vec2<f32>(0.5)) / scale + vec2<f32>(0.5);
+    return vec2<f32>(1.0) - abs(vec2<f32>(1.0) - abs(position));
+}
+
+// From the outgoing side of a transition (tex0) to the incoming one (tex1).
+// params.misc: kind, progress, direction. At both ends of the progress, the
+// result is exactly one of the sides.
+@fragment
+fn fs_transition(in: VertexOutput) -> @location(0) vec4<f32> {
+    let kind = i32(params.misc.x + 0.5);
+    let p = clamp(params.misc.y, 0.0, 1.0);
+    let direction = params.misc.zw;
+    let uv = in.uv;
+    // Which side is shown by the transitions that hide the cut, and how
+    // much it is hidden.
+    let half_way = 1.0 - abs(2.0 * p - 1.0);
+    var cut = outgoing(uv);
+    if (p >= 0.5) {
+        cut = incoming(uv);
+    }
+    switch kind {
+        case 0, 1: {
+            // Through black or white, where there is a picture.
+            let light = f32(kind);
+            return vec4<f32>(mix(cut.rgb, vec3<f32>(light * cut.a), half_way), cut.a);
+        }
+        case 2: {
+            // Wipe, with an edge slightly soft.
+            let softness = 0.02;
+            let edge = p * (1.0 + softness);
+            let position = dot(uv - vec2<f32>(0.5), direction) + 0.5;
+            let revealed = 1.0 - smoothstep(edge - softness, edge, position);
+            return mix(outgoing(uv), incoming(uv), revealed);
+        }
+        case 3: {
+            return outgoing(uv - direction * p) + incoming(uv + direction * (1.0 - p));
+        }
+        case 4: {
+            let above = incoming(uv + direction * (1.0 - p));
+            return above + outgoing(uv) * (1.0 - above.a);
+        }
+        case 5: {
+            let old = textureSampleLevel(tex0, samp, zoomed(uv, 1.0 + 2.0 * p), 0.0);
+            let new_one = textureSampleLevel(tex1, samp, zoomed(uv, 0.4 + 0.6 * p), 0.0);
+            return mix(old, new_one, smoothstep(0.3, 0.7, p));
+        }
+        case 6: {
+            let light = half_way * half_way;
+            return vec4<f32>(min(cut.rgb + vec3<f32>(light * 1.5 * cut.a), vec3<f32>(cut.a)), cut.a);
+        }
+        default: {
+            // Whip pan: two pictures further, blurred along the way.
+            let travel = 2.0 * smoothstep(0.0, 1.0, p);
+            let blur = 0.35 * sin(3.14159265 * p);
+            var sum = vec4<f32>(0.0);
+            for (var i = 0; i < 32; i = i + 1) {
+                let at = tiled(uv, direction, travel + blur * (f32(i) / 31.0 - 0.5));
+                let old = textureSampleLevel(tex0, samp, at.xy, 0.0);
+                let new_one = textureSampleLevel(tex1, samp, at.xy, 0.0);
+                sum = sum + select(old, new_one, at.z < -0.5);
+            }
+            return sum / 32.0;
+        }
+    }
+}
+
+// One channel of a blend mode: `b` below, `s` above. The reference is
+// `vegars_core::BlendMode::blend`.
+fn blend_channel(mode: i32, b: f32, s: f32) -> f32 {
+    switch mode {
+        case 1: { return min(b + s, 1.0); }
+        case 2: { return b + s - b * s; }
+        case 3: { return b * s; }
+        case 4: { return select(1.0 - 2.0 * (1.0 - b) * (1.0 - s), 2.0 * b * s, b <= 0.5); }
+        case 5: { return abs(b - s); }
+        default: { return s; }
+    }
+}
+
+// A track (tex1) laid over the tracks below (tex0) with a blend mode. The
+// modes only apply where there is something below.
+@fragment
+fn fs_blend(in: VertexOutput) -> @location(0) vec4<f32> {
+    let below = textureSample(tex0, samp, in.uv);
+    let track = textureSample(tex1, samp, in.uv);
+    let coverage = min(track.a, 1.0) * params.extra.y;
+    let s = clamp(track.rgb / max(track.a, 0.0001), vec3<f32>(0.0), vec3<f32>(1.0));
+    let b = clamp(below.rgb / max(below.a, 0.0001), vec3<f32>(0.0), vec3<f32>(1.0));
+    let mode = i32(params.extra.z + 0.5);
+    let blended = vec3<f32>(
+        blend_channel(mode, b.r, s.r),
+        blend_channel(mode, b.g, s.g),
+        blend_channel(mode, b.b, s.b),
+    );
+    let rgb = s * coverage * (1.0 - below.a) + below.rgb * (1.0 - coverage) + blended * coverage * below.a;
+    return vec4<f32>(rgb, coverage + below.a * (1.0 - coverage));
 }
 
 // An adjustment event: grade what is below, seen over black.
