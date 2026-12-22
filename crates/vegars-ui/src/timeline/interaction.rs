@@ -16,6 +16,7 @@ use super::hit::{hit_test_with, Hit, Zone};
 use super::layout::Layout;
 use super::markers::{self, MarkHit, Part};
 use super::track_envelope;
+use super::velocity;
 use crate::editor::Editor;
 use crate::snap;
 
@@ -66,6 +67,14 @@ enum Drag {
         id: EventId,
         track_index: usize,
         index: usize,
+    },
+    /// Dragging the velocity envelope of an event, or one of its keyframes.
+    Velocity {
+        id: EventId,
+        track_index: usize,
+        part: EnvelopeHit,
+        /// Velocity under the pointer when the drag started.
+        grab_value: f32,
     },
     /// Dragging the envelope of a track, or one of its points.
     TrackEnvelope {
@@ -190,6 +199,11 @@ impl Interaction {
             Zone::FadeIn => Drag::Fade { id: hit.event, fade_in: true },
             Zone::FadeOut => Drag::Fade { id: hit.event, fade_in: false },
             Zone::EnvelopePoint(index) => Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index },
+            Zone::Velocity(part) => {
+                let grab_value = plot(editor, layout, hit.event, hit.track_index)
+                    .map_or(1.0, |(area, ..)| velocity::y_to_value(area, pos.y));
+                Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value }
+            }
             Zone::EnvelopeLine => {
                 let grab_level = plot(editor, layout, hit.event, hit.track_index)
                     .map_or(1.0, |(area, max_level, _)| envelope::y_to_level(area, pos.y, max_level));
@@ -224,6 +238,28 @@ impl Interaction {
                 let value = envelope::y_to_level(area, pos.y, max_level);
                 self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, value));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+            }
+            Drag::Velocity { id, track_index, part, grab_value } => {
+                let Some((area, _, event)) = plot(editor, layout, id, track_index) else { return };
+                let value = velocity::y_to_value(area, pos.y);
+                match part {
+                    EnvelopeHit::Point(index) => {
+                        let Some(curve) = event.velocity.get(index).map(|point| point.curve) else { return };
+                        let time = editor.quantize(pointer_time).clamp(event.start, event.end()) - event.start;
+                        self.level_readout = Some(velocity::value_text(value));
+                        Edit::SetVelocityPoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+                    }
+                    EnvelopeHit::Line => {
+                        let delta = if let [only] = event.velocity.as_slice() {
+                            // A constant speed goes right under the pointer.
+                            self.level_readout = Some(velocity::value_text(value));
+                            value - only.value
+                        } else {
+                            value - grab_value
+                        };
+                        Edit::OffsetVelocity { id, delta }
+                    }
+                }
             }
             Drag::TrackEnvelope { hit, grab_value } => {
                 let track_envelope::Hit { track, kind, part } = hit;
@@ -401,8 +437,8 @@ pub fn cursor_for(hit: Option<Hit>) -> egui::CursorIcon {
         Some(Zone::LeftEdge | Zone::RightEdge) => egui::CursorIcon::ResizeHorizontal,
         Some(Zone::FadeIn) => egui::CursorIcon::ResizeNeSw,
         Some(Zone::FadeOut) => egui::CursorIcon::ResizeNwSe,
-        Some(Zone::EnvelopeLine) => egui::CursorIcon::ResizeVertical,
-        Some(Zone::EnvelopePoint(_)) => egui::CursorIcon::Move,
+        Some(Zone::EnvelopeLine | Zone::Velocity(EnvelopeHit::Line)) => egui::CursorIcon::ResizeVertical,
+        Some(Zone::EnvelopePoint(_) | Zone::Velocity(EnvelopeHit::Point(_))) => egui::CursorIcon::Move,
         Some(Zone::Body) | None => egui::CursorIcon::Default,
     }
 }
@@ -496,6 +532,39 @@ mod tests {
 
         assert_eq!(span(interaction.project(&editor), id), (10.0, 20.0));
         assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn a_velocity_envelope_is_dragged_by_its_line_or_its_points() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 20.0);
+        editor.apply(Edit::AddVelocity { ids: vec![id] });
+        let velocity = |project: &Project| project.event(id).unwrap().velocity.clone();
+        // Height, in the lane, of a speed: between the title and the bottom.
+        let lane = layout.lane(&editor.view, 0);
+        let rect = layout.event_rect(&editor.view, 0, editor.project.event(id).unwrap());
+        let area = envelope::area(rect);
+        let height = |value: f32| area.bottom() - area.height() * (value + 1.0) / 4.0 - lane.top();
+        let mut interaction = Interaction::default();
+
+        // The whole line, down to a freeze frame.
+        begin(&mut interaction, &mut editor, &layout, (20.0, 0, height(1.0)), NONE);
+        update(&mut interaction, &mut editor, &layout, (20.0, 0, height(0.02)), NONE);
+        assert_eq!(interaction.level_readout.as_deref(), Some("0 % (image figée)"));
+        interaction.finish(&mut editor);
+        assert_eq!(velocity(&editor.project)[0].value, 0.0);
+        assert_eq!(editor.undo_label().as_deref(), Some("Vélocité"));
+
+        // A keyframe added by a double-click, then moved.
+        velocity::double_click(&mut editor, id, EnvelopeHit::Line, secs(20.0));
+        begin(&mut interaction, &mut editor, &layout, (20.0, 0, height(0.0)), NONE);
+        update(&mut interaction, &mut editor, &layout, (25.0, 0, height(-1.0) + 40.0), NONE);
+        interaction.finish(&mut editor);
+        let points = velocity(&editor.project);
+        assert_eq!((points.len(), points[1].time, points[1].value), (2, secs(15.0), -1.0));
+        velocity::double_click(&mut editor, id, EnvelopeHit::Point(1), secs(25.0));
+        assert_eq!(velocity(&editor.project).len(), 1);
     }
 
     #[test]
