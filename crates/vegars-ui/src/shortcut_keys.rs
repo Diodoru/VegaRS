@@ -122,7 +122,7 @@ const fn command(id: &'static str, name: &'static str, action: Action, defaults:
 }
 
 /// Every command, in the order they are listed to the user.
-pub const COMMANDS: [Command; 43] = [
+pub const COMMANDS: &[Command] = &[
     command("open", "Ouvrir un projet", Action::File(FileAction::Open), &[ctrl(Key::O)]),
     command("save", "Enregistrer", Action::File(FileAction::Save), &[ctrl(Key::S)]),
     command("save_as", "Enregistrer sous", Action::File(FileAction::SaveAs), &[ctrl_shift(Key::S)]),
@@ -382,6 +382,6 @@ mod tests {
         let bindings = keymap.bindings();
         assert!(bindings.windows(2).all(|pair| pair[0].0.modifier_count() >= pair[1].0.modifier_count()));
         assert_eq!(bindings[0].1, Action::Marker);
-        assert_eq!(bindings.len(), 42);
+        assert_eq!(bindings.len(), COMMANDS.iter().map(|command| command.defaults.len()).sum::<usize>());
     }
 }
