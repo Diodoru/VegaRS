@@ -67,6 +67,11 @@ impl PreviewRenderer {
         Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None }
     }
 
+    /// A renderer for another monitor of the same window.
+    pub fn another(&self) -> Self {
+        Self::new(&self.state)
+    }
+
     /// The device and queue of the window, for work that shares them (export).
     pub fn gpu(&self) -> (wgpu::Device, wgpu::Queue) {
         (self.state.device.clone(), self.state.queue.clone())

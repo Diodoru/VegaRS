@@ -223,7 +223,8 @@ mod tests {
             let mut asked = false;
             let output = ctx.run_ui(input, |ui| {
                 asked |= shortcut_pressed(ui.ctx());
-                crate::shortcuts::handle(ui.ctx(), &mut editor, std::time::Instant::now());
+                let mut trimmer = crate::trimmer::Trimmer::default();
+                crate::shortcuts::handle(ui.ctx(), &mut editor, &mut trimmer, std::time::Instant::now());
             });
             output.drop_without_applying_deltas();
             (asked, editor.is_playing())

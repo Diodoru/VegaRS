@@ -33,5 +33,6 @@ pub mod theme;
 pub mod thumbs;
 pub mod timeline;
 pub mod transport;
+pub mod trimmer;
 
 pub use app::{run, show_failure, VegarsApp};
