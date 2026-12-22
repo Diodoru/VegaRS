@@ -1,6 +1,7 @@
-//! Decoded audio and waveform peaks, kept on disk from one session to the next.
+//! Decoded audio, waveform peaks and video proxies, kept on disk from one
+//! session to the next.
 //!
-//! There is one file per audio stream: the chunks of a
+//! There is one file per proxy, and one per audio stream: the chunks of a
 //! [`PcmStore`](crate::pcm::PcmStore), followed by its index and its peaks.
 //! It is written under a temporary name and renamed once complete, so a file
 //! with its final name is always whole, whatever happens to the application,
@@ -21,12 +22,15 @@ use crate::chunks::ChunkCache;
 use crate::pcm::{write_all_at, PcmStore, Slot, CHUNK_BYTES, CHUNK_FRAMES};
 use crate::peaks::Peaks;
 
-/// Disk space the cache can take: about thirty hours of sound.
+/// Disk space the sound can take: about thirty hours of it.
 pub const DEFAULT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
+/// Disk space the proxies can take besides.
+const PROXY_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Ends every complete file. Change it with the format.
 const MAGIC: &[u8; 8] = b"VRSAUD01";
 const EXTENSION: &str = "audio";
+const PROXY_EXTENSION: &str = "proxy";
 const UNFINISHED: &str = "part";
 /// Unfinished files older than this were left by a crash.
 const ABANDONED: Duration = Duration::from_secs(24 * 3600);
@@ -71,6 +75,12 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     // Two independent hashes make an accidental match out of the question.
     let (a, b) = (hash(&sample, 0xCBF2_9CE4_8422_2325), hash(&sample, 0x9E37_79B9_7F4A_7C15));
     Ok(format!("{size:x}-{a:016x}{b:016x}"))
+}
+
+/// A name no other file being written has, in this window or in another.
+fn unique_name() -> String {
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    format!("{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 
 /// The end of a file: where its chunks are and its peaks.
@@ -161,10 +171,8 @@ impl MediaCache {
 
     /// Start keeping a stream. `None` when the folder cannot be written.
     pub(crate) fn create(&self, key: &str, stream: usize) -> Option<Draft> {
-        static COUNTER: AtomicU32 = AtomicU32::new(0);
-        let unique = format!("{}-{}", std::process::id(), COUNTER.fetch_add(1, Ordering::Relaxed));
         let finished = self.path_of(key, stream);
-        let unfinished = self.dir.join(format!("{key}-{stream}.{unique}.{UNFINISHED}"));
+        let unfinished = self.dir.join(format!("{key}-{stream}.{}.{UNFINISHED}", unique_name()));
         let file = File::options().read(true).write(true).create_new(true).open(&unfinished).ok()?;
         let store = PcmStore::on_disk(file.try_clone().ok()?, Arc::clone(&self.chunks));
         Some(Draft { store, file, unfinished, finished })
@@ -187,6 +195,33 @@ impl MediaCache {
         self.make_room();
     }
 
+    fn proxy_path(&self, key: &str, height: u32) -> PathBuf {
+        self.dir.join(format!("{key}-{height}.{PROXY_EXTENSION}"))
+    }
+
+    /// The proxy of a media, if it is in the cache.
+    pub(crate) fn open_proxy(&self, key: &str, height: u32) -> Option<PathBuf> {
+        let path = self.proxy_path(key, height);
+        // The date tells which files were used last.
+        File::options().write(true).open(&path).ok()?.set_modified(SystemTime::now()).ok()?;
+        self.in_use().insert(path.clone());
+        Some(path)
+    }
+
+    /// Where to write the proxy of a media before it is [kept](Self::keep_proxy).
+    pub(crate) fn unfinished_proxy(&self, key: &str, height: u32) -> PathBuf {
+        self.dir.join(format!("{key}-{height}.{}.{UNFINISHED}", unique_name()))
+    }
+
+    /// Keep a proxy that is complete, and return its final place.
+    pub(crate) fn keep_proxy(&self, unfinished: &Path, key: &str, height: u32) -> io::Result<PathBuf> {
+        let path = self.proxy_path(key, height);
+        fs::rename(unfinished, &path)?;
+        self.in_use().insert(path.clone());
+        self.make_room();
+        Ok(path)
+    }
+
     /// Give up keeping a stream. Its sound stays readable: the file only
     /// disappears when it is closed.
     pub(crate) fn abandon(&self, draft: &Draft) {
@@ -197,28 +232,31 @@ impl MediaCache {
     /// what crashes left behind.
     pub(crate) fn make_room(&self) {
         let Ok(entries) = fs::read_dir(&self.dir) else { return };
-        let mut files = Vec::new();
+        let (mut sounds, mut proxies) = (Vec::new(), Vec::new());
         for entry in entries.flatten() {
             let (path, Ok(metadata)) = (entry.path(), entry.metadata()) else { continue };
             let used = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
             // Only our own files: the user may have chosen a shared folder.
             match path.extension().and_then(|extension| extension.to_str()) {
-                Some(EXTENSION) => files.push((used, metadata.len(), path)),
+                Some(EXTENSION) => sounds.push((used, metadata.len(), path)),
+                Some(PROXY_EXTENSION) => proxies.push((used, metadata.len(), path)),
                 Some(UNFINISHED) if used.elapsed().is_ok_and(|age| age > ABANDONED) => {
                     let _ = fs::remove_file(&path);
                 }
                 _ => {}
             }
         }
-        files.sort();
-        let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
-        let in_use = self.in_use();
-        for (_, size, path) in files {
-            if total <= self.budget {
-                break;
-            }
-            if !in_use.contains(&path) && fs::remove_file(&path).is_ok() {
-                total -= size;
+        for (mut files, budget) in [(sounds, self.budget), (proxies, PROXY_BUDGET)] {
+            files.sort();
+            let mut total: u64 = files.iter().map(|(_, size, _)| size).sum();
+            let in_use = self.in_use();
+            for (_, size, path) in files {
+                if total <= budget {
+                    break;
+                }
+                if !in_use.contains(&path) && fs::remove_file(&path).is_ok() {
+                    total -= size;
+                }
             }
         }
     }

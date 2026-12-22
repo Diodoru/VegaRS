@@ -49,7 +49,7 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
     let reverse = editor.playback_rate() < 0.0;
     let mut decoders = Vec::new();
     let texture = renderer.and_then(|renderer| {
-        let texture = renderer.render(&editor.project, editor.playhead(now), reverse, pixels);
+        let texture = renderer.render(&editor.project, editor.active_proxies(), editor.playhead(now), reverse, pixels);
         decoders = renderer.decoders(&editor.project);
         texture
     });
@@ -68,11 +68,12 @@ fn paint_monitor(ui: &Ui, editor: &Editor, area: Rect, now: Instant, renderer: O
         pos2(area.left() + 6.0, area.bottom() - 4.0),
         Align2::LEFT_BOTTOM,
         format!(
-            "{}×{} · {:.2} i/s{}",
+            "{}×{} · {:.2} i/s{}{}",
             settings.width,
             settings.height,
             settings.frame_rate.as_f64(),
-            if decoders.is_empty() { String::new() } else { format!(" · décodage GPU ({})", decoders.join(", ")) }
+            if decoders.is_empty() { String::new() } else { format!(" · décodage GPU ({})", decoders.join(", ")) },
+            editor.proxy_summary().map(|summary| format!(" · {summary}")).unwrap_or_default(),
         ),
         FontId::proportional(10.0),
         theme::TEXT_DIM,
@@ -108,6 +109,12 @@ fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     let loop_hint = "Lecture en boucle sur la sélection temporelle, Q";
     if icon_toggle(ui, Icon::Loop, size, editor.loop_playback).on_hover_text(loop_hint).clicked() {
         editor.toggle_loop();
+    }
+    let proxy_hint = "Lire des copies légères des vidéos lourdes, créées en arrière-plan.\n\
+                      Le rendu utilise toujours les originaux.";
+    let toggle = egui::Button::new("Proxy").selected(editor.use_proxies);
+    if ui.add_enabled(editor.proxies.is_some(), toggle).on_hover_text(proxy_hint).clicked() {
+        editor.toggle_proxies();
     }
 
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {

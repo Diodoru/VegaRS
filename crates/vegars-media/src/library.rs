@@ -95,7 +95,7 @@ struct Shared {
     waker: Mutex<Option<Waker>>,
     sender: Sender<LibraryEvent>,
     /// Where decoded audio is kept; `None` to keep it in memory.
-    cache: Option<MediaCache>,
+    cache: Option<Arc<MediaCache>>,
     /// Files decoded together are limited: they share the same disk.
     gate: Gate,
 }
@@ -134,11 +134,11 @@ impl MediaLibrary {
     }
 
     /// A library that keeps decoded audio on disk, in `cache`.
-    pub fn with_cache(cache: MediaCache) -> Self {
-        Self::build(Some(cache))
+    pub fn with_cache(cache: impl Into<Arc<MediaCache>>) -> Self {
+        Self::build(Some(cache.into()))
     }
 
-    fn build(cache: Option<MediaCache>) -> Self {
+    fn build(cache: Option<Arc<MediaCache>>) -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded();
         let shared = Shared {
             assets: Mutex::new(HashMap::new()),
@@ -213,7 +213,7 @@ fn import_file(shared: &Shared, path: &Path) {
         }
     };
     // What an earlier session kept is ready at once.
-    let cache = shared.cache.as_ref();
+    let cache = shared.cache.as_deref();
     let key = cache.filter(|_| !info.audio.is_empty()).and_then(|cache| cache.key(path));
     let kept = cache.zip(key.as_deref());
     let mut missing = Vec::new();

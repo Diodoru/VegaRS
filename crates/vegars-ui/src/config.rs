@@ -9,6 +9,8 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use vegars_media::ProxySize;
+
 use crate::panels::explorer::ExplorerView;
 use crate::panels::media::ViewMode;
 use crate::render_dialog::EncodingChoice;
@@ -37,6 +39,9 @@ pub struct UserConfig {
     pub layout: Option<String>,
     /// Arrangements saved by the user from the View menu.
     pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
+    /// Preview with proxies, and their size.
+    pub use_proxies: bool,
+    pub proxy_size: ProxySize,
     /// Never offer to adapt a project to its first video.
     pub keep_project_settings: bool,
     /// The project being worked on, to find its backup after a crash.
@@ -157,6 +162,8 @@ mod tests {
             export_encoding: EncodingChoice { encoder: Some("h264_nvenc".to_owned()), rate: RateChoice::Quality(23) },
             layout: Some("(tabs: [1, 2, 3])".to_owned()),
             saved_layouts: [None, Some("slot 2".to_owned()), None],
+            use_proxies: true,
+            proxy_size: ProxySize::P720,
             keep_project_settings: true,
             last_project: Some(PathBuf::from("D:/films/voyage.vrs")),
         }

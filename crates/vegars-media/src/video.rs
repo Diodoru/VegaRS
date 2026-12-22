@@ -10,7 +10,7 @@ use ffmpeg_next::media::Type;
 use ffmpeg_next::software::scaling;
 use ffmpeg_next::util::color;
 use ffmpeg_next::{codec, frame, Rational};
-use vegars_core::Time;
+use vegars_core::{FrameRate, Time};
 
 use crate::color::{yuv_to_rgb, ColorMatrix};
 use crate::error::MediaError;
@@ -241,6 +241,17 @@ impl VideoReader {
         let resume = self.last.as_ref().map_or(0, |frame| frame.index + 1);
         self.seek(resume);
         true
+    }
+
+    /// Frames per second as the exact fraction found in the file.
+    pub fn exact_frame_rate(&self) -> FrameRate {
+        let stream = self.input.stream(self.stream);
+        let rates = stream.map(|stream| [stream.avg_frame_rate(), stream.rate()]).into_iter().flatten();
+        let known = rates
+            .into_iter()
+            .find(|rate| as_f64(*rate) > 0.0)
+            .map(|rate| FrameRate::new(rate.numerator().unsigned_abs(), rate.denominator().unsigned_abs()));
+        known.unwrap_or(FrameRate::FPS_25)
     }
 
     pub fn frame_rate(&self) -> f64 {

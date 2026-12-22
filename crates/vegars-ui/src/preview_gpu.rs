@@ -4,12 +4,13 @@
 //! The compositor shares the `wgpu` device of the window, so the finished
 //! picture goes from the compositor to the screen without leaving the GPU.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
 use vegars_core::{MediaId, Project, Time};
-use vegars_media::{FrameCache, VideoFrame};
+use vegars_media::{FrameCache, ProxyLibrary, VideoFrame};
 use vegars_render::{build_scene, Compositor, FrameSource};
 
 /// Smallest side of the rendered picture, in pixels.
@@ -19,13 +20,23 @@ const MIN_SIDE: u32 = 16;
 struct CachedFrames<'a> {
     project: &'a Project,
     cache: &'a FrameCache,
+    /// To read proxies rather than originals.
+    proxies: Option<&'a ProxyLibrary>,
     reverse: bool,
+}
+
+/// The file to read for the preview of `original`: its proxy if there is one
+/// ready, and readable.
+fn preview_file(original: &Path, proxies: Option<&ProxyLibrary>, cache: &FrameCache) -> PathBuf {
+    let proxy = proxies.and_then(|proxies| proxies.ready(original));
+    proxy.filter(|proxy| !cache.has_failed(proxy)).unwrap_or_else(|| original.to_owned())
 }
 
 impl FrameSource for CachedFrames<'_> {
     fn frame(&mut self, media: MediaId, source: Time, reversed: bool) -> Option<Arc<VideoFrame>> {
         // Playing a reversed event backwards goes forward in its media.
-        self.cache.frame(&self.project.media(media)?.path, source, self.reverse != reversed)
+        let file = preview_file(&self.project.media(media)?.path, self.proxies, self.cache);
+        self.cache.frame(&file, source, self.reverse != reversed)
     }
 
     fn next_picture(&mut self) {
@@ -82,10 +93,12 @@ impl PreviewRenderer {
 
     /// Composite `project` at `time` for a monitor of `available` physical
     /// pixels and return the texture to display. `reverse` tells which way
-    /// playback is going, so that the right frames are decoded ahead.
+    /// playback is going, so that the right frames are decoded ahead. Videos
+    /// are read from their proxy when `proxies` has it.
     pub fn render(
         &mut self,
         project: &Project,
+        proxies: Option<&ProxyLibrary>,
         time: Time,
         reverse: bool,
         available: (f32, f32),
@@ -94,7 +107,7 @@ impl PreviewRenderer {
         let size = output_size((settings.width, settings.height), available);
         let recreated = self.compositor.resize(size.0, size.1);
         let scene = build_scene(project, time);
-        let mut frames = CachedFrames { project, cache: &self.frames, reverse };
+        let mut frames = CachedFrames { project, cache: &self.frames, proxies, reverse };
         self.compositor.render(&scene, &mut frames, size.1 as f32 / settings.height.max(1) as f32);
 
         let view = self.compositor.output_view()?;

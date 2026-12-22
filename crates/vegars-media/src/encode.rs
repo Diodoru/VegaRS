@@ -108,6 +108,8 @@ macro_rules! drain {
     }};
 }
 
+pub(crate) use drain;
+
 pub struct Mp4Encoder {
     path: PathBuf,
     settings: ExportSettings,
@@ -150,12 +152,7 @@ impl Mp4Encoder {
 
         // Video, tagged BT.709 like the pictures it is given.
         let rate = Rational::new(settings.frame_rate.num as i32, settings.frame_rate.den as i32);
-        let format = VideoFormat {
-            width: settings.width,
-            height: settings.height,
-            frame_rate: settings.frame_rate,
-            rate: settings.rate,
-        };
+        let format = VideoFormat::export(settings.width, settings.height, settings.frame_rate, settings.rate);
         let (used, video) = open_or_fall_back(settings.encoder, &format, global_header)?;
         let video_stream = {
             let mut stream = output.add_stream(video.codec()).map_err(&on_error)?;
