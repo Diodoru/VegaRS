@@ -25,6 +25,14 @@ cd VegaRS
 cargo run -p vegars --release
 ```
 
+## Releasing (maintainers)
+
+1. Set the version in `Cargo.toml` (`[workspace.package]`) and merge it into `main`.
+2. Push the matching tag: `git tag v1.2.0` then `git push origin v1.2.0`.
+3. The *Release* workflow builds the archive and prepares a **draft** release: read it, then publish it.
+
+To try the packaging beforehand, run the workflow by hand from the *Actions* tab, or `./scripts/package.ps1` locally with PowerShell 7.
+
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE) (due to `libx264` / FFmpeg GPL components).

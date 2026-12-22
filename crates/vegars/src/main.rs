@@ -6,6 +6,12 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
+    // Also tells that the libraries shipped with the application are there:
+    // without them it does not get this far.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("VegaRS {}", env!("CARGO_PKG_VERSION"));
+        return ExitCode::SUCCESS;
+    }
     match std::panic::catch_unwind(vegars_ui::run) {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(error)) => {
