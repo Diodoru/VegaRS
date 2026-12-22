@@ -12,6 +12,7 @@ use vegars_media::{media_cache, MediaCache, MediaLibrary, ProxyLibrary, ProxySiz
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio::AudioClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
+use crate::cleanup::CleanupDialog;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
@@ -27,6 +28,7 @@ use crate::render_dialog::RenderDialog;
 use crate::shortcut_keys::Keymap;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::shortcuts_dialog::ShortcutsDialog;
+use crate::silences::SilencesDialog;
 use crate::theme;
 
 /// Answer to the "unsaved changes" question.
@@ -41,7 +43,9 @@ pub struct VegarsApp {
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
+    cleanup: CleanupDialog,
     render: RenderDialog,
+    silences: SilencesDialog,
     attributes: AttributesDialog,
     shortcuts: ShortcutsDialog,
     /// User preferences, mirrored to `config.json`.
@@ -123,6 +127,8 @@ impl VegarsApp {
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
             render,
+            cleanup: CleanupDialog::default(),
+            silences: SilencesDialog::default(),
             attributes: AttributesDialog::default(),
             shortcuts: ShortcutsDialog::default(),
             config,
@@ -324,6 +330,11 @@ impl VegarsApp {
                     self.properties.show_window(editor);
                     ui.close();
                 }
+                let hint = "Retirer du projet les médias inutilisés et les pistes vides";
+                if ui.button("Nettoyer le projet...").on_hover_text(hint).clicked() {
+                    self.cleanup.show_window();
+                    ui.close();
+                }
                 ui.separator();
                 let shortcut = editor.keymap.text(Action::File(FileAction::Render));
                 if ui.add(egui::Button::new("Rendre en tant que...").shortcut_text(shortcut)).clicked() {
@@ -360,11 +371,18 @@ impl VegarsApp {
                 item(ui, "Découper", Action::Split);
                 item(ui, "Rogner le début au curseur", Action::TrimStart);
                 item(ui, "Rogner la fin au curseur", Action::TrimEnd);
+                item(ui, "Figer l'image au curseur", Action::FreezeFrame);
                 item(ui, "Supprimer", Action::Delete);
                 item(ui, "Tout sélectionner", Action::SelectAll);
                 ui.separator();
                 item(ui, "Grouper", Action::Group);
                 item(ui, "Dégrouper", Action::Ungroup);
+                ui.separator();
+                let hint = "Couper les pauses d'une piste audio, avec l'image et les sons groupés";
+                if ui.button("Supprimer les silences...").on_hover_text(hint).clicked() {
+                    self.silences.show_window(editor);
+                    ui.close();
+                }
                 if let Some(action) = action {
                     shortcuts::run(editor, action, now);
                 }
@@ -609,6 +627,8 @@ impl eframe::App for VegarsApp {
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
+        self.cleanup.ui(&ctx, &mut self.editor);
+        self.silences.ui(&ctx, &mut self.editor);
         self.attributes.ui(&ctx, &mut self.editor);
         self.shortcuts.ui(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.focus_fx) {

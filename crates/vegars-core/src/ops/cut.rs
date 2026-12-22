@@ -1,0 +1,196 @@
+//! Cutting stretches of time out of the timeline, such as the silences of a
+//! recording.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use crate::error::{EditError, EditResult};
+use crate::ids::{EventId, TrackId};
+use crate::ops::ripple::merge_spans;
+use crate::ops::split::split_at;
+use crate::project::{Project, RippleScope};
+use crate::time::Time;
+
+/// Cut `ranges` out of the events of `track` and of those grouped with them,
+/// then close the gaps.
+///
+/// With [`RippleScope::AffectedTracks`], the gaps are closed on the tracks of
+/// these events, all in the same way so that they stay in time with each
+/// other; with [`RippleScope::AllTracks`], everywhere, markers and regions
+/// included. What started inside a gap then starts where the gap was.
+pub fn cut_ranges(
+    project: &mut Project,
+    track: TrackId,
+    ranges: &[(Time, Time)],
+    scope: RippleScope,
+) -> EditResult<()> {
+    let source = project.track(track).ok_or(EditError::TrackNotFound(track))?;
+    let ranges = merge_spans(ranges.iter().copied().filter(|(start, end)| start < end).collect());
+    let touched = source.events.iter().filter(|event| ranges.iter().any(|(a, b)| event.start < *b && event.end() > *a));
+    let touched = project.expand_groups(&touched.map(|event| event.id).collect::<Vec<_>>());
+    if touched.is_empty() {
+        return Err(EditError::NothingToDo("no event to cut"));
+    }
+    let moved: HashSet<TrackId> = match scope {
+        RippleScope::AllTracks => project.tracks.iter().map(|track| track.id).collect(),
+        RippleScope::AffectedTracks => {
+            let holds = |track: &&Arc<crate::track::Track>| touched.iter().any(|id| track.event(*id).is_some());
+            project.tracks.iter().filter(holds).map(|track| track.id).collect()
+        }
+    };
+    // From the last one to the first: what is left to cut does not move.
+    for (from, to) in ranges.into_iter().rev() {
+        remove_events_between(project, track, from, to)?;
+        close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
+    }
+    Ok(())
+}
+
+/// Remove what the events of `track`, and those grouped with them, show
+/// between two instants.
+fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: Time) -> EditResult<()> {
+    let overlaps = |project: &Project, id: &EventId| {
+        project.event(*id).is_some_and(|event| event.start < to && event.end() > from)
+    };
+    let of_track: Vec<EventId> =
+        project.track(track).into_iter().flat_map(|track| &track.events).map(|event| event.id).collect();
+    let of_track: Vec<EventId> = of_track.into_iter().filter(|id| overlaps(project, id)).collect();
+    let mut ids = project.expand_groups(&of_track);
+    ids.retain(|id| overlaps(project, id));
+    for at in [to, from] {
+        let cut = |id: &EventId| project.event(*id).is_some_and(|event| event.start < at && at < event.end());
+        let cut: Vec<EventId> = ids.iter().copied().filter(cut).collect();
+        if !cut.is_empty() {
+            ids.extend(split_at(project, at, &cut)?);
+        }
+    }
+    for id in ids {
+        if project.event(id).is_some_and(|event| event.start >= from && event.end() <= to) {
+            project.track_of_event_mut(id)?.remove_event(id);
+        }
+    }
+    Ok(())
+}
+
+/// Bring back what comes after a gap.
+fn close_gap(project: &mut Project, tracks: &HashSet<TrackId>, from: Time, to: Time, marks: bool) {
+    let moved = |time: Time| if time >= to { time - (to - from) } else { time.min(from) };
+    for track in project.tracks.iter_mut().filter(|track| tracks.contains(&track.id)) {
+        let track = Arc::make_mut(track);
+        track.events.iter_mut().for_each(|event| event.start = moved(event.start));
+        track.sort_events();
+        track.envelopes.iter_mut().for_each(|envelope| envelope.remove_range(from, to));
+    }
+    if marks {
+        project.markers.iter_mut().for_each(|marker| marker.time = moved(marker.time));
+        for region in &mut project.regions {
+            (region.start, region.end) = (moved(region.start), moved(region.end));
+        }
+        // A region that was all in the gap has nothing left to show.
+        project.regions.retain(|region| region.start < region.end);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::envelope::{EnvelopeKind, EnvelopePoint};
+    use crate::ops::{add_marker, add_region, group_events};
+    use crate::project::testutil::*;
+    use crate::track::TrackKind;
+
+    /// A picture and its two sounds, 5 s into their file, from 0 to 20 s; a
+    /// title at 9 s on a track of its own.
+    fn fixture() -> (Project, [TrackId; 4]) {
+        let (mut project, video) = project_with_track();
+        let [voice, game] = ["Micro", "Jeu"].map(|name| project.add_track(TrackKind::Audio, name));
+        let titles = project.add_track(TrackKind::Video, "Titres");
+        let ids = [video, voice, game].map(|track| add(&mut project, track, 0.0, 20.0));
+        for id in ids {
+            project.event_mut(id).unwrap().source_offset = secs(5.0);
+        }
+        group_events(&mut project, &ids).unwrap();
+        add(&mut project, titles, 9.0, 3.0);
+        (project, [video, voice, game, titles])
+    }
+
+    /// Start, end and source offset of the events of a track.
+    fn parts(project: &Project, track: TrackId) -> Vec<(f64, f64, f64)> {
+        let seconds = |time: Time| (time.as_secs_f64() * 1000.0).round() / 1000.0;
+        let events = &project.track(track).unwrap().events;
+        events.iter().map(|e| (seconds(e.start), seconds(e.end()), seconds(e.source_offset))).collect()
+    }
+
+    #[test]
+    fn the_whole_group_is_cut_and_the_gaps_are_closed() {
+        let (mut project, [video, voice, game, titles]) = fixture();
+        // At the start, twice in the middle (in disorder), and at the end.
+        let ranges = [(0.0, 1.0), (8.0, 10.0), (4.0, 5.0), (19.0, 20.0)].map(|(a, b)| (secs(a), secs(b)));
+        cut_ranges(&mut project, voice, &ranges, RippleScope::AffectedTracks).unwrap();
+        let expected = [(0.0, 3.0, 6.0), (3.0, 6.0, 10.0), (6.0, 15.0, 15.0)];
+        for track in [video, voice, game] {
+            assert_eq!(parts(&project, track), expected);
+        }
+        // Each part is a group of its own.
+        for index in 0..3 {
+            let of_part = |track| project.track(track).unwrap().events[index].id;
+            assert_eq!(project.expand_groups(&[of_part(voice)]).len(), 3);
+            assert!(project.expand_groups(&[of_part(voice)]).contains(&of_part(video)));
+        }
+        // The title is not part of it.
+        assert_eq!(parts(&project, titles), [(9.0, 12.0, 0.0)]);
+    }
+
+    #[test]
+    fn everything_follows_when_asked_to() {
+        let (mut project, [_, voice, _, titles]) = fixture();
+        for time in [2.0, 8.5, 15.0] {
+            add_marker(&mut project, secs(time), String::new()).unwrap();
+        }
+        add_region(&mut project, secs(8.2), secs(9.0), "vide").unwrap();
+        add_region(&mut project, secs(7.0), secs(12.0), "scène").unwrap();
+        let track = Arc::make_mut(&mut project.tracks[0]);
+        for (time, value) in [(0.0, 1.0), (10.0, 0.0)] {
+            let point = EnvelopePoint { time: secs(time), value, curve: Default::default() };
+            track.envelope_mut(EnvelopeKind::Opacity).set_point(point);
+        }
+
+        cut_ranges(&mut project, voice, &[(secs(8.0), secs(10.0))], RippleScope::AllTracks).unwrap();
+
+        // The title started in the gap: it starts where it was.
+        assert_eq!(parts(&project, titles), [(8.0, 11.0, 0.0)]);
+        let marks: Vec<f64> = project.markers.iter().map(|marker| marker.time.as_secs_f64()).collect();
+        assert_eq!(marks, [2.0, 8.0, 13.0]);
+        let regions: Vec<_> = project.regions.iter().map(|region| (region.start, region.end)).collect();
+        assert_eq!(regions, [(secs(7.0), secs(10.0))]);
+        let level = |time| project.tracks[0].level_at(secs(time));
+        assert!((level(4.0) - 0.6).abs() < 1e-5 && (level(7.99) - 0.201).abs() < 1e-3, "{}", level(7.99));
+        assert_eq!(level(8.01), 0.0);
+    }
+
+    #[test]
+    fn cutting_nothing_is_an_error() {
+        let (mut project, [_, voice, ..]) = fixture();
+        let before = project.clone();
+        for ranges in [vec![], vec![(secs(30.0), secs(40.0))], vec![(secs(5.0), secs(5.0))]] {
+            let result = cut_ranges(&mut project, voice, &ranges, RippleScope::AllTracks);
+            assert!(matches!(result, Err(EditError::NothingToDo(_))));
+        }
+        assert_eq!(project, before);
+    }
+
+    #[test]
+    fn long_recordings_are_cut_quickly() {
+        let (mut project, [video, voice, game, _]) = fixture();
+        for track in [video, voice, game] {
+            Arc::make_mut(project.tracks.iter_mut().find(|t| t.id == track).unwrap()).events[0].length = secs(7200.0);
+        }
+        let ranges: Vec<_> =
+            (0..1500).map(|i| (secs(f64::from(i) * 4.0 + 2.0), secs(f64::from(i) * 4.0 + 3.0))).collect();
+        let start = std::time::Instant::now();
+        cut_ranges(&mut project, voice, &ranges, RippleScope::AffectedTracks).unwrap();
+        println!("1500 cuts in {:?}", start.elapsed());
+        assert_eq!(project.track(voice).unwrap().events.len(), 1501);
+        assert_eq!(project.track(video).unwrap().end(), secs(5700.0));
+    }
+}

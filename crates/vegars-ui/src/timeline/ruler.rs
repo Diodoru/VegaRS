@@ -118,6 +118,18 @@ pub fn paint_markers(painter: &Painter, layout: &Layout, view: &TimelineView, pr
     }
 }
 
+/// The stretches of time about to be cut out of the timeline.
+pub fn paint_cuts(painter: &Painter, layout: &Layout, view: &TimelineView, cuts: &[(Time, Time)]) {
+    let area = layout.tracks;
+    for (start, end) in cuts {
+        let (left, right) = (layout.time_to_x(view, *start), layout.time_to_x(view, *end));
+        if left < area.right() && right > area.left() {
+            let rect = Rect::from_min_max(pos2(left, area.top()), pos2(right.max(left + 1.0), area.bottom()));
+            painter.rect_filled(rect.intersect(area), 0.0, theme::METER_HIGH.gamma_multiply(0.35));
+        }
+    }
+}
+
 pub fn paint_time_selection(
     painter: &Painter,
     layout: &Layout,

@@ -8,12 +8,14 @@ use crate::editor::Editor;
 use crate::theme;
 
 /// Usual frame sizes.
-const FRAME_SIZES: [(&str, u32, u32); 7] = [
+const FRAME_SIZES: [(&str, u32, u32); 9] = [
     ("HD 1080p", 1920, 1080),
     ("HD 720p", 1280, 720),
     ("QHD 1440p", 2560, 1440),
     ("UHD 4K", 3840, 2160),
-    ("Vertical 1080p", 1080, 1920),
+    ("Vertical 9:16 1080p", 1080, 1920),
+    ("Vertical 9:16 720p", 720, 1280),
+    ("Portrait 4:5", 1080, 1350),
     ("Carré", 1080, 1080),
     ("SD PAL 16:9", 1024, 576),
 ];
@@ -196,7 +198,7 @@ mod tests {
         let settings =
             ProjectSettings { width: 1080, height: 1920, frame_rate: FrameRate::FPS_60, sample_rate: 48_000 };
         assert_eq!(picture_text(&settings), "1080×1920 à 60 i/s");
-        assert_eq!(size_name(1080, 1920), "Vertical 1080p");
+        assert_eq!(size_name(1080, 1920), "Vertical 9:16 1080p");
         assert_eq!(size_name(1234, 568), "Personnalisée");
     }
 

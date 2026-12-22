@@ -1,8 +1,10 @@
 //! Edits of the media pool.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
+use crate::ids::MediaId;
 use crate::media::{AudioStreamInfo, MediaSource};
 use crate::project::Project;
 
@@ -54,10 +56,32 @@ pub fn relink_media(project: &mut Project, source: MediaSource) -> EditResult<()
     Ok(())
 }
 
+/// The media no event uses.
+pub fn unused_media(project: &Project) -> Vec<MediaId> {
+    let used: HashSet<MediaId> = project.all_events().filter_map(|event| event.media).collect();
+    project.media.iter().map(|media| media.id).filter(|id| !used.contains(id)).collect()
+}
+
+/// Take media out of the project. The files themselves are left alone. Those
+/// that events use are refused: the events would have nothing to show.
+pub fn remove_media(project: &mut Project, ids: &[MediaId]) -> EditResult<()> {
+    if ids.is_empty() {
+        return Err(EditError::NothingToDo("no media to remove"));
+    }
+    if let Some(missing) = ids.iter().find(|id| project.media(**id).is_none()) {
+        return Err(EditError::MediaNotFound(*missing));
+    }
+    let unused = unused_media(project);
+    if let Some(used) = ids.iter().find(|id| !unused.contains(id)) {
+        return Err(EditError::MediaInUse(*used));
+    }
+    project.media.retain(|media| !ids.contains(&media.id));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ids::MediaId;
     use crate::media::VideoStreamInfo;
     use crate::project::testutil::*;
     use crate::time::{FrameRate, Time};
@@ -102,6 +126,25 @@ mod tests {
         assert_eq!(span(&project, picture), span(&before, picture));
         // The video track had nothing to change: it is still shared.
         assert!(Arc::ptr_eq(&project.tracks[0], &before.tracks[0]));
+    }
+
+    #[test]
+    fn only_unused_media_leave_the_project() {
+        let (mut project, video) = project_with_track();
+        let [used, first, second] =
+            ["a.mp4", "b.mp4", "c.mp4"].map(|path| project.add_media(path, Time::from_secs(60), VIDEO, []));
+        let event = add(&mut project, video, 0.0, 10.0);
+        project.event_mut(event).unwrap().media = Some(used);
+        assert_eq!(unused_media(&project), [first, second]);
+
+        let before = project.clone();
+        assert_eq!(remove_media(&mut project, &[first, used]), Err(EditError::MediaInUse(used)));
+        assert_eq!(remove_media(&mut project, &[MediaId(999)]), Err(EditError::MediaNotFound(MediaId(999))));
+        assert_eq!(project, before);
+
+        remove_media(&mut project, &[first, second]).unwrap();
+        assert_eq!(project.media.iter().map(|media| media.id).collect::<Vec<_>>(), [used]);
+        assert!(unused_media(&project).is_empty());
     }
 
     #[test]

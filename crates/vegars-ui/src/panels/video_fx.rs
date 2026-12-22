@@ -14,7 +14,8 @@ use egui::{Grid, RichText, Slider, Ui};
 use std::time::Instant;
 
 use vegars_core::{
-    Edit, Event, EventContent, EventId, Interpolation, TextAlign, Time, TrackKind, Transform2D, TransformKey, VideoFx,
+    ops, Edit, Event, EventContent, EventId, Interpolation, TextAlign, Time, TrackKind, Transform2D, TransformKey,
+    VideoFx,
 };
 use vegars_render::FontEntry;
 
@@ -227,6 +228,19 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             });
         }
     });
+    if event.content == EventContent::Media {
+        ui.horizontal(|ui| {
+            let hint = "Montrer l'image entière, avec des bandes noires si elle n'a pas la forme du projet";
+            if ui.button("Ajuster au cadre").on_hover_text(hint).clicked() {
+                frame_pictures(editor, ids, false, now);
+            }
+            let hint = "Agrandir l'image jusqu'à couvrir le cadre : ce qui dépasse est coupé.\n\
+                        Utile pour une vidéo 16:9 dans un projet vertical.";
+            if ui.button("Remplir le cadre").on_hover_text(hint).clicked() {
+                frame_pictures(editor, ids, true, now);
+            }
+        });
+    }
 
     ui.label(RichText::new("Points clés (au curseur de la timeline)").color(theme::TEXT_DIM).small());
     key_strip(ui, editor, event, local, now);
@@ -310,6 +324,45 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             }
             ui.end_row();
         }
+    });
+}
+
+/// Centre the pictures of `ids` in the frame of the project and either show
+/// them whole or have them cover it. An animated event changes at the cursor.
+pub fn frame_pictures(editor: &mut Editor, ids: &[EventId], fill: bool, now: Instant) {
+    let playhead = editor.playhead(now);
+    let settings = editor.project.settings;
+    let frame = settings.width as f32 / settings.height as f32;
+    let framed = |id: &EventId| {
+        let event = editor.project.event(*id).filter(|event| event.content == EventContent::Media)?;
+        let video = editor.project.media(event.media?)?.video?;
+        let time = playhead.clamp(event.start, event.end());
+        let rotation = event.transform_at(time).rotation;
+        let content = video.width as f32 / video.height.max(1) as f32;
+        let transform =
+            if fill { Transform2D::filling(rotation, content, frame) } else { Transform2D::fitting(rotation) };
+        Some((*id, time - event.start, transform))
+    };
+    let changes: Vec<_> = ids.iter().filter_map(framed).collect();
+    let tolerance = Time::from_frames(1, settings.frame_rate).scale(0.5);
+    let label = if fill { "Remplir le cadre" } else { "Ajuster au cadre" };
+    if changes.is_empty() {
+        editor.status = format!("{label} : sélectionnez un clip vidéo ou une image");
+        return;
+    }
+    editor.apply_with(label, move |project| {
+        for (id, local, transform) in changes {
+            let event = project.event_mut(id)?;
+            if event.transform_keys.is_empty() {
+                event.transform = transform;
+                continue;
+            }
+            let here = key_at(&event.transform_keys, local, tolerance).map(|index| event.transform_keys[index]);
+            let interpolation = here.map_or(Interpolation::Linear, |key| key.interpolation);
+            let time = here.map_or(local, |key| key.time);
+            ops::set_transform_key(project, id, TransformKey { time, transform, interpolation })?;
+        }
+        Ok(())
     });
 }
 
@@ -550,6 +603,47 @@ mod tests {
     use vegars_core::{EventSpec, Time};
 
     use super::*;
+
+    #[test]
+    fn pictures_fit_or_fill_the_frame_at_the_cursor() {
+        let mut editor = Editor::default();
+        (editor.project.settings.width, editor.project.settings.height) = (1080, 1920);
+        let video =
+            vegars_core::VideoStreamInfo { width: 1920, height: 1080, frame_rate: vegars_core::FrameRate::FPS_25 };
+        let media = editor.project.add_media("a.mp4", Time::from_secs(10), Some(video), []);
+        let track = editor.project.tracks[0].id;
+        let ids = [0, 20].map(|start| {
+            let spec = vegars_core::EventSpec {
+                name: "a".into(),
+                media: Some(media),
+                start: Time::from_secs(start),
+                length: Time::from_secs(10),
+                source_offset: Time::ZERO,
+            };
+            editor.project.add_event(track, spec).unwrap()
+        });
+        let key = |secs, scale| TransformKey {
+            time: Time::from_secs(secs),
+            transform: Transform2D { scale: [scale; 2], ..Transform2D::default() },
+            interpolation: Interpolation::Smooth,
+        };
+        editor.project.event_mut(ids[1]).unwrap().transform_keys = vec![key(0, 1.0), key(4, 2.0)];
+        editor.cursor = Time::from_secs(24);
+
+        let now = Instant::now();
+        frame_pictures(&mut editor, &ids, true, now);
+        let filled = 256.0 / 81.0;
+        let scale = |editor: &Editor, id| editor.project.event(id).unwrap().transform_at(editor.cursor).scale[0];
+        assert!(ids.iter().all(|id| (scale(&editor, *id) - filled).abs() < 1e-3));
+        let keys = &editor.project.event(ids[1]).unwrap().transform_keys;
+        assert_eq!((keys.len(), keys[0].transform.scale[0], keys[1].interpolation), (2, 1.0, Interpolation::Smooth));
+
+        frame_pictures(&mut editor, &ids[..1], false, now);
+        assert!(editor.project.event(ids[0]).unwrap().transform.is_identity());
+        assert_eq!(editor.undo_label().as_deref(), Some("Ajuster au cadre"));
+        frame_pictures(&mut editor, &[], true, now);
+        assert!(editor.status.contains("sélectionnez"));
+    }
 
     #[test]
     fn controls_cover_every_parameter_and_start_neutral() {
