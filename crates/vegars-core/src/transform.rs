@@ -35,6 +35,16 @@ fn scale_from_number_or_pair<'de, D: serde::Deserializer<'de>>(deserializer: D) 
     })
 }
 
+/// Half size of a picture fitted whole inside a frame, in units where the
+/// height of the frame is 2.
+fn fitted_half_size(content_aspect: f32, frame_aspect: f32) -> (f32, f32) {
+    if content_aspect > frame_aspect {
+        (frame_aspect, frame_aspect / content_aspect)
+    } else {
+        (content_aspect, 1.0)
+    }
+}
+
 impl Default for Transform2D {
     fn default() -> Self {
         Self { position: [0.0, 0.0], scale: [1.0, 1.0], rotation: 0.0 }
@@ -48,6 +58,24 @@ impl Transform2D {
 
     pub fn is_identity(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// The picture centred and as large as it can be without being cut.
+    pub fn fitting(rotation: f32) -> Self {
+        Self { rotation, ..Self::default() }
+    }
+
+    /// The picture centred and just large enough to leave no part of the frame
+    /// empty, whatever its rotation. The aspect ratios are those of
+    /// [`Transform2D::matrix`].
+    pub fn filling(rotation: f32, content_aspect: f32, frame_aspect: f32) -> Self {
+        // Half sizes, in units where the frame height is 2.
+        let (width, height) = fitted_half_size(content_aspect, frame_aspect);
+        let (sin, cos) = rotation.to_radians().sin_cos();
+        let (sin, cos) = (sin.abs(), cos.abs());
+        // What the frame spans along the sides of the picture.
+        let scale = ((frame_aspect * cos + sin) / width).max((frame_aspect * sin + cos) / height);
+        Self { scale: [scale; 2], ..Self::fitting(rotation) }.clamped()
     }
 
     /// Every parameter brought back inside its range.
@@ -67,12 +95,7 @@ impl Transform2D {
     /// left corner. At scale 1 a picture of aspect ratio `content_aspect`
     /// (width / height) is fitted whole inside a frame of `frame_aspect`.
     pub fn matrix(&self, content_aspect: f32, frame_aspect: f32) -> [[f32; 3]; 2] {
-        // Half size of the fitted picture, in units where the frame height is 2.
-        let (half_width, half_height) = if content_aspect > frame_aspect {
-            (frame_aspect, frame_aspect / content_aspect)
-        } else {
-            (content_aspect, 1.0)
-        };
+        let (half_width, half_height) = fitted_half_size(content_aspect, frame_aspect);
         let (sin, cos) = self.rotation.to_radians().sin_cos();
         let (sx, sy) = (half_width * self.scale[0], half_height * self.scale[1]);
         // Scale, rotate (in square units, so the picture is not sheared),
@@ -173,6 +196,26 @@ mod tests {
 
     fn close(actual: [f32; 2], expected: [f32; 2]) -> bool {
         (actual[0] - expected[0]).abs() < 1e-5 && (actual[1] - expected[1]).abs() < 1e-5
+    }
+
+    #[test]
+    fn a_filling_picture_covers_the_frame_and_no_more() {
+        for (content, frame) in [(16.0 / 9.0, 9.0 / 16.0), (9.0 / 16.0, 16.0 / 9.0), (1.0, 1.5), (1.5, 1.5)] {
+            for rotation in [0.0, 90.0, -30.0, 12.5] {
+                let transform = Transform2D::filling(rotation, content, frame);
+                // The smallest margin between the corners of the frame and the
+                // sides of the picture, in picture coordinates.
+                let [[a, b, _], [c, d, _]] = transform.matrix(content, frame);
+                let determinant = a * d - b * c;
+                let corners = [[-1.0_f32, -1.0_f32], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+                let reach = corners
+                    .map(|[x, y]| ((d * x - b * y) / determinant).abs().max(((a * y - c * x) / determinant).abs()));
+                let furthest = reach.into_iter().fold(0.0, f32::max);
+                assert!((furthest - 1.0).abs() < 1e-4, "{content} in {frame} at {rotation}: {furthest}");
+            }
+        }
+        assert_eq!(Transform2D::filling(0.0, 1.5, 1.5), Transform2D::default());
+        assert!((Transform2D::filling(0.0, 16.0 / 9.0, 9.0 / 16.0).scale[0] - 256.0 / 81.0).abs() < 1e-4);
     }
 
     #[test]

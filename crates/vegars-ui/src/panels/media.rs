@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use egui::{pos2, Align2, FontId, Rect, Response, RichText, ScrollArea, Sense, Ui};
-use vegars_core::{MediaId, MediaSource, Project};
+use vegars_core::{ops, MediaId, MediaSource, Project};
 use vegars_media::poster_time;
 
 use super::explorer::{self, kind_of, EntryKind};
@@ -127,6 +127,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
 
     let mut to_timeline: Option<PathBuf> = None;
     let mut to_relink: Option<MediaId> = None;
+    let mut to_remove: Option<MediaId> = None;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if editor.project.media.is_empty() {
             ui.weak("Aucun média. Double-cliquez sur un fichier de l'explorateur ou déposez-le ici.");
@@ -157,6 +158,13 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                     to_relink = Some(media.id);
                     ui.close();
                 }
+                let used = editor.project.all_events().filter(|event| event.media == Some(media.id)).count();
+                let remove = ui.add_enabled(used == 0, egui::Button::new("Retirer du projet"));
+                if remove.on_disabled_hover_text(format!("Utilisé par {used} événement(s) de la timeline")).clicked()
+                {
+                    to_remove = Some(media.id);
+                    ui.close();
+                }
             });
             import::drag_source(&response, &media.path);
         };
@@ -183,6 +191,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             }
         }
     });
+    if let Some(id) = to_remove {
+        editor.apply_with("Retirer un média du projet", move |project| ops::remove_media(project, &[id]));
+    }
     if to_relink.is_some() {
         editor.relinks.requested = to_relink;
     }

@@ -287,6 +287,7 @@ impl TimelinePanel {
         if editor.show_envelopes {
             track_envelope::paint(painter, layout, view, project, self.hovered_envelope);
         }
+        ruler::paint_cuts(painter, layout, view, &editor.silences);
         if let Some(marquee) = self.interaction.marquee.filter(|rect| rect.is_positive()) {
             painter.rect_filled(marquee, 0.0, theme::ACCENT.gamma_multiply(0.18));
             painter.rect_stroke(marquee, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
