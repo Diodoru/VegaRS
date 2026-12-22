@@ -70,6 +70,11 @@ pub enum Edit {
         track: TrackId,
         level: f32,
     },
+    /// Stereo pan of a track, from -1.0 (left) to 1.0 (right).
+    SetTrackPan {
+        track: TrackId,
+        pan: f32,
+    },
     /// Frame size, frame rate and sample rate of the project.
     SetProjectSettings {
         settings: ProjectSettings,
@@ -236,6 +241,7 @@ impl Edit {
             Edit::SetTrackMute { .. } => "Mute Track",
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
+            Edit::SetTrackPan { .. } => "Track Pan",
             Edit::SetProjectSettings { .. } => "Project Properties",
             Edit::InsertEvent { .. } => "Insert Event",
             Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
@@ -290,6 +296,9 @@ impl Edit {
             Edit::SetTrackSolo { track, solo } => project.track_mut(*track)?.solo = *solo,
             Edit::SetTrackLevel { track, level } => {
                 project.track_mut(*track)?.level = level.max(0.0);
+            }
+            Edit::SetTrackPan { track, pan } => {
+                project.track_mut(*track)?.pan = pan.clamp(-1.0, 1.0);
             }
             Edit::SetProjectSettings { settings } => ops::set_project_settings(project, *settings)?,
             Edit::InsertEvent { track, spec } => {
@@ -753,6 +762,7 @@ mod tests {
             Edit::SetTrackMute { track, mute: true },
             Edit::SetTrackSolo { track, solo: true },
             Edit::SetTrackLevel { track, level: 0.5 },
+            Edit::SetTrackPan { track, pan: -0.5 },
             Edit::SetProjectSettings { settings: ProjectSettings { width: 1280, height: 720, ..Default::default() } },
             Edit::RenameTrack { track, name: "Main".into() },
             Edit::SetTrackColor { track, color: [9, 9, 9] },

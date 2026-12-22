@@ -8,6 +8,7 @@ pub mod hit;
 pub mod interaction;
 pub mod layout;
 pub mod menus;
+pub mod pan;
 pub mod ruler;
 pub mod view;
 
