@@ -11,14 +11,16 @@
 //! 5. **adjust** — for an adjustment event, `accum` graded (and blurred)
 //!    before the track above it is composited;
 //! 6. **present** — `accum` over black into the 8-bit output texture, which
-//!    the UI displays directly and the exporter reads back.
+//!    the UI displays directly;
+//! 7. **luma**, **chroma** — for exports, `accum` converted to the two planes
+//!    the video encoders take, read back by [`crate::readback`].
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use vegars_core::{MediaId, Time, Transform2D, VideoFx};
 use vegars_media::color::range_scale;
-use vegars_media::{PixelLayout, RgbaImage, VideoFrame};
+use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
 use crate::scene::{Layer, LayerContent, Scene};
 use crate::text::{rasterize, TextSpec};
@@ -27,6 +29,9 @@ use crate::text::{rasterize, TextSpec};
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 /// Format of the output texture.
 pub const OUTPUT_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+/// Formats of the two planes of NV12.
+const LUMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
+const CHROMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 /// Uploaded frames kept on the GPU, most recently used last.
 const FRAME_TEXTURES: usize = 16;
 /// Rasterised titles kept on the GPU.
@@ -91,6 +96,17 @@ struct Targets {
     scratch: Target,
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
+    /// Created the first time a picture is converted for an encoder.
+    yuv: Option<YuvTargets>,
+}
+
+/// The picture as the video encoders take it (NV12).
+struct YuvTargets {
+    luma: wgpu::Texture,
+    luma_view: wgpu::TextureView,
+    /// Cb and Cr, interleaved, at half size.
+    chroma: wgpu::Texture,
+    chroma_view: wgpu::TextureView,
 }
 
 /// Textures of something uploaded: up to three planes, and its aspect ratio.
@@ -114,6 +130,8 @@ pub struct Compositor {
     over: wgpu::RenderPipeline,
     adjust: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
+    luma: wgpu::RenderPipeline,
+    chroma: wgpu::RenderPipeline,
     /// 1x1 texture bound where a pass has no use for a texture slot.
     blank: wgpu::TextureView,
     targets: Option<Targets>,
@@ -212,6 +230,8 @@ impl Compositor {
             pipeline("track", "vs_full", "fs_track", WORK_FORMAT, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let adjust = pipeline("adjust", "vs_full", "fs_adjust", WORK_FORMAT, replace);
         let present = pipeline("present", "vs_full", "fs_present", OUTPUT_FORMAT, replace);
+        let luma = pipeline("luma", "vs_full", "fs_luma", LUMA_FORMAT, replace);
+        let chroma = pipeline("chroma", "vs_full", "fs_chroma", CHROMA_FORMAT, replace);
 
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("vegars linear"),
@@ -240,6 +260,8 @@ impl Compositor {
             over,
             adjust,
             present,
+            luma,
+            chroma,
             targets: None,
             frames: Vec::new(),
             texts: Vec::new(),
@@ -299,6 +321,7 @@ impl Compositor {
             scratch: target(),
             output_view: output.create_view(&Default::default()),
             output,
+            yuv: None,
         });
         // Titles are rasterised for a frame size.
         self.texts.clear();
@@ -562,7 +585,34 @@ impl Compositor {
         self.targets = Some(targets);
     }
 
-    /// Read the output back as tightly packed RGBA (for export and tests).
+    /// Convert the picture last rendered to NV12 (BT.709, video range), as
+    /// the video encoders take it. Returns the luma and chroma textures. The
+    /// size of the output must be even.
+    pub(crate) fn convert_to_nv12(&mut self) -> Option<(&wgpu::Texture, &wgpu::Texture)> {
+        let targets = self.targets.as_mut()?;
+        let (width, height) = targets.size;
+        let yuv = targets.yuv.take().unwrap_or_else(|| {
+            let texture = |size, format| self.device.create_texture(&Self::texture_descriptor(size, format, false));
+            let luma = texture((width, height), LUMA_FORMAT);
+            let chroma = texture((width / 2, height / 2), CHROMA_FORMAT);
+            YuvTargets {
+                luma_view: luma.create_view(&Default::default()),
+                chroma_view: chroma.create_view(&Default::default()),
+                luma,
+                chroma,
+            }
+        });
+        let [red, blue] = ColorMatrix::Bt709.luma_weights();
+        let mut params = Params::new();
+        params.yuv = [red, 1.0 - red - blue, blue, 0.0];
+        let targets = self.targets.as_ref()?;
+        self.pass(&self.luma, &yuv.luma_view, false, &params, &[&targets.accum.view]);
+        self.pass(&self.chroma, &yuv.chroma_view, false, &params, &[&targets.accum.view]);
+        let yuv = self.targets.as_mut()?.yuv.insert(yuv);
+        Some((&yuv.luma, &yuv.chroma))
+    }
+
+    /// Read the output back as tightly packed RGBA (for tests and tools).
     pub fn read_pixels(&self) -> Vec<u8> {
         let Some(targets) = &self.targets else { return Vec::new() };
         let (width, height) = targets.size;

@@ -17,6 +17,7 @@ use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
 use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
+use crate::readback::Nv12Readback;
 use crate::scene::build_scene;
 
 /// A named choice of frame size, frame rate and bit rate.
@@ -163,8 +164,9 @@ fn render_to_file(
 ) -> Result<bool, String> {
     let settings = request.settings;
     let mut encoder = Mp4Encoder::create(&request.path, &settings).map_err(|error| error.to_string())?;
-    let mut compositor = Compositor::new(device, queue);
+    let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
+    let mut readback = Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
@@ -176,13 +178,23 @@ fn render_to_file(
     let mut audio_written: u64 = 0;
     let mut audio_block = Vec::new();
 
+    // The pictures are encoded a few frames after they are drawn, the time
+    // for them to come back from the GPU.
+    let mut drawn = 0;
     for index in 0..total {
         if progress.is_cancelled() {
             return Ok(false);
         }
-        let time = start + Time::from_frames(index as i64, settings.frame_rate);
-        compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
-        encoder.write_video(&compositor.read_pixels()).map_err(|error| error.to_string())?;
+        while drawn < total && !readback.is_full() {
+            let time = start + Time::from_frames(drawn as i64, settings.frame_rate);
+            compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
+            readback.push(&mut compositor);
+            drawn += 1;
+        }
+        readback
+            .pop(|picture| encoder.write_video(&picture))
+            .ok_or("the graphics device stopped responding")?
+            .map_err(|error| error.to_string())?;
 
         // The audio that goes with the frames written so far. Counting from
         // the start keeps sound and picture together at any frame rate.
