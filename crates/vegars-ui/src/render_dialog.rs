@@ -158,12 +158,13 @@ impl RenderDialog {
         });
         ui.label(
             RichText::new(format!(
-                "{}×{} · {:.2} i/s · {:.1} Mb/s · AAC {} kb/s · {length}",
+                "{}×{} · {:.2} i/s · {:.1} Mb/s · AAC {} kb/s {:.1} kHz · {length}",
                 settings.width,
                 settings.height,
                 settings.frame_rate.as_f64(),
                 settings.video_bitrate as f64 / 1e6,
                 settings.audio_bitrate / 1000,
+                f64::from(settings.audio_rate) / 1000.0,
             ))
             .color(theme::TEXT_DIM)
             .small(),
