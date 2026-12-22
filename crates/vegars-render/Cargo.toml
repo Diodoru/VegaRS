@@ -8,6 +8,7 @@ publish.workspace = true
 [dependencies]
 vegars-core = { path = "../vegars-core" }
 vegars-media = { path = "../vegars-media" }
+tracing = { workspace = true }
 wgpu = { workspace = true }
 pollster = { workspace = true }
 ab_glyph = { workspace = true }

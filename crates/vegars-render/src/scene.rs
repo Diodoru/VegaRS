@@ -4,6 +4,8 @@
 //! matter (which events are visible, with which level, in which order) are
 //! unit tested without a GPU. The compositor only executes it.
 
+use std::path::PathBuf;
+
 use vegars_core::{
     event_gain_at, ActiveTransition, BlendMode, Event, EventContent, MediaId, Project, TextStyle, Time, Track,
     TrackKind, Transform2D, Transition, VideoFx,
@@ -40,13 +42,17 @@ pub struct Layer {
     /// Level of the event: envelope or gain, fades and crossfades.
     pub gain: f32,
     pub fx: VideoFx,
+    /// The file of the LUT of `fx`.
+    pub lut: Option<PathBuf>,
     pub transform: Transform2D,
 }
 
 /// An adjustment event: effects applied to everything composited below.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Adjustment {
     pub fx: VideoFx,
+    /// The file of the LUT of `fx`.
+    pub lut: Option<PathBuf>,
     /// How much of the effect applies (level of the event times its track's).
     pub amount: f32,
 }
@@ -154,12 +160,18 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
     })
 }
 
+/// The file of the LUT `fx` uses.
+fn lut_file(project: &Project, fx: &VideoFx) -> Option<PathBuf> {
+    fx.lut.and_then(|lut| project.lut(lut.id)).map(|lut| lut.path.clone())
+}
+
 /// An event as a layer at `time`, `gain` being that of its fades and crossfades.
 fn layer(project: &Project, event: &Event, time: Time, gain: f32) -> Option<Layer> {
     let content = layer_content(project, event, time)?;
     Some(Layer {
         content,
         gain: gain * event.level_at(time),
+        lut: lut_file(project, &event.fx_at(time)),
         fx: event.fx_at(time),
         transform: event.transform_at(time),
     })
@@ -196,11 +208,16 @@ pub fn build_scene(project: &Project, time: Time) -> Scene {
                 continue;
             }
             if event.content == EventContent::Adjustment {
-                flattened.adjustments.push(Adjustment { fx: event.fx_at(time), amount: (gain * level).min(1.0) });
+                flattened.adjustments.push(Adjustment {
+                    lut: lut_file(project, &event.fx_at(time)),
+                    fx: event.fx_at(time),
+                    amount: (gain * level).min(1.0),
+                });
             } else if let Some(content) = layer_content(project, event, time) {
                 flattened.layers.push(Layer {
                     content,
                     gain,
+                    lut: lut_file(project, &event.fx_at(time)),
                     fx: event.fx_at(time),
                     transform: event.transform_at(time),
                 });
@@ -358,7 +375,7 @@ mod tests {
 
         assert_eq!(scene.tracks.len(), 2);
         assert!(scene.tracks[1].layers.is_empty());
-        assert_eq!(scene.tracks[1].adjustments, vec![Adjustment { fx, amount: 0.25 }]);
+        assert_eq!(scene.tracks[1].adjustments, vec![Adjustment { fx, lut: None, amount: 0.25 }]);
         // Outside the adjustment event only the lower track remains.
         assert_eq!(build_scene(&project, secs(8.0)).tracks.len(), 1);
     }

@@ -64,6 +64,7 @@ fn solid(color: [f32; 3], gain: f32) -> Layer {
         content: LayerContent::Solid { color: [color[0], color[1], color[2], 1.0] },
         gain,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     }
 }
@@ -77,6 +78,7 @@ fn media(id: u64) -> Layer {
         content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false },
         gain: 1.0,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     }
 }
@@ -202,7 +204,8 @@ fn a_masked_adjustment_changes_only_a_part() {
     let mask = Mask { shape: MaskShape::Rectangle, size: [0.5, 0.5], feather: 0.0, ..Default::default() };
     // Blurred too: on a flat colour it changes nothing, but it takes one more pass.
     let fx = VideoFx { saturation: 0.0, blur: 6.0, mask, ..Default::default() };
-    let adjust = TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount: 0.8 }], ..Default::default() };
+    let adjust =
+        TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, lut: None, amount: 0.8 }], ..Default::default() };
     let Some(picture) = render(&Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), adjust] }) else { return };
     let graded = fx.grade(ORANGE);
     assert!(close(picture.centre(), [0, 1, 2].map(|i| ORANGE[i] * 0.2 + graded[i] * 0.8)), "{:?}", picture.centre());
@@ -210,9 +213,48 @@ fn a_masked_adjustment_changes_only_a_part() {
 }
 
 #[test]
+fn luts_apply_to_layers_and_to_adjustments() {
+    let path = std::env::temp_dir().join(format!("vegars-lut-{}.cube", std::process::id()));
+    // Five steps: warmer lights and bluer shadows.
+    let step = |n: usize| n as f32 / 4.0;
+    let colors = (0..125).map(|n| [step(n % 5), step(n / 5 % 5), step(n / 25)]);
+    let lines: String =
+        colors.map(|[r, g, b]| format!("{} {} {}\n", r * r, 0.1 + 0.8 * g, 0.3 + 0.5 * b * r)).collect();
+    std::fs::write(&path, format!("LUT_3D_SIZE 5\n{lines}")).unwrap();
+    let cube = crate::lut::Cube::read(&path).unwrap();
+    let lut = |amount| Some(vegars_core::LutUse { id: vegars_core::LutId(1), amount });
+    for color in [ORANGE, TEAL, [0.02, 0.97, 0.5], [1.0; 3], [0.0; 3]] {
+        let fx = VideoFx { lut: lut(0.6), contrast: 0.2, ..Default::default() };
+        let graded = fx.grade(color);
+        let looked_up = cube.apply(graded);
+        let expected = [0, 1, 2].map(|i| graded[i] * 0.4 + looked_up[i] * 0.6);
+        let layer = Layer { fx, lut: Some(path.clone()), ..solid(color, 1.0) };
+        let Some(picture) = render(&Scene { tracks: vec![track(vec![layer])] }) else { return };
+        assert!(close(picture.centre(), expected), "{color:?}: {:?}, not {expected:?}", picture.centre());
+
+        let adjustments = vec![Adjustment { fx, lut: Some(path.clone()), amount: 1.0 }];
+        let above = TrackScene { level: 1.0, adjustments, ..Default::default() };
+        let picture = render(&Scene { tracks: vec![track(vec![solid(color, 1.0)]), above] }).unwrap();
+        assert!(close(picture.centre(), expected), "{color:?}: {:?}, not {expected:?}", picture.centre());
+    }
+    // A file that is gone leaves the picture as it is.
+    let layer = Layer {
+        fx: VideoFx { lut: lut(1.0), ..Default::default() },
+        lut: Some("Z:/absente.cube".into()),
+        ..solid(ORANGE, 1.0)
+    };
+    assert!(close(render(&Scene { tracks: vec![track(vec![layer])] }).unwrap().centre(), ORANGE));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
 fn an_adjustment_event_grades_the_tracks_below_it_only() {
     let fx = VideoFx { saturation: 0.0, ..Default::default() };
-    let adjust = |amount| TrackScene { level: 1.0, adjustments: vec![Adjustment { fx, amount }], ..Default::default() };
+    let adjust = |amount| TrackScene {
+        level: 1.0,
+        adjustments: vec![Adjustment { fx, lut: None, amount }],
+        ..Default::default()
+    };
     let below = || track(vec![solid(ORANGE, 1.0)]);
 
     let Some(full) = render(&Scene { tracks: vec![below(), adjust(1.0)] }) else { return };
@@ -331,7 +373,7 @@ fn blur_spreads_edges_and_leaves_flat_areas_alone() {
     let mut adjusted = scene(0.0);
     adjusted.tracks.push(TrackScene {
         level: 1.0,
-        adjustments: vec![Adjustment { fx, amount: 1.0 }],
+        adjustments: vec![Adjustment { fx, lut: None, amount: 1.0 }],
         ..Default::default()
     });
     let through = render_with(&adjusted, &mut frames, (32, 32)).unwrap();
@@ -370,6 +412,7 @@ fn titles_are_drawn_over_the_picture() {
         },
         gain: 1.0,
         fx: VideoFx::default(),
+        lut: None,
         transform: Transform2D::default(),
     };
     let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title])] };

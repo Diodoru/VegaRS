@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::keyframe::{Interpolation, Keyframe};
 use crate::keying::ChromaKey;
+use crate::lut::LutUse;
 use crate::mask::Mask;
 use crate::time::Time;
 
@@ -33,6 +34,7 @@ pub struct VideoFx {
     /// Has no effect on adjustment events, which have nothing behind them.
     pub key: ChromaKey,
     pub mask: Mask,
+    pub lut: Option<LutUse>,
 }
 
 /// Red, green and blue added to the dark tones (`lift`), bent in the middle ones
@@ -83,6 +85,7 @@ impl Default for VideoFx {
             wheels: Wheels::default(),
             key: ChromaKey::default(),
             mask: Mask::default(),
+            lut: None,
         }
     }
 }
@@ -115,6 +118,7 @@ impl VideoFx {
             wheels: self.wheels.clamped(),
             key: self.key.clamped(),
             mask: self.mask.clamped(),
+            lut: self.lut.map(|lut| LutUse { amount: lut.amount.clamp(0.0, 1.0), ..lut }),
         }
     }
 
@@ -144,13 +148,17 @@ impl VideoFx {
                 spill: mix(self.key.spill, other.key.spill),
             },
             mask: self.mask.lerp(&other.mask, t),
+            lut: self.lut.map(|lut| match other.lut.filter(|next| next.id == lut.id) {
+                Some(next) => LutUse { amount: mix(lut.amount, next.amount), ..lut },
+                None => lut,
+            }),
         }
         .clamped()
     }
 
     /// Apply the colour grade to an RGB value in `0..=1`. Order: exposure,
     /// white balance, wheels, contrast, saturation. Blur and masks are spatial
-    /// and have no effect on a single colour.
+    /// and have no effect on a single colour; the LUT comes after.
     pub fn grade(&self, rgb: [f32; 3]) -> [f32; 3] {
         let gain = 2.0_f32.powf(self.exposure);
         let balance = [
