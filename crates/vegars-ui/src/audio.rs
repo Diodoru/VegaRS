@@ -85,10 +85,9 @@ impl Clock for AudioClock {
 
     fn sync(&mut self, project: &Project, library: &MediaLibrary) {
         let sources = audio_sources(project, library);
-        let up_to_date = self
-            .sent
-            .as_ref()
-            .is_some_and(|(sent, stores)| same_tracks(sent, project) && same_stores(stores, &sources));
+        let up_to_date = self.sent.as_ref().is_some_and(|(sent, stores)| {
+            same_tracks(sent, project) && sent.master == project.master && same_stores(stores, &sources)
+        });
         if !up_to_date {
             self.sent = Some((project.clone(), sources.clone()));
             self.engine.core().set_project(project.clone(), sources);

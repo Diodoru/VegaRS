@@ -52,7 +52,7 @@ pub struct Adjustment {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackScene {
-    /// Opacity of the track.
+    /// Opacity of the track, with its envelope.
     pub level: f32,
     /// Applied to the tracks below, before this track's own layers.
     pub adjustments: Vec<Adjustment>,
@@ -143,7 +143,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
 pub fn build_scene(project: &Project, time: Time) -> Scene {
     let mut scene = Scene::default();
     for track in visible_tracks(project).rev() {
-        let level = track.level.clamp(0.0, 1.0);
+        let level = track.level_at(time).clamp(0.0, 1.0);
         let mut flattened = TrackScene { level, ..Default::default() };
         for event in track.events_at(time) {
             let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
@@ -320,5 +320,21 @@ mod tests {
             assert_eq!(rgb, placeholder_rgb(seed));
         }
         assert_ne!(placeholder_rgb(10), placeholder_rgb(200));
+    }
+
+    #[test]
+    fn the_opacity_envelope_of_a_track_applies_on_top_of_its_level() {
+        use vegars_core::{EnvelopeKind, EnvelopePoint};
+        let mut project = Project::new("opacity");
+        let track = project.add_track(TrackKind::Video, "V1");
+        let blue = EventContent::SolidColor { color: [0, 0, 255, 255] };
+        vegars_core::ops::insert_generated(&mut project, track, "bleu", Time::ZERO, Time::from_secs(10), blue).unwrap();
+        project.track_mut(track).unwrap().level = 0.5;
+        vegars_core::ops::add_track_envelope(&mut project, track, EnvelopeKind::Opacity).unwrap();
+        let point = EnvelopePoint { time: Time::from_secs(10), value: 0.0, curve: Default::default() };
+        let kind = EnvelopeKind::Opacity;
+        vegars_core::ops::set_track_envelope_point(&mut project, track, kind, None, point).unwrap();
+        assert_eq!(build_scene(&project, Time::ZERO).tracks[0].level, 0.5);
+        assert_eq!(build_scene(&project, Time::from_secs(5)).tracks[0].level, 0.25);
     }
 }

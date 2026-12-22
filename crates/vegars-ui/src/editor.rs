@@ -774,6 +774,7 @@ pub fn same_content(a: &Project, b: &Project) -> bool {
         && a.markers == b.markers
         && a.regions == b.regions
         && a.settings == b.settings
+        && a.master == b.master
         && a.media.iter().map(|media| &media.path).eq(b.media.iter().map(|media| &media.path))
 }
 
@@ -801,6 +802,10 @@ fn label_fr(label: &str) -> &str {
         "Rename Track" => "Renommer la piste",
         "Track Color" => "Couleur de la piste",
         "Track Pan" => "Panoramique de la piste",
+        "Insert Track Envelope" => "Insérer une enveloppe de piste",
+        "Delete Track Envelope" => "Supprimer l'enveloppe de piste",
+        "Track Envelope" => "Enveloppe de piste",
+        "Master Bus" => "Bus master",
         "Relink Media" => "Relocaliser un média",
         "Project Properties" => "Propriétés du projet",
         "Reverse" => "Inverser",

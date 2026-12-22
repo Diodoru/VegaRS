@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
-use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
+use vegars_media::mixer::{Mixer, Sources, StretchCache};
 use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
@@ -184,6 +184,7 @@ fn render_to_file(
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
     let audio_rate = f64::from(EXPORT_AUDIO_RATE);
+    let mut mixer = Mixer::new(EXPORT_AUDIO_RATE);
     let mut audio_written: u64 = 0;
     let mut audio_block = Vec::new();
 
@@ -212,7 +213,7 @@ fn render_to_file(
         audio_block.resize(samples * 2, 0.0);
         let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
         let step = 1.0 / audio_rate;
-        mix_block_with(&request.project, &sources, Some(&stretched), block_start, step, &mut audio_block);
+        mixer.mix(&request.project, &sources, Some(&stretched), block_start, step, &mut audio_block);
         encoder.write_audio(&audio_block).map_err(|error| error.to_string())?;
         audio_written = audio_due;
 
