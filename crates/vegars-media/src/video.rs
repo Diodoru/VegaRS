@@ -226,7 +226,9 @@ impl VideoReader {
         })
     }
 
-    /// Name of the GPU back-end decoding this file, if any.
+    /// Name of the GPU back-end decoding this file, if any. Settled once a
+    /// first frame has been decoded: until then it is the back-end about to
+    /// be tried.
     pub fn hardware(&self) -> Option<&'static str> {
         self.hardware.as_ref().map(HwDevice::name)
     }
@@ -310,6 +312,11 @@ impl VideoReader {
         loop {
             if self.decoder.receive_frame(&mut self.raw).is_ok() {
                 self.use_downloaded = hwaccel::is_hardware_frame(&self.raw);
+                if !self.use_downloaded {
+                    // FFmpeg turns to software by itself when the GPU cannot
+                    // decode this very stream (its profile, its size...).
+                    self.hardware = None;
+                }
                 if self.use_downloaded && !hwaccel::download(&self.raw, &mut self.downloaded) {
                     // The GPU let us down mid-stream: carry on in software.
                     if self.fall_back_to_software() {
@@ -492,6 +499,22 @@ mod tests {
             }
         }
         drop((software, accelerated));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_stream_the_gpu_cannot_decode_is_reported_as_software() {
+        // GPUs decode H.264, but not with full resolution chroma: a device
+        // opens for the codec, then FFmpeg finds out it cannot be used.
+        let Some(path) = testutil::make_full_chroma_video("hw444.mp4") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = VideoReader::open_accelerated(&path).unwrap();
+        let frame = reader.frame_at(3).unwrap().unwrap();
+        assert_eq!((frame.index, frame.layout), (3, PixelLayout::Yuv420p));
+        assert_eq!(reader.hardware(), None);
+        drop(reader);
         std::fs::remove_file(&path).unwrap();
     }
 

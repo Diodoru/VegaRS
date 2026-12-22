@@ -1,0 +1,128 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push to a branch makes the run of the previous one pointless.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so that a new Rust release cannot turn an unchanged branch red with
+  # new lints. Update it along with the toolchain used for development.
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  format:
+    name: Format
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_VERSION" --profile minimal --component rustfmt
+          rustup default "$RUST_VERSION"
+      - name: cargo fmt
+        run: cargo fmt --all -- --check
+
+  check:
+    name: Clippy and tests (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      # FFmpeg development build (BtbN builds, GPL, shared). It must be of the same
+      # major.minor version as the `ffmpeg-next` crate in Cargo.lock: the step
+      # below fails when they part ways. BtbN keeps the last build of each month
+      # for two years, the daily ones for two weeks: pin a month-end build, with
+      # the SHA-256 shown on its release page.
+      FFMPEG_VERSION: "9.1"
+      FFMPEG_URL: https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-n9.1-7-gb19b76de55-win64-gpl-shared-9.1.zip
+      FFMPEG_SHA256: 65b78c3dd8e2885e1ac98f8ff39ae04fde4d88e9373fe30f24b87a4644ff3df4
+      FFMPEG_DIR: C:\ffmpeg
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+      # Smaller and faster to cache; neither helps a one-off build.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Check that FFmpeg matches Cargo.lock
+        run: |
+          $lock = Get-Content Cargo.lock -Raw
+          if ($lock -notmatch '(?m)^name = "ffmpeg-next"\r?\nversion = "(\d+\.\d+)\.') {
+            throw "ffmpeg-next not found in Cargo.lock"
+          }
+          if ($Matches[1] -ne $env:FFMPEG_VERSION) {
+            throw "Cargo.lock has ffmpeg-next $($Matches[1]) but the workflow installs FFmpeg ${env:FFMPEG_VERSION}: update FFMPEG_VERSION, FFMPEG_URL and FFMPEG_SHA256"
+          }
+          if (-not (Test-Path (Join-Path $env:LIBCLANG_PATH 'libclang.dll'))) {
+            throw "libclang.dll not found in $env:LIBCLANG_PATH (needed by bindgen)"
+          }
+
+      - name: Cache FFmpeg
+        id: ffmpeg-cache
+        uses: actions/cache@v6
+        with:
+          path: C:\ffmpeg
+          key: ffmpeg-${{ env.FFMPEG_SHA256 }}
+
+      - name: Install FFmpeg
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          $archive = Join-Path $env:RUNNER_TEMP 'ffmpeg.zip'
+          $unpacked = Join-Path $env:RUNNER_TEMP 'ffmpeg'
+          Invoke-WebRequest -Uri $env:FFMPEG_URL -OutFile $archive -MaximumRetryCount 3 -RetryIntervalSec 5
+          $hash = (Get-FileHash $archive -Algorithm SHA256).Hash
+          if ($hash -ne $env:FFMPEG_SHA256) {
+            throw "Unexpected SHA-256 for the FFmpeg archive: $hash"
+          }
+          Expand-Archive $archive -DestinationPath $unpacked
+          # The archive holds a single folder with bin, include and lib.
+          # Copied, not moved: the two folders are on different drives.
+          Copy-Item (Get-ChildItem $unpacked -Directory | Select-Object -First 1).FullName $env:FFMPEG_DIR -Recurse
+
+      - name: Put FFmpeg on the PATH
+        run: |
+          Join-Path $env:FFMPEG_DIR 'bin' | Out-File $env:GITHUB_PATH -Append -Encoding utf8
+          & (Join-Path $env:FFMPEG_DIR 'bin\ffmpeg.exe') -hide_banner -version | Select-Object -First 1
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --component clippy
+          rustup default $env:RUST_VERSION
+
+      - name: Cache Cargo
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.FFMPEG_SHA256 }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ env.RUST_VERSION }}-${{ env.FFMPEG_SHA256 }}-
+
+      - name: cargo clippy
+        id: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      # The runner has no graphics card: the rendering tests use the software
+      # adapter of Windows, and skip themselves if there is none. So do the
+      # tests that generate media when the ffmpeg executable is missing.
+      - name: cargo test
+        # Also when clippy complains, to report everything in one run.
+        if: ${{ !cancelled() && steps.clippy.outcome != 'skipped' }}
+        run: cargo test --locked --workspace

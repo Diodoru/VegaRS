@@ -100,6 +100,12 @@ pub fn make_color_video(name: &str, color: &str) -> Option<PathBuf> {
     )
 }
 
+/// One second of H.264 video in 4:4:4, which GPUs do not decode.
+pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc=size=320x180:rate=25:duration=1";
+    run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-pix_fmt", "yuv444p", "-c:v", "libx264"])
+}
+
 /// A two-second Matroska file whose sound starts `audio_delay` seconds after
 /// its picture (before it when negative). The sound is one second of tone
 /// followed by silence, in PCM so that its timing is exact.

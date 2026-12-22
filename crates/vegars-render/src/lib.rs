@@ -21,3 +21,5 @@ pub use wgpu;
 
 #[cfg(test)]
 mod compositor_tests;
+#[cfg(test)]
+mod testutil;

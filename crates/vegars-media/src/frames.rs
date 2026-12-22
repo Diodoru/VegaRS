@@ -239,7 +239,8 @@ fn decode_loop(
             return;
         }
     };
-    let stream = StreamInfo { frame_rate: reader.frame_rate(), still: reader.is_still(), hardware: reader.hardware() };
+    let mut stream =
+        StreamInfo { frame_rate: reader.frame_rate(), still: reader.is_still(), hardware: reader.hardware() };
     *lock(info) = Some(Ok(stream));
     wake_ui();
 
@@ -275,6 +276,11 @@ fn decode_loop(
                 Ok(Some(frame)) => frame.index,
                 _ => break,
             };
+            if stream.hardware != reader.hardware() {
+                // Decoding turned out to be done in software after all.
+                stream.hardware = reader.hardware();
+                *lock(info) = Some(Ok(stream));
+            }
             if reached >= target.min(last) {
                 // The frame on screen is ready: show it before decoding further.
                 wake_ui();
@@ -389,9 +395,9 @@ mod tests {
         assert_eq!((frame.width, frame.height), (320, 180));
         let info = cache.info(&path).unwrap();
         assert_eq!((info.frame_rate, info.still), (25.0, false));
-        // On the GPU the frames come down as NV12.
-        let layout = if info.hardware.is_some() { PixelLayout::Nv12 } else { PixelLayout::Yuv420p };
-        assert_eq!(frame.layout, layout);
+        // On the GPU the frames come down as NV12. Which of the two decodes is
+        // settled just after the first frame is out.
+        wait_until(|| cache.hardware(&path).is_some() == (frame.layout == PixelLayout::Nv12));
         // The frames that follow are decoded ahead of the playhead.
         let key_path: Arc<Path> = Arc::from(path.as_path());
         let has = |index: i64| lock(&cache.shared.store).frames.contains_key(&(Arc::clone(&key_path), index));
