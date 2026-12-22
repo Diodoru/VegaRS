@@ -6,7 +6,10 @@
 
 use serde::{Deserialize, Serialize};
 
+/// Settings missing from a project file, because they did not exist when it
+/// was saved, are neutral.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct VideoFx {
     /// Exposure in stops.
     pub exposure: f32,
@@ -82,6 +85,12 @@ mod tests {
 
     fn close(a: [f32; 3], b: [f32; 3]) -> bool {
         a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-5)
+    }
+
+    #[test]
+    fn settings_unknown_to_an_older_version_are_neutral() {
+        let old: VideoFx = serde_json::from_str(r#"{ "exposure": 1.5, "contrast": 0.2 }"#).unwrap();
+        assert_eq!(old, VideoFx { exposure: 1.5, contrast: 0.2, ..Default::default() });
     }
 
     #[test]

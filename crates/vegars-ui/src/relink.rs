@@ -215,6 +215,17 @@ mod tests {
         (editor, media, folder)
     }
 
+    /// Delete the folder of a [`moved_project`], once the library is done with
+    /// the files it was asked to read in the background.
+    fn remove(editor: &Editor, folder: &Path) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while editor.library.is_busy() {
+            assert!(std::time::Instant::now() < deadline, "the library never finished");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     fn path(editor: &Editor, media: MediaId) -> &Path {
         &editor.project.media(media).unwrap().path
     }
@@ -232,7 +243,7 @@ mod tests {
         editor.answer_relink_offer(true);
         assert!(editor.relinks.offer.is_empty());
         editor.finish_relinks(&folder.join("b.wav"), &sound());
-        std::fs::remove_dir_all(&folder).unwrap();
+        remove(&editor, &folder);
 
         assert_eq!(path(&editor, a), folder.join("a.wav"));
         // Only what is offline and in this folder is offered.
@@ -257,7 +268,7 @@ mod tests {
         editor.answer_relink_offer(true);
         editor.finish_relinks(&folder.join("b.wav"), &sound());
         editor.finish_relinks(&folder.join("a.wav"), &sound());
-        std::fs::remove_dir_all(&folder).unwrap();
+        remove(&editor, &folder);
         assert_eq!((path(&editor, a), path(&editor, b)), (&*folder.join("a.wav"), &*folder.join("b.wav")));
 
         editor.undo();
@@ -276,7 +287,7 @@ mod tests {
         // A file without any sound cannot stand for a sound.
         editor.relink(a, folder.join("b.wav"));
         editor.finish_relinks(&folder.join("b.wav"), &MediaInfo { audio: vec![], ..sound() });
-        std::fs::remove_dir_all(&folder).unwrap();
+        remove(&editor, &folder);
         assert_eq!(path(&editor, a), Path::new("Z:/vegars/gone/a.wav"));
         assert!(editor.relinks.offer.is_empty());
         assert!(editor.undo_label().is_none());
@@ -285,7 +296,7 @@ mod tests {
     #[test]
     fn a_file_that_came_back_needs_no_edit() {
         let (mut editor, [a, ..], folder) = moved_project("back");
-        std::fs::remove_dir_all(&folder).unwrap();
+        remove(&editor, &folder);
         editor.relink(a, PathBuf::from("Z:/vegars/gone/a.wav"));
         editor.finish_relinks(Path::new("Z:/vegars/gone/a.wav"), &sound());
         assert!(editor.undo_label().is_none());
