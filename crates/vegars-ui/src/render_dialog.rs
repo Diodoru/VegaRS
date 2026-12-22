@@ -484,6 +484,6 @@ mod tests {
 
         assert!(dialog.open && !dialog.is_rendering());
         assert_eq!(dialog.path, Some(PathBuf::from("C:/projets").join("Mon film.mp4")));
-        assert_eq!(PRESETS[dialog.preset].size, None);
+        assert_eq!(PRESETS[dialog.preset].fits, None);
     }
 }
