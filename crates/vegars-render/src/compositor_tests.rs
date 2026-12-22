@@ -2,24 +2,15 @@
 //! reference. They need a graphics adapter and are skipped without one.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use vegars_core::{MediaId, Time, Transform2D, VideoFx};
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
 use vegars_media::{PixelLayout, VideoFrame};
 
-use crate::compositor::{headless_device, Compositor, FrameSource};
+use crate::compositor::{Compositor, FrameSource};
 use crate::scene::{Adjustment, Layer, LayerContent, Scene, TrackScene};
-
-/// One device shared by all tests.
-fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
-    static DEVICE: OnceLock<Option<(wgpu::Device, wgpu::Queue)>> = OnceLock::new();
-    let device = DEVICE.get_or_init(headless_device).clone();
-    if device.is_none() {
-        eprintln!("no graphics adapter: skipped");
-    }
-    device
-}
+use crate::testutil::device;
 
 #[derive(Default)]
 struct Frames(HashMap<MediaId, Arc<VideoFrame>>);

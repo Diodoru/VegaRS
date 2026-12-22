@@ -258,7 +258,7 @@ mod tests {
     use vegars_media::{probe, VideoReader};
 
     use super::*;
-    use crate::compositor::headless_device;
+    use crate::testutil::device;
 
     fn secs(seconds: f64) -> Time {
         Time::from_secs_f64(seconds)
@@ -337,10 +337,7 @@ mod tests {
 
     #[test]
     fn a_project_is_rendered_to_a_playable_file() {
-        let Some((device, queue)) = headless_device() else {
-            eprintln!("no graphics adapter: skipped");
-            return;
-        };
+        let Some((device, queue)) = device() else { return };
         let request = request("full.mp4");
         let progress = Progress::default();
 
@@ -382,10 +379,7 @@ mod tests {
 
     #[test]
     fn a_cancelled_export_leaves_no_file() {
-        let Some((device, queue)) = headless_device() else {
-            eprintln!("no graphics adapter: skipped");
-            return;
-        };
+        let Some((device, queue)) = device() else { return };
         let request = request("cancelled.mp4");
         let progress = Progress::default();
         progress.cancel();
@@ -396,10 +390,7 @@ mod tests {
 
     #[test]
     fn an_empty_range_or_an_unwritable_path_fails() {
-        let Some((device, queue)) = headless_device() else {
-            eprintln!("no graphics adapter: skipped");
-            return;
-        };
+        let Some((device, queue)) = device() else { return };
         let mut empty = request("empty.mp4");
         empty.range = (secs(1.0), secs(1.0));
         assert!(matches!(export(device.clone(), queue.clone(), &empty, &Progress::default()), Outcome::Failed(_)));
@@ -411,10 +402,7 @@ mod tests {
 
     #[test]
     fn a_job_reports_progress_and_wakes_its_owner_when_done() {
-        let Some((device, queue)) = headless_device() else {
-            eprintln!("no graphics adapter: skipped");
-            return;
-        };
+        let Some((device, queue)) = device() else { return };
         let woken = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&woken);
         let job = ExportJob::start(device, queue, request("job.mp4"), move || flag.store(true, Ordering::Relaxed));
