@@ -86,6 +86,13 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if entry(ui, "Dégrouper", &editor.keymap.text(Action::Ungroup)) {
         editor.ungroup_selection();
     }
+    let hint = "Rend ces événements dans un fichier qui prend leur place, pour alléger la lecture.\n\
+                Le fichier est opaque : ce qui est transparent devient noir.";
+    let button = Button::new("Précomposer la sélection...").shortcut_text(editor.keymap.text(Action::Precompose));
+    if ui.add(button).on_hover_text(hint).clicked() {
+        shortcuts::run(editor, Action::Precompose, now);
+        ui.close();
+    }
     ui.separator();
     if entry(ui, "Inverser le sens de lecture", "") {
         editor.apply(Edit::ReverseEvents { ids: editor.selection().to_vec() });

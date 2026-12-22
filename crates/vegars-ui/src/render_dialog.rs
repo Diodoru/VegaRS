@@ -1,24 +1,28 @@
 //! "Rendre en tant que..." window: choose a file, a preset and an encoder,
-//! then render the project to MP4 in the background with progress and
-//! cancellation.
+//! then render the project to MP4 in the background. What is asked for while a
+//! render is in progress waits for its turn (see [`crate::render_queue`]).
 
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use eframe::wgpu;
-use egui::{ProgressBar, RichText};
+use egui::RichText;
 use serde::{Deserialize, Serialize};
+use vegars_core::ops::precompose::{precompose, Precomposition};
 use vegars_core::{Project, Time};
 use vegars_media::encoders::FALLBACK;
 use vegars_media::{available_encoders, EncoderFamily, ExportSettings, RateControl, VideoCodec, VideoEncoder};
-use vegars_render::{ExportJob, ExportRequest, Outcome, PRESETS};
+use vegars_render::{ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
 use crate::editor::Editor;
+use crate::render_queue::{same_file, RenderQueue};
 use crate::theme;
 
 /// Index of the preset selected when the window opens: the project's own settings.
 const DEFAULT_PRESET: usize = PRESETS.len() - 1;
+
+const PRECOMPOSITION_QUALITY: u8 = 14;
 
 /// How the user wants the size of the video decided.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -72,8 +76,17 @@ impl EncodingChoice {
     }
 }
 
+/// Settings for a file that goes back in the project: its size and frame rate,
+/// and a quality that leaves nothing to lose. H.264 is the lightest to read back.
+fn precomposition_settings(choice: &EncodingChoice, project: &Project) -> ExportSettings {
+    let chosen = choice.encoder();
+    let encoder = if chosen.codec == VideoCodec::H264 { chosen } else { FALLBACK };
+    let rate = RateControl::Quality(PRECOMPOSITION_QUALITY);
+    ExportSettings { encoder, rate, audio_bitrate: 320_000, ..PRESETS[DEFAULT_PRESET].settings(project) }
+}
+
 /// Name of an encoder for the user.
-fn encoder_name(encoder: VideoEncoder) -> String {
+pub fn encoder_name(encoder: VideoEncoder) -> String {
     let by = match (encoder.family, encoder.codec) {
         (EncoderFamily::Software, VideoCodec::H264) => "processeur (x264)",
         (EncoderFamily::Software, VideoCodec::Hevc) => "processeur (x265)",
@@ -104,11 +117,7 @@ pub struct RenderDialog {
     trying_encoders: bool,
     /// Render only the time selection (the loop region).
     loop_only: bool,
-    job: Option<ExportJob>,
-    /// The encoder asked for the render in progress.
-    asked: VideoEncoder,
-    /// Result of the last render: `(succeeded, text)`.
-    message: Option<(bool, String)>,
+    pub queue: RenderQueue,
 }
 
 impl Default for RenderDialog {
@@ -121,9 +130,7 @@ impl Default for RenderDialog {
             encoders: Arc::default(),
             trying_encoders: false,
             loop_only: false,
-            job: None,
-            asked: FALLBACK,
-            message: None,
+            queue: RenderQueue::default(),
         }
     }
 }
@@ -142,7 +149,6 @@ impl RenderDialog {
     /// Open the window, suggesting a file named after the project.
     pub fn show_window(&mut self, editor: &Editor) {
         self.open = true;
-        self.message = None;
         if self.path.is_none() {
             let folder = editor.project_path.as_ref().and_then(|path| path.parent().map(PathBuf::from));
             let folder = folder
@@ -163,14 +169,19 @@ impl RenderDialog {
         }
     }
 
-    /// Whether a render is in progress.
-    pub fn is_rendering(&self) -> bool {
-        self.job.is_some()
-    }
-
-    /// Draw the window. `gpu` is the device the render runs on.
+    /// Run the queue and draw the window. `gpu` is the device renders run on.
     pub fn ui(&mut self, ctx: &egui::Context, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
-        self.collect_outcome(editor);
+        let (has_gpu, waker) = (gpu.is_some(), ctx.clone());
+        if let Some(ended) = self.queue.update(gpu, move || waker.request_repaint()) {
+            editor.status = ended.text;
+            if let Some(events) = ended.replaces.filter(|_| ended.outcome == Outcome::Finished) {
+                editor.precomposed(ended.path, events);
+            }
+        }
+        if self.queue.is_busy() {
+            // Keep the progress moving, here and in the status bar.
+            ctx.request_repaint_after(std::time::Duration::from_millis(if self.open { 100 } else { 500 }));
+        }
         if !self.open {
             return;
         }
@@ -181,8 +192,8 @@ impl RenderDialog {
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
-            .show(ctx, |ui| self.contents(ui, editor, gpu));
-        // Closing the window does not stop a render in progress: only "Annuler" does.
+            .show(ctx, |ui| self.contents(ui, editor, has_gpu));
+        // Closing the window does not stop the renders: only "Annuler" does.
         self.open = open;
     }
 
@@ -196,26 +207,6 @@ impl RenderDialog {
             let _ = found.set(available_encoders());
             ctx.request_repaint();
         });
-    }
-
-    /// Take note of a render that ended since the last frame.
-    fn collect_outcome(&mut self, editor: &mut Editor) {
-        let Some(outcome) = self.job.as_ref().and_then(ExportJob::outcome) else { return };
-        let job = self.job.take();
-        let path = job.as_ref().map(|job| job.path.clone()).unwrap_or_default();
-        let used = job.and_then(|job| job.progress().encoder()).unwrap_or(self.asked);
-        let message = match outcome {
-            Outcome::Finished if used != self.asked => {
-                let (asked, used) = (encoder_name(self.asked), encoder_name(used));
-                (true, format!("Rendu terminé avec {used}, car {asked} a refusé ce format : {}", path.display()))
-            }
-            Outcome::Finished => (true, format!("Rendu terminé : {}", path.display())),
-            Outcome::Cancelled => (false, "Rendu annulé".to_owned()),
-            Outcome::Failed(error) => (false, format!("Rendu impossible : {error}")),
-        };
-        tracing::info!(succeeded = message.0, "render: {}", message.1);
-        editor.status = message.1.clone();
-        self.message = Some(message);
     }
 
     /// Choice of the encoder, among those that work here.
@@ -281,60 +272,119 @@ impl RenderDialog {
         });
     }
 
-    fn contents(&mut self, ui: &mut egui::Ui, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
+    /// Render the selected events to a file, which will take their place. Asks
+    /// where to put it.
+    pub fn precompose(&mut self, editor: &mut Editor, has_gpu: bool) {
+        let events = match precompose(&editor.project, editor.selection()) {
+            Ok(events) => events,
+            Err(_) => {
+                editor.status = "Précomposer : sélectionnez d'abord des événements".to_owned();
+                return;
+            }
+        };
+        let folder = editor.project_path.as_ref().and_then(|path| path.parent());
+        let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4", &["mp4"]);
+        if let Some(folder) = folder {
+            dialog = dialog.set_directory(folder);
+        }
+        let name = format!("{} - précomposition.mp4", editor.project.name);
+        let Some(path) = dialog.set_title("Précomposer dans un fichier").set_file_name(name).save_file() else {
+            return;
+        };
+        self.queue_precomposition(editor, events, path.with_extension("mp4"), has_gpu);
+    }
+
+    fn queue_precomposition(&mut self, editor: &mut Editor, events: Precomposition, path: PathBuf, has_gpu: bool) {
+        // What was read from a file of that name would be shown instead.
+        let known = editor.library.get(&path).is_some();
+        let previous = self.path.replace(path.clone());
+        let blocker =
+            self.blocker(editor, has_gpu, false).or(known.then_some("Ce fichier a déjà servi : changez de nom"));
+        self.path = previous;
+        if let Some(reason) = blocker {
+            editor.status = format!("Précomposer : {reason}");
+            return;
+        }
+        let request = ExportRequest {
+            path,
+            settings: precomposition_settings(&self.encoding, &editor.project),
+            range: events.range,
+            audio: audio_sources(&events.project, &editor.library),
+            project: events.project.clone(),
+        };
+        editor.status = "Précomposition en cours : les événements seront remplacés à la fin".to_owned();
+        self.queue.push(request, Some(events));
+    }
+
+    /// Why the render cannot be asked for, if it cannot.
+    fn blocker(&self, editor: &Editor, has_gpu: bool, empty: bool) -> Option<&'static str> {
+        let Some(path) = &self.path else { return Some("Choisissez un fichier de sortie") };
+        if !has_gpu {
+            Some("Le rendu a besoin du GPU, qui n'est pas disponible")
+        } else if empty {
+            Some("Le projet est vide")
+        } else if self.queue.writes_to(path) {
+            Some("Ce fichier est déjà dans la file : choisissez-en un autre")
+        } else if editor.project.media.iter().any(|media| same_file(&media.path, path)) {
+            Some("Ce fichier est un média du projet : le rendu l'effacerait")
+        } else if editor.library.is_busy() {
+            Some("Analyse audio des médias en cours, patientez")
+        } else {
+            None
+        }
+    }
+
+    fn contents(&mut self, ui: &mut egui::Ui, editor: &mut Editor, has_gpu: bool) {
         ui.set_min_width(460.0);
-        let rendering = self.job.is_some();
-        ui.add_enabled_ui(!rendering, |ui| {
-            egui::Grid::new("render_settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
-                ui.label("Fichier");
-                ui.horizontal(|ui| {
-                    let shown = self.path.as_ref().map_or("(aucun)".to_owned(), |path| path.display().to_string());
-                    ui.label(RichText::new(shown).monospace().small());
-                    if ui.button("Parcourir...").clicked() {
-                        let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4", &["mp4"]);
-                        if let Some(current) = &self.path {
-                            if let Some(folder) = current.parent() {
-                                dialog = dialog.set_directory(folder);
-                            }
-                            if let Some(name) = current.file_name() {
-                                dialog = dialog.set_file_name(name.to_string_lossy());
-                            }
+        egui::Grid::new("render_settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
+            ui.label("Fichier");
+            ui.horizontal(|ui| {
+                let shown = self.path.as_ref().map_or("(aucun)".to_owned(), |path| path.display().to_string());
+                ui.label(RichText::new(shown).monospace().small());
+                if ui.button("Parcourir...").clicked() {
+                    let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4", &["mp4"]);
+                    if let Some(current) = &self.path {
+                        if let Some(folder) = current.parent() {
+                            dialog = dialog.set_directory(folder);
                         }
-                        if let Some(chosen) = dialog.save_file() {
-                            self.path = Some(chosen.with_extension("mp4"));
+                        if let Some(name) = current.file_name() {
+                            dialog = dialog.set_file_name(name.to_string_lossy());
                         }
                     }
-                });
-                ui.end_row();
-
-                ui.label("Modèle");
-                egui::ComboBox::from_id_salt("render_preset")
-                    .selected_text(PRESETS[self.preset].name)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        for (index, preset) in PRESETS.iter().enumerate() {
-                            ui.selectable_value(&mut self.preset, index, preset.name);
-                        }
-                    });
-                ui.end_row();
-
-                ui.label("Encodeur");
-                self.encoder_choice(ui);
-                ui.end_row();
-
-                ui.label("Débit vidéo");
-                self.rate_choice(ui, &editor.project);
-                ui.end_row();
-
-                ui.label("");
-                let has_selection = editor.time_selection.is_some();
-                ui.add_enabled(
-                    has_selection,
-                    egui::Checkbox::new(&mut self.loop_only, "Rendre uniquement la région de boucle"),
-                )
-                .on_disabled_hover_text("Faites d'abord une sélection temporelle dans la règle");
-                ui.end_row();
+                    if let Some(chosen) = dialog.save_file() {
+                        self.path = Some(chosen.with_extension("mp4"));
+                    }
+                }
             });
+            ui.end_row();
+
+            ui.label("Modèle");
+            egui::ComboBox::from_id_salt("render_preset")
+                .selected_text(PRESETS[self.preset].name)
+                .width(260.0)
+                .show_ui(ui, |ui| {
+                    for (index, preset) in PRESETS.iter().enumerate() {
+                        ui.selectable_value(&mut self.preset, index, preset.name);
+                    }
+                });
+            ui.end_row();
+
+            ui.label("Encodeur");
+            self.encoder_choice(ui);
+            ui.end_row();
+
+            ui.label("Débit vidéo");
+            self.rate_choice(ui, &editor.project);
+            ui.end_row();
+
+            ui.label("");
+            let has_selection = editor.time_selection.is_some();
+            ui.add_enabled(
+                has_selection,
+                egui::Checkbox::new(&mut self.loop_only, "Rendre uniquement la région de boucle"),
+            )
+            .on_disabled_hover_text("Faites d'abord une sélection temporelle dans la règle");
+            ui.end_row();
         });
 
         let settings = self.encoding.settings(self.preset, &editor.project);
@@ -359,61 +409,26 @@ impl RenderDialog {
         );
         ui.separator();
 
-        if let Some(job) = &self.job {
-            let (done, total) = job.progress().frames();
-            ui.add(
-                ProgressBar::new(job.progress().fraction())
-                    .text(if job.progress().is_measuring() {
-                        "Mesure du volume sonore...".to_owned()
-                    } else {
-                        format!("{done} / {total} images")
-                    })
-                    .desired_width(440.0),
-            );
-            if ui.button("Annuler").clicked() {
-                job.progress().cancel();
-            }
-            // Keep the bar moving while the render thread works.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-            return;
-        }
-
-        if let Some((succeeded, text)) = &self.message {
-            ui.colored_label(if *succeeded { theme::METER_LOW } else { theme::METER_HIGH }, text);
-        }
-        let blocker = if gpu.is_none() {
-            Some("Le rendu a besoin du GPU, qui n'est pas disponible")
-        } else if self.path.is_none() {
-            Some("Choisissez un fichier de sortie")
-        } else if range.is_none() {
-            Some("Le projet est vide")
-        } else if editor.library.is_busy() {
-            Some("Analyse audio des médias en cours, patientez")
-        } else {
-            None
-        };
+        let blocker = self.blocker(editor, has_gpu, range.is_none());
         ui.horizontal(|ui| {
-            let start = ui.add_enabled(blocker.is_none(), egui::Button::new(RichText::new("Rendre").strong()));
+            let text = if self.queue.is_busy() { "Ajouter à la file" } else { "Rendre" };
+            let start = ui.add_enabled(blocker.is_none(), egui::Button::new(RichText::new(text).strong()));
             if let Some(reason) = blocker {
                 ui.label(RichText::new(reason).color(theme::TEXT_DIM).small());
             }
             if start.clicked() {
-                if let (Some((device, queue)), Some(path), Some(range)) = (gpu, self.path.clone(), range) {
-                    let request = ExportRequest {
-                        path,
-                        settings,
-                        range,
-                        audio: audio_sources(&editor.project, &editor.library),
-                        project: editor.project.clone(),
-                    };
-                    let ctx = ui.ctx().clone();
-                    self.message = None;
-                    self.asked = settings.encoder;
-                    self.job = Some(ExportJob::start(device, queue, request, move || ctx.request_repaint()));
+                if let (Some(path), Some(range)) = (self.path.clone(), range) {
                     editor.status = "Rendu en cours...".to_owned();
+                    let audio = audio_sources(&editor.project, &editor.library);
+                    let project = editor.project.clone();
+                    self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
                 }
             }
         });
+        if !self.queue.is_empty() {
+            ui.separator();
+            self.queue.ui(ui);
+        }
     }
 }
 
@@ -483,8 +498,72 @@ mod tests {
 
         dialog.show_window(&editor);
 
-        assert!(dialog.open && !dialog.is_rendering());
+        assert!(dialog.open && !dialog.queue.is_busy());
         assert_eq!(dialog.path, Some(PathBuf::from("C:/projets").join("Mon film.mp4")));
         assert_eq!(PRESETS[dialog.preset].fits, None);
+    }
+
+    #[test]
+    fn a_media_of_the_project_is_never_overwritten() {
+        let mut editor = Editor::default();
+        editor.project.add_media("C:/rushes/Prise.mp4", Time::from_secs(5), None, []);
+        let mut dialog = RenderDialog { path: Some("c:\\rushes\\prise.mp4".into()), ..Default::default() };
+        assert!(dialog.blocker(&editor, true, false).unwrap().contains("média du projet"));
+        dialog.path = Some("C:/rushes/film.mp4".into());
+        assert_eq!(dialog.blocker(&editor, true, false), None);
+        assert!(dialog.blocker(&editor, false, false).unwrap().contains("GPU"));
+    }
+
+    /// The whole way, on a real render: a clip in two parts and its sound become
+    /// one file at the same place.
+    #[test]
+    fn events_are_replaced_with_their_render() {
+        let Some(gpu) = vegars_render::headless_device() else { return };
+        let dir = std::env::temp_dir().join(format!("vegars-precompose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut editor = Editor::default();
+        (editor.project.settings.width, editor.project.settings.height) = (320, 180);
+        editor.generate_test_clips();
+        editor.set_selection(editor.project.tracks[0].events[..2].iter().map(|event| event.id).collect());
+        let before = editor.project.clone();
+        let mut dialog = RenderDialog::default();
+        let mut run = |editor: &mut Editor, name: &str, change: bool| {
+            let events = precompose(&editor.project, editor.selection()).unwrap();
+            dialog.queue_precomposition(editor, events, dir.join(name), true);
+            assert!(dialog.queue.is_busy(), "{}", editor.status);
+            if change {
+                editor.split(std::time::Instant::now());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while dialog.queue.is_busy() || editor.precompositions.are_waiting() || editor.library.is_busy() {
+                assert!(std::time::Instant::now() < deadline, "{}", editor.status);
+                if let Some(ended) = dialog.queue.update(Some(gpu.clone()), || {}) {
+                    assert_eq!(ended.outcome, Outcome::Finished, "{}", ended.text);
+                    editor.precomposed(ended.path, ended.replaces.unwrap());
+                }
+                editor.poll_media();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        run(&mut editor, "ouverture.mp4", false);
+        // Two clips with their sounds: four events made way for two.
+        assert_eq!(editor.project.all_events().count(), before.all_events().count() - 2, "{}", editor.status);
+        let picture = editor.project.tracks[0].events[0].clone();
+        assert_eq!((picture.start, picture.length), (Time::ZERO, Time::from_secs(10)));
+        assert_eq!(picture.name, "ouverture");
+        assert_eq!(editor.selection().len(), 2);
+        let info = editor.project.media(picture.media.unwrap()).unwrap();
+        assert!((info.duration.as_secs_f64() - 10.0).abs() < 0.1 && info.audio.len() == 1);
+        editor.undo();
+        assert_eq!(editor.project, before);
+
+        // Cut meanwhile: the file no longer shows what is on the timeline.
+        editor.set_selection(before.tracks[0].events[..1].iter().map(|event| event.id).collect());
+        editor.cursor = Time::from_secs(3);
+        run(&mut editor, "autre.mp4", true);
+        assert!(editor.status.contains("ont changé"), "{}", editor.status);
+        assert!(editor.project.media.is_empty() && dir.join("autre.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

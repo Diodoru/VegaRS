@@ -386,6 +386,8 @@ impl VegarsApp {
                 item(ui, "Coller les attributs...", Action::PasteAttributes);
                 item(ui, "Dupliquer", Action::Duplicate);
                 ui.separator();
+                item(ui, "Précomposer la sélection...", Action::Precompose);
+                ui.separator();
                 item(ui, "Découper", Action::Split);
                 item(ui, "Rogner le début au curseur", Action::TrimStart);
                 item(ui, "Rogner la fin au curseur", Action::TrimEnd);
@@ -629,6 +631,10 @@ impl VegarsApp {
                 ui.separator();
                 let zoom = editor.view.pixels_per_second;
                 ui.label(RichText::new(format!("{zoom:.0} px/s")).color(theme::TEXT_DIM).small());
+                if let Some(progress) = self.render.queue.summary() {
+                    ui.separator();
+                    ui.label(RichText::new(progress).color(theme::ACCENT).small());
+                }
             });
         });
     }
@@ -670,6 +676,9 @@ impl eframe::App for VegarsApp {
         self.recover(&ctx, now);
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
+        if std::mem::take(&mut self.editor.precompositions.requested) {
+            self.render.precompose(&mut self.editor, gpu.is_some());
+        }
         self.render.ui(&ctx, &mut self.editor, gpu);
         self.cleanup.ui(&ctx, &mut self.editor);
         self.silences.ui(&ctx, &mut self.editor);

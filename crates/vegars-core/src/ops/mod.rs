@@ -10,6 +10,7 @@ pub mod generated;
 pub mod group;
 pub mod marker;
 pub mod media;
+pub mod precompose;
 pub mod ripple;
 pub mod settings;
 pub mod split;
