@@ -276,6 +276,8 @@ impl VegarsApp {
                     self.editor.leave_request = Some(Leave::Open(path));
                 }
             }
+            FileAction::ImportSubtitles => self.editor.ask_subtitles_to_import(),
+            FileAction::ExportSubtitles => self.editor.ask_where_to_export_subtitles(),
             FileAction::Save | FileAction::SaveAs => {
                 let known = self.editor.project_path.clone().filter(|_| action == FileAction::Save);
                 let chosen = known.or_else(|| {
@@ -323,6 +325,22 @@ impl VegarsApp {
                 if ui.add(egui::Button::new("Propriétés...").shortcut_text("Alt+Entrée")).clicked() {
                     self.properties.show_window(editor);
                     ui.close();
+                }
+                ui.separator();
+                let export_hint = "Les titres de la même piste que la sélection, ou tous sans sélection";
+                for (label, action, hint) in [
+                    (
+                        "Importer des sous-titres...",
+                        FileAction::ImportSubtitles,
+                        "Fichier .srt : un titre par sous-titre",
+                    ),
+                    ("Exporter les sous-titres...", FileAction::ExportSubtitles, export_hint),
+                ] {
+                    let shortcut = editor.keymap.text(Action::File(action));
+                    if ui.add(egui::Button::new(label).shortcut_text(shortcut)).on_hover_text(hint).clicked() {
+                        *file_action = Some(action);
+                        ui.close();
+                    }
                 }
                 ui.separator();
                 let shortcut = editor.keymap.text(Action::File(FileAction::Render));
@@ -503,6 +521,8 @@ impl VegarsApp {
         for path in dropped.iter().map(|file| file.path().to_owned()) {
             if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION)) {
                 self.editor.leave_request = Some(Leave::Open(path));
+            } else if crate::subtitles::is_subtitles(&path) {
+                self.editor.import_subtitles(&path);
             } else {
                 self.editor.import_media(path, Some(placement));
             }
