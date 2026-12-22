@@ -446,7 +446,8 @@ impl Editor {
     /// Waveform peaks of the media of `event`, if it has been imported.
     pub fn peaks_for(&self, event: &vegars_core::Event) -> Option<Arc<RwLock<Peaks>>> {
         let media = self.project.media(event.media?)?;
-        self.library.get(&media.path)?.peaks.clone()
+        let asset = self.library.get(&media.path)?;
+        asset.audio_stream(event.audio_stream).map(|audio| Arc::clone(&audio.peaks))
     }
 
     /// The selected events that live on tracks of `kind`, in selection order.

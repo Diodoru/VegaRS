@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
-use vegars_core::{MediaId, Project, Time};
+use vegars_core::{AudioSource, Project, Time};
 use vegars_media::{AudioEngine, MediaError, MediaLibrary, PcmStore};
 
 use crate::transport::Clock;
@@ -31,9 +31,19 @@ pub fn same_tracks(a: &Project, b: &Project) -> bool {
     a.tracks.len() == b.tracks.len() && a.tracks.iter().zip(&b.tracks).all(|(x, y)| Arc::ptr_eq(x, y))
 }
 
-/// Decoded audio available for the media of `project`.
-pub fn audio_sources(project: &Project, library: &MediaLibrary) -> HashMap<MediaId, Arc<PcmStore>> {
-    project.media.iter().filter_map(|media| Some((media.id, library.get(&media.path)?.pcm.clone()?))).collect()
+/// Decoded audio available for the media of `project`: each stream, and the
+/// main one under its own key for the events that do not name a stream.
+pub fn audio_sources(project: &Project, library: &MediaLibrary) -> HashMap<AudioSource, Arc<PcmStore>> {
+    let mut sources = HashMap::new();
+    for media in &project.media {
+        let Some(asset) = library.get(&media.path) else { continue };
+        for stream in std::iter::once(None).chain(asset.audio.iter().map(|audio| Some(audio.stream))) {
+            if let Some(audio) = asset.audio_stream(stream) {
+                sources.insert(AudioSource { media: media.id, stream }, Arc::clone(&audio.pcm));
+            }
+        }
+    }
+    sources
 }
 
 impl Clock for AudioClock {
