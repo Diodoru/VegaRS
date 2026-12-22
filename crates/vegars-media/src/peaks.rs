@@ -112,6 +112,32 @@ impl Peaks {
         }
     }
 
+    /// The parts of the frames `from..to` where the sound stays under `level`
+    /// (`0.0..=1.0`) for at least `shortest` frames. They are precise to one
+    /// peak. There is no sound after the end of the audio.
+    pub fn silences(&self, from: u64, to: u64, level: f32, shortest: u64) -> Vec<(u64, u64)> {
+        let limit = (level.clamp(0.0, 1.0) * 32_768.0) as i32;
+        let quiet = |[min, max]: &Peak| i32::from(*max) <= limit && i32::from(*min) >= -limit;
+        let width = BASE_FRAMES_PER_PEAK as u64;
+        let mut silences = Vec::new();
+        let mut start = None;
+        let mut close = |start: &mut Option<u64>, end: u64| {
+            if let Some(start) = start.take().filter(|start| end - start >= shortest.max(1)) {
+                silences.push((start, end));
+            }
+        };
+        for index in from / width..to.div_ceil(width) {
+            let first = (index * width).max(from);
+            if self.levels[0].get(index as usize).is_none_or(quiet) {
+                start = start.or(Some(first));
+            } else {
+                close(&mut start, first);
+            }
+        }
+        close(&mut start, to);
+        silences
+    }
+
     /// Minimum and maximum (in `-1.0..=1.0`) of the frames in `from..to`.
     /// `None` when that range has not been decoded yet or is empty.
     pub fn range(&self, from: f64, to: f64) -> Option<(f32, f32)> {
@@ -154,6 +180,26 @@ impl Peaks {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silences_are_the_quiet_parts_that_last() {
+        // A tone, a long pause, a tone, a short pause, a tone, a faint noise.
+        let mut samples = Vec::new();
+        for (blocks, level) in [(4, 8000), (10, 0), (4, 8000), (2, 0), (4, -8000), (6, 100)] {
+            samples.extend(std::iter::repeat_n(level as i16, blocks * BASE_FRAMES_PER_PEAK * 2));
+        }
+        let peaks = Peaks::from_samples(&samples);
+        let block = |count: u64| count * BASE_FRAMES_PER_PEAK as u64;
+        let found = |level, shortest| peaks.silences(0, block(30), level, shortest);
+        assert_eq!(found(0.01, block(5)), [(block(4), block(14)), (block(24), block(30))]);
+        assert_eq!(found(0.01, 1).len(), 3);
+        assert_eq!(found(0.001, block(5)), [(block(4), block(14))]);
+        assert_eq!(found(0.5, 1), [(0, block(30))]);
+        // Part of the sound, starting in the pause; and past its end.
+        assert_eq!(peaks.silences(block(6) + 10, block(15), 0.01, 1), [(block(6) + 10, block(14))]);
+        assert_eq!(peaks.silences(block(20), block(40), 0.01, 1), [(block(24), block(40))]);
+        assert!(peaks.silences(block(5), block(5), 0.01, 1).is_empty());
+    }
 
     /// Stereo samples where frame `n` holds `value(n)` on both channels.
     fn signal(frames: usize, value: impl Fn(usize) -> i16) -> Vec<i16> {

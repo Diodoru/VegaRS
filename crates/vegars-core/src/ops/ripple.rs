@@ -139,7 +139,7 @@ pub fn delete_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
 }
 
 /// Merge overlapping or touching spans; the result is sorted by start.
-fn merge_spans(mut spans: Vec<(Time, Time)>) -> Vec<(Time, Time)> {
+pub fn merge_spans(mut spans: Vec<(Time, Time)>) -> Vec<(Time, Time)> {
     spans.sort();
     let mut merged: Vec<(Time, Time)> = Vec::with_capacity(spans.len());
     for (start, end) in spans {

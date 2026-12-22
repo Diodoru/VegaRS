@@ -3,6 +3,7 @@
 //! them undoable.
 
 pub mod clipboard;
+pub mod cut;
 pub mod edit;
 pub mod envelope;
 pub mod generated;
@@ -17,6 +18,7 @@ pub mod transition;
 pub mod velocity;
 
 pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
+pub use cut::cut_ranges;
 pub use edit::{
     move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, set_preserve_pitch,
     slip_events, stretch_event_end, stretch_event_start, trim_end_to, trim_event_end, trim_event_start, trim_start_to,
@@ -31,7 +33,7 @@ pub use generated::{
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use media::relink_media;
-pub use ripple::{delete_events, insert_event, insert_events};
+pub use ripple::{delete_events, insert_event, insert_events, merge_spans};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
 pub use track::{duplicate_track, rename_track, set_track_audio_fx, set_track_color};

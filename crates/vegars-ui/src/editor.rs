@@ -98,6 +98,8 @@ pub struct Editor {
     pub system_clipboard: Option<String>,
     /// Set when the "Coller les attributs" window should open.
     pub attributes_requested: bool,
+    /// What the "Supprimer les silences" window would cut, shown on the timeline.
+    pub silences: Vec<(Time, Time)>,
     pub view: TimelineView,
     /// Last action, shown in the status bar.
     pub status: String,
@@ -142,6 +144,7 @@ impl Editor {
             clipboard: None,
             system_clipboard: None,
             attributes_requested: false,
+            silences: Vec::new(),
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
         }
