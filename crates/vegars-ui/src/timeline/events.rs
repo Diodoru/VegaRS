@@ -129,7 +129,8 @@ fn paint_event(
         // Neither a picture nor a waveform, which would look like the real ones.
         (EventContent::Media, _) if offline => {
             painter.with_clip_rect(content.intersect(visible)).text(
-                pos2(content.left().max(visible.left()) + 6.0, content.center().y),
+                // Below the middle, where the envelope of a sound runs.
+                pos2(content.left().max(visible.left()) + 6.0, content.top() + content.height() * 0.75),
                 Align2::LEFT_CENTER,
                 "Média hors ligne",
                 FontId::proportional(11.0),
