@@ -58,6 +58,8 @@ pub struct Editor {
     pub clipboard: Option<Clipboard>,
     /// Text to put on the clipboard of the system, at the end of the frame.
     pub system_clipboard: Option<String>,
+    /// Set when the "Coller les attributs" window should open.
+    pub attributes_requested: bool,
     pub view: TimelineView,
     /// Last action, shown in the status bar.
     pub status: String,
@@ -93,6 +95,7 @@ impl Editor {
             show_envelopes: true,
             clipboard: None,
             system_clipboard: None,
+            attributes_requested: false,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
         }
