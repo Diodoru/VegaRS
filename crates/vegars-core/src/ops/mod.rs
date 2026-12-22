@@ -9,6 +9,7 @@ pub mod generated;
 pub mod group;
 pub mod marker;
 pub mod media;
+pub mod precompose;
 pub mod ripple;
 pub mod settings;
 pub mod split;
@@ -31,6 +32,7 @@ pub use generated::{
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use media::relink_media;
+pub use precompose::{precompose, Precomposition};
 pub use ripple::{delete_events, insert_event, insert_events};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
