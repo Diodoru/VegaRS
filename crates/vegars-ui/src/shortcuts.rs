@@ -2,7 +2,8 @@
 
 use std::time::Instant;
 
-use egui::{Key, Modifiers};
+use egui::text_selection::LabelSelectionState;
+use egui::{Event, Key, Modifiers};
 use vegars_core::Time;
 
 use crate::editor::Editor;
@@ -24,6 +25,11 @@ pub enum Action {
     Undo,
     Redo,
     SelectAll,
+    Cut,
+    Copy,
+    /// `Ctrl+V`: paste the copied events at the cursor.
+    Paste,
+    Duplicate,
     ToggleAutoRipple,
     ToggleSnapping,
     ToggleEnvelopes,
@@ -52,7 +58,10 @@ pub enum Action {
 
 /// Shortcuts in matching order. Combinations with modifiers come first:
 /// egui matches modifiers loosely, so `Ctrl+L` would otherwise also be `L`.
-const BINDINGS: [(Modifiers, Key, Action); 40] = [
+///
+/// `Ctrl+C`, `Ctrl+X` and `Ctrl+V` are not here: they never arrive as keys
+/// (see [`clipboard_actions`]).
+const BINDINGS: [(Modifiers, Key, Action); 41] = [
     (Modifiers::ALT, Key::OpenBracket, Action::TrimStart),
     (Modifiers::ALT, Key::CloseBracket, Action::TrimEnd),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, Action::File(FileAction::SaveAs)),
@@ -62,6 +71,7 @@ const BINDINGS: [(Modifiers, Key, Action); 40] = [
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
     (Modifiers::COMMAND, Key::A, Action::SelectAll),
+    (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::COMMAND, Key::L, Action::ToggleAutoRipple),
     (Modifiers::NONE, Key::F8, Action::ToggleSnapping),
     (Modifiers::NONE, Key::V, Action::ToggleEnvelopes),
@@ -101,12 +111,10 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<Fil
     if ctx.egui_wants_keyboard_input() {
         return Vec::new();
     }
-    let actions: Vec<Action> = ctx.input_mut(|input| {
-        BINDINGS
-            .iter()
-            .filter(|(modifiers, key, _)| input.consume_key(*modifiers, *key))
-            .map(|binding| binding.2)
-            .collect()
+    let mut actions = clipboard_actions(ctx);
+    ctx.input_mut(|input| {
+        let pressed = BINDINGS.iter().filter(|(modifiers, key, _)| input.consume_key(*modifiers, *key));
+        actions.extend(pressed.map(|binding| binding.2));
     });
     let mut file_actions = Vec::new();
     for action in actions {
@@ -118,6 +126,30 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, now: Instant) -> Vec<Fil
     file_actions
 }
 
+/// Cut, copy and paste. The window system turns their shortcuts into events of
+/// their own, and announces a paste only when its clipboard holds a text or
+/// an image; what it holds does not matter here, the copied events are kept
+/// by the editor.
+fn clipboard_actions(ctx: &egui::Context) -> Vec<Action> {
+    // Text selected with the mouse in a panel is what the user wants to copy.
+    let text_selected =
+        ctx.plugin_opt::<LabelSelectionState>().is_some_and(|selection| selection.lock().has_selection());
+    let mut actions = Vec::new();
+    ctx.input_mut(|input| {
+        input.events.retain(|event| {
+            let action = match event {
+                Event::Cut if !text_selected => Action::Cut,
+                Event::Copy if !text_selected => Action::Copy,
+                Event::Paste(_) | Event::PasteImage(_) => Action::Paste,
+                _ => return true,
+            };
+            actions.push(action);
+            false
+        });
+    });
+    actions
+}
+
 pub fn run(editor: &mut Editor, action: Action, now: Instant) {
     match action {
         // Run by the application, which owns the file dialogs.
@@ -125,6 +157,12 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::Undo => editor.undo(),
         Action::Redo => editor.redo(),
         Action::SelectAll => editor.select_all(),
+        Action::Cut => editor.cut_selection(),
+        Action::Copy => {
+            editor.copy_selection();
+        }
+        Action::Paste => editor.paste_at_cursor(now),
+        Action::Duplicate => editor.duplicate_selection(),
         Action::ToggleAutoRipple => editor.toggle_auto_ripple(),
         Action::ToggleSnapping => editor.toggle_snapping(),
         Action::ToggleEnvelopes => editor.toggle_envelopes(),
@@ -180,6 +218,46 @@ mod tests {
                 assert!(!(a.0 == b.0 && a.1 == b.1), "{:?} bound twice", a.1);
             }
         }
+    }
+
+    /// Run one frame with `events`, with or without a focused text field.
+    fn frame(ctx: &egui::Context, editor: &mut Editor, events: Vec<Event>, typing: bool) -> String {
+        let mut text = "titre".to_owned();
+        let input = egui::RawInput { events, ..Default::default() };
+        let output = ctx.run_ui(input, |ui| {
+            if typing {
+                ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("field"))).request_focus();
+            }
+            handle(ui.ctx(), editor, Instant::now());
+        });
+        output.drop_without_applying_deltas();
+        text
+    }
+
+    #[test]
+    fn clipboard_events_drive_the_timeline_unless_text_is_being_edited() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        editor.select_all();
+        let count = |editor: &Editor| editor.project.all_events().count();
+        let paste = || Event::Paste("whatever".to_owned());
+
+        frame(&ctx, &mut editor, vec![Event::Copy], false);
+        frame(&ctx, &mut editor, vec![paste()], false);
+        assert_eq!(count(&editor), 16);
+        // The pasted events are selected: cutting removes them, pasting brings them back.
+        frame(&ctx, &mut editor, vec![Event::Cut], false);
+        assert_eq!(count(&editor), 8);
+        frame(&ctx, &mut editor, vec![paste()], false);
+        assert_eq!(count(&editor), 16);
+
+        // In a text field the same keys are about the text.
+        frame(&ctx, &mut editor, vec![], true);
+        let text = frame(&ctx, &mut editor, vec![paste()], true);
+        assert!(text.contains("whatever"), "{text}");
+        frame(&ctx, &mut editor, vec![Event::Cut], true);
+        assert_eq!(count(&editor), 16);
     }
 
     #[test]
