@@ -140,6 +140,11 @@ impl MediaLibrary {
         lock(&self.shared.assets).get(path).cloned()
     }
 
+    /// Whether `path` is being read.
+    pub fn is_importing(&self, path: &Path) -> bool {
+        lock(&self.shared.in_flight).contains(path)
+    }
+
     /// Whether some audio is still being decoded.
     pub fn is_busy(&self) -> bool {
         !lock(&self.shared.in_flight).is_empty()

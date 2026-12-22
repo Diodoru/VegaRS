@@ -147,6 +147,12 @@ impl FrameCache {
         lock(&self.workers).get(path).is_some_and(|worker| matches!(*lock(&worker.info), Some(Err(()))))
     }
 
+    /// Try the files that could not be opened again the next time they are
+    /// asked for: they may have come back, with an external drive for example.
+    pub fn retry_failed(&self) {
+        lock(&self.workers).retain(|_, worker| !matches!(*lock(&worker.info), Some(Err(()))));
+    }
+
     /// Bytes of decoded frames currently held.
     pub fn bytes(&self) -> usize {
         lock(&self.shared.store).bytes
@@ -438,5 +444,10 @@ mod tests {
         wait_until(|| cache.has_failed(path));
         assert!(cache.frame(path, Time::ZERO, false).is_none());
         assert_eq!(cache.info(path), None);
+
+        cache.retry_failed();
+        assert!(!cache.has_failed(path));
+        assert!(cache.frame(path, Time::ZERO, false).is_none());
+        wait_until(|| cache.has_failed(path));
     }
 }
