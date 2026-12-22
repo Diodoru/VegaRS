@@ -2,9 +2,11 @@
 
 use std::sync::Arc;
 
+use crate::audio_fx::AudioFx;
 use crate::error::{EditError, EditResult};
 use crate::ids::{EventId, TrackId};
 use crate::project::Project;
+use crate::track::{Track, TrackKind};
 
 /// Duplicate a track with all its events, right below the original. The
 /// copied events get fresh ids and are not grouped with anything.
@@ -29,6 +31,24 @@ pub fn rename_track(project: &mut Project, id: TrackId, name: &str) -> EditResul
         return Err(EditError::NothingToDo("a track needs a name"));
     }
     project.track_mut(id)?.name = name.to_owned();
+    Ok(())
+}
+
+/// Change the effects of an audio track.
+pub fn set_track_audio_fx(project: &mut Project, id: TrackId, fx: AudioFx) -> EditResult<()> {
+    let is_audio = |track: Option<&Track>| track.map(|track| track.kind == TrackKind::Audio);
+    if !is_audio(project.track(id)).ok_or(EditError::TrackNotFound(id))? {
+        return Err(EditError::TrackKindMismatch);
+    }
+    if let Some(source) = fx.ducking.source {
+        if source == id {
+            return Err(EditError::NothingToDo("a track cannot make room for itself"));
+        }
+        if is_audio(project.track(source)) == Some(false) {
+            return Err(EditError::TrackKindMismatch);
+        }
+    }
+    project.track_mut(id)?.audio_fx = fx.within_limits();
     Ok(())
 }
 
@@ -85,5 +105,32 @@ mod tests {
         assert_eq!(track.height, crate::track::MIN_TRACK_HEIGHT);
         track.set_height(5000.0);
         assert_eq!(track.height, crate::track::MAX_TRACK_HEIGHT);
+    }
+
+    #[test]
+    fn audio_effects_only_go_on_audio_tracks_and_stay_within_limits() {
+        let (mut project, video) = project_with_track();
+        let music = project.add_track(TrackKind::Audio, "Musique");
+        let voice = project.add_track(TrackKind::Audio, "Voix");
+        assert_eq!(set_track_audio_fx(&mut project, video, AudioFx::default()), Err(EditError::TrackKindMismatch));
+        let mut fx = AudioFx::default();
+        assert!(!fx.is_active());
+        fx.compressor.enabled = true;
+        fx.compressor.ratio = 1000.0;
+        fx.eq.bands[2].frequency = 0.0;
+        fx.ducking.source = Some(voice);
+        set_track_audio_fx(&mut project, music, fx).unwrap();
+        let set = project.track(music).unwrap().audio_fx;
+        assert!(set.is_active());
+        assert_eq!((set.compressor.ratio, set.eq.bands[2].frequency), (20.0, 20.0));
+
+        for source in [music, video] {
+            fx.ducking.source = Some(source);
+            assert!(set_track_audio_fx(&mut project, music, fx).is_err());
+        }
+        assert_eq!(project.track(music).unwrap().audio_fx, set);
+        // The track listened to may have been deleted since.
+        project.remove_track(voice).unwrap();
+        assert!(set_track_audio_fx(&mut project, music, set).is_ok());
     }
 }

@@ -10,6 +10,7 @@
 use std::collections::VecDeque;
 use std::fmt;
 
+use crate::audio_fx::AudioFx;
 use crate::envelope::{EnvelopeKind, EnvelopePoint};
 use crate::error::{EditError, EditResult};
 use crate::event::{EventContent, EventSpec};
@@ -101,6 +102,10 @@ pub enum Edit {
         track: TrackId,
         kind: EnvelopeKind,
         delta: f32,
+    },
+    SetTrackAudioFx {
+        track: TrackId,
+        fx: AudioFx,
     },
     SetMaster {
         master: MasterBus,
@@ -302,6 +307,7 @@ impl Edit {
             Edit::RemoveTrackEnvelope { .. } => "Delete Track Envelope",
             Edit::SetTrackEnvelopePoint { .. } | Edit::OffsetTrackEnvelope { .. } => "Track Envelope",
             Edit::RemoveTrackEnvelopePoint { .. } => "Delete Envelope Point",
+            Edit::SetTrackAudioFx { .. } => "Track FX",
             Edit::SetMaster { .. } => "Master Bus",
             Edit::RelinkMedia { .. } => "Relink Media",
             Edit::SetProjectSettings { .. } => "Project Properties",
@@ -378,6 +384,7 @@ impl Edit {
             Edit::OffsetTrackEnvelope { track, kind, delta } => {
                 ops::offset_track_envelope(project, *track, *kind, *delta)?;
             }
+            Edit::SetTrackAudioFx { track, fx } => ops::set_track_audio_fx(project, *track, *fx)?,
             Edit::SetMaster { master } => project.master = *master,
             Edit::RelinkMedia { source } => ops::relink_media(project, source.clone())?,
             Edit::SetProjectSettings { settings } => ops::set_project_settings(project, *settings)?,
