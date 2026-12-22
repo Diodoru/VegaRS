@@ -64,7 +64,7 @@ pub fn describe(media: &MediaSource, project: &Project) -> String {
 
 /// A cell of the grid: thumbnail (or icon) above the name.
 fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource, offline: bool) -> Response {
-    let (rect, response) = ui.allocate_exact_size(CELL, Sense::click());
+    let (rect, response) = ui.allocate_exact_size(CELL, Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -132,7 +132,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             ui.weak("Aucun média. Double-cliquez sur un fichier de l'explorateur ou déposez-le ici.");
         }
         let media_list = editor.project.media.clone();
-        let mut entry = |ui: &mut Ui, response: Response, media: &MediaSource| {
+        let mut entry = |response: Response, media: &MediaSource| {
             let asset = editor.library.get(&media.path);
             let state = match &asset {
                 None if editor.is_offline(media) => "\nHors ligne : clic droit > Relocaliser le média...".to_owned(),
@@ -157,7 +157,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                     ui.close();
                 }
             });
-            import::drag_source(ui, &response, &media.path);
+            import::drag_source(&response, &media.path);
         };
         match state.view {
             ViewMode::Grid => {
@@ -165,7 +165,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
                     for media in &media_list {
                         let response = grid_cell(ui, editor, media, editor.is_offline(media));
-                        entry(ui, response, media);
+                        entry(response, media);
                     }
                 });
             }
@@ -177,7 +177,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                     let kind = media_kind(media);
                     let poster = poster_time(media.duration);
                     let response = explorer::file_row(ui, &editor.thumbnails, &media.path, kind, poster, &text, false);
-                    entry(ui, response, media);
+                    entry(response, media);
                 }
             }
         }
@@ -203,9 +203,71 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
 
 #[cfg(test)]
 mod tests {
+    use egui::{Event, Modifiers, PointerButton};
     use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo};
 
     use super::*;
+
+    /// The panel in a window, driven with the mouse.
+    struct Bench {
+        ctx: egui::Context,
+        editor: Editor,
+        state: MediaPanelState,
+        time: f64,
+    }
+
+    impl Bench {
+        fn new(view: ViewMode) -> Self {
+            let mut editor = Editor::default();
+            editor.project.add_media("Z:/vegars/gone/voix.wav", Time::from_secs(3), None, None);
+            let mut bench = Self { ctx: egui::Context::default(), editor, state: MediaPanelState { view }, time: 0.0 };
+            bench.frame(vec![]);
+            bench
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.02;
+            let screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), egui::vec2(600.0, 400.0)));
+            let input = egui::RawInput { events, screen_rect, time: Some(self.time), ..Default::default() };
+            let output = self.ctx.run_ui(input, |ui| show(ui, &mut self.editor, &mut self.state));
+            output.drop_without_applying_deltas();
+        }
+
+        fn click(&mut self, pos: egui::Pos2, button: PointerButton) {
+            self.frame(vec![Event::PointerMoved(pos)]);
+            for pressed in [true, false] {
+                self.frame(vec![Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE }]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_media_takes_clicks_as_well_as_drags() {
+        for (view, on_media) in [(ViewMode::Grid, pos2(60.0, 100.0)), (ViewMode::List, pos2(100.0, 50.0))] {
+            let mut bench = Bench::new(view);
+            bench.click(on_media, PointerButton::Primary);
+            assert!(!bench.editor.status.starts_with("Import de"), "{view:?}: one click does nothing");
+            bench.click(on_media, PointerButton::Primary);
+            assert_eq!(bench.editor.status, "Import de voix.wav...", "{view:?}: a double click inserts it");
+
+            let mut bench = Bench::new(view);
+            bench.click(on_media, PointerButton::Secondary);
+            bench.frame(vec![]);
+            assert!(egui::Popup::is_any_open(&bench.ctx), "{view:?}: a right click opens the menu");
+
+            let mut bench = Bench::new(view);
+            bench.frame(vec![Event::PointerMoved(on_media)]);
+            let press = Event::PointerButton {
+                pos: on_media,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            };
+            bench.frame(vec![press]);
+            bench.frame(vec![Event::PointerMoved(on_media + egui::vec2(60.0, 0.0))]);
+            assert!(egui::DragAndDrop::has_payload_of_type::<MediaDrag>(&bench.ctx), "{view:?}: it can be dragged");
+        }
+    }
 
     #[test]
     fn media_are_described_by_their_streams() {
