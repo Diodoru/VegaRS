@@ -2,8 +2,10 @@
 
 pub mod explorer;
 pub mod keys;
+pub mod looks;
 pub mod media;
 pub mod meter;
+pub mod overlay;
 pub mod preview;
 pub mod transitions;
 pub mod trimmer;

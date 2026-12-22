@@ -669,7 +669,7 @@ impl eframe::App for VegarsApp {
         self.properties.ui(&ctx, &mut self.editor);
         relink::show(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.relinks.retry_failed) {
-            if let Some(preview) = &self.panels.preview {
+            if let Some(preview) = &mut self.panels.preview {
                 preview.retry_failed();
             }
         }
