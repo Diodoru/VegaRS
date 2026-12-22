@@ -753,6 +753,7 @@ fn label_fr(label: &str) -> &str {
         "Duplicate Track" => "Dupliquer la piste",
         "Rename Track" => "Renommer la piste",
         "Track Color" => "Couleur de la piste",
+        "Track Pan" => "Panoramique de la piste",
         "Project Properties" => "Propriétés du projet",
         "Reverse" => "Inverser",
         "Reset Rate" => "Vitesse 1.0x",
