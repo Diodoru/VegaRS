@@ -213,6 +213,7 @@ impl RenderDialog {
             Outcome::Cancelled => (false, "Rendu annulé".to_owned()),
             Outcome::Failed(error) => (false, format!("Rendu impossible : {error}")),
         };
+        tracing::info!(succeeded = message.0, "render: {}", message.1);
         editor.status = message.1.clone();
         self.message = Some(message);
     }

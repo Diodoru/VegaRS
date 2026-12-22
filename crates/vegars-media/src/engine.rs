@@ -344,7 +344,7 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| output.fill(data),
             // Reported by the device thread; playback carries on when it can.
-            |error| eprintln!("audio output: {error}"),
+            |error| tracing::error!(%error, "audio output"),
             None,
         )
         .map_err(|error| MediaError::AudioOutput(error.to_string()))
