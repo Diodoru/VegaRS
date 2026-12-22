@@ -1,11 +1,16 @@
-//! "Rendre en tant que..." window: choose a file and a preset, then render
-//! the project to MP4 in the background with progress and cancellation.
+//! "Rendre en tant que..." window: choose a file, a preset and an encoder,
+//! then render the project to MP4 in the background with progress and
+//! cancellation.
 
 use std::path::PathBuf;
+use std::sync::{Arc, OnceLock};
 
 use eframe::wgpu;
 use egui::{ProgressBar, RichText};
-use vegars_core::Time;
+use serde::{Deserialize, Serialize};
+use vegars_core::{Project, Time};
+use vegars_media::encoders::FALLBACK;
+use vegars_media::{available_encoders, EncoderFamily, ExportSettings, RateControl, VideoCodec, VideoEncoder};
 use vegars_render::{ExportJob, ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
@@ -15,20 +20,111 @@ use crate::theme;
 /// Index of the preset selected when the window opens: the project's own settings.
 const DEFAULT_PRESET: usize = PRESETS.len() - 1;
 
+/// How the user wants the size of the video decided.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub enum RateChoice {
+    /// A bit rate that follows the size and the rate of the pictures.
+    #[default]
+    Automatic,
+    /// In megabits per second.
+    Bitrate(u32),
+    /// See [`RateControl::Quality`].
+    Quality(u8),
+}
+
+/// Bounds of the bit rate that can be asked for, in megabits per second.
+const BITRATES: std::ops::RangeInclusive<u32> = 1..=200;
+
+/// Choices about the encoding, remembered between sessions.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct EncodingChoice {
+    /// Name of the encoder in FFmpeg; `None` for the default one.
+    pub encoder: Option<String>,
+    pub rate: RateChoice,
+}
+
+impl EncodingChoice {
+    fn encoder(&self) -> VideoEncoder {
+        self.encoder.as_deref().and_then(VideoEncoder::find).unwrap_or(FALLBACK)
+    }
+
+    fn settings(&self, preset: usize, project: &Project) -> ExportSettings {
+        let encoder = self.encoder();
+        let automatic = PRESETS[preset].settings(project);
+        let rate = match self.rate {
+            RateChoice::Automatic => automatic.rate,
+            RateChoice::Bitrate(megabits) => {
+                RateControl::Bitrate(megabits.clamp(*BITRATES.start(), *BITRATES.end()) as usize * 1_000_000)
+            }
+            RateChoice::Quality(quality) => RateControl::Quality(quality.min(encoder.codec.max_quality())),
+        };
+        ExportSettings { encoder, rate, ..automatic }
+    }
+
+    /// Use another encoder. A quality only makes sense for a codec: with
+    /// another one, it goes back to the usual value.
+    fn set_encoder(&mut self, encoder: VideoEncoder) {
+        if matches!(self.rate, RateChoice::Quality(_)) && encoder.codec != self.encoder().codec {
+            self.rate = RateChoice::Quality(encoder.codec.default_quality());
+        }
+        self.encoder = Some(encoder.id.to_owned());
+    }
+}
+
+/// Name of an encoder for the user.
+fn encoder_name(encoder: VideoEncoder) -> String {
+    let by = match (encoder.family, encoder.codec) {
+        (EncoderFamily::Software, VideoCodec::H264) => "processeur (x264)",
+        (EncoderFamily::Software, VideoCodec::Hevc) => "processeur (x265)",
+        (EncoderFamily::Software, VideoCodec::Av1) => "processeur (SVT-AV1)",
+        (EncoderFamily::Nvidia, _) => "carte NVIDIA (NVENC)",
+        // Never run on such a card while developing: say so.
+        (EncoderFamily::Amd, _) => "carte AMD (AMF, expérimental)",
+        (EncoderFamily::Intel, _) => "puce Intel (Quick Sync, expérimental)",
+    };
+    format!("{} - {by}", encoder.codec.name())
+}
+
+/// The size decided by `rate`, in words.
+fn rate_text(rate: RateControl) -> String {
+    match rate {
+        RateControl::Bitrate(bits) => format!("{:.1} Mb/s", bits as f64 / 1e6),
+        RateControl::Quality(quality) => format!("qualité {quality}"),
+    }
+}
+
 pub struct RenderDialog {
     pub open: bool,
     path: Option<PathBuf>,
     preset: usize,
+    pub encoding: EncodingChoice,
+    /// The encoders that work on this machine, once they have been tried.
+    encoders: Arc<OnceLock<&'static [VideoEncoder]>>,
+    trying_encoders: bool,
     /// Render only the time selection (the loop region).
     loop_only: bool,
     job: Option<ExportJob>,
+    /// The encoder asked for the render in progress.
+    asked: VideoEncoder,
     /// Result of the last render: `(succeeded, text)`.
     message: Option<(bool, String)>,
 }
 
 impl Default for RenderDialog {
     fn default() -> Self {
-        Self { open: false, path: None, preset: DEFAULT_PRESET, loop_only: false, job: None, message: None }
+        Self {
+            open: false,
+            path: None,
+            preset: DEFAULT_PRESET,
+            encoding: EncodingChoice::default(),
+            encoders: Arc::default(),
+            trying_encoders: false,
+            loop_only: false,
+            job: None,
+            asked: FALLBACK,
+            message: None,
+        }
     }
 }
 
@@ -78,6 +174,7 @@ impl RenderDialog {
         if !self.open {
             return;
         }
+        self.try_encoders(ctx);
         let mut open = true;
         egui::Window::new("Rendre en tant que...")
             .open(&mut open)
@@ -89,17 +186,98 @@ impl RenderDialog {
         self.open = open;
     }
 
+    /// Find out in the background which encoders work on this machine.
+    fn try_encoders(&mut self, ctx: &egui::Context) {
+        if std::mem::replace(&mut self.trying_encoders, true) {
+            return;
+        }
+        let (found, ctx) = (Arc::clone(&self.encoders), ctx.clone());
+        std::thread::spawn(move || {
+            let _ = found.set(available_encoders());
+            ctx.request_repaint();
+        });
+    }
+
     /// Take note of a render that ended since the last frame.
     fn collect_outcome(&mut self, editor: &mut Editor) {
         let Some(outcome) = self.job.as_ref().and_then(ExportJob::outcome) else { return };
-        let path = self.job.take().map(|job| job.path.clone()).unwrap_or_default();
+        let job = self.job.take();
+        let path = job.as_ref().map(|job| job.path.clone()).unwrap_or_default();
+        let used = job.and_then(|job| job.progress().encoder()).unwrap_or(self.asked);
         let message = match outcome {
+            Outcome::Finished if used != self.asked => {
+                let (asked, used) = (encoder_name(self.asked), encoder_name(used));
+                (true, format!("Rendu terminé avec {used}, car {asked} a refusé ce format : {}", path.display()))
+            }
             Outcome::Finished => (true, format!("Rendu terminé : {}", path.display())),
             Outcome::Cancelled => (false, "Rendu annulé".to_owned()),
             Outcome::Failed(error) => (false, format!("Rendu impossible : {error}")),
         };
         editor.status = message.1.clone();
         self.message = Some(message);
+    }
+
+    /// Choice of the encoder, among those that work here.
+    fn encoder_choice(&mut self, ui: &mut egui::Ui) {
+        let current = self.encoding.encoder();
+        let Some(encoders) = self.encoders.get() else {
+            ui.horizontal(|ui| {
+                ui.label(encoder_name(current));
+                ui.spinner();
+                ui.label(RichText::new("recherche des encodeurs...").color(theme::TEXT_DIM).small());
+            });
+            return;
+        };
+        let mut chosen = current;
+        egui::ComboBox::from_id_salt("render_encoder").selected_text(encoder_name(current)).width(260.0).show_ui(
+            ui,
+            |ui| {
+                for encoder in *encoders {
+                    ui.selectable_value(&mut chosen, *encoder, encoder_name(*encoder));
+                }
+            },
+        );
+        // The one remembered may have gone with the graphics card it ran on.
+        let chosen = if encoders.contains(&chosen) { chosen } else { FALLBACK };
+        if chosen != current {
+            self.encoding.set_encoder(chosen);
+        }
+    }
+
+    /// Choice between an automatic bit rate, a given one and a constant quality.
+    fn rate_choice(&mut self, ui: &mut egui::Ui, project: &Project) {
+        let codec = self.encoding.encoder().codec;
+        ui.horizontal(|ui| {
+            let automatic = PRESETS[self.preset].settings(project).rate;
+            let usual = match automatic {
+                RateControl::Bitrate(bits) => (bits / 1_000_000) as u32,
+                RateControl::Quality(_) => *BITRATES.start(),
+            };
+            let rate = &mut self.encoding.rate;
+            ui.selectable_value(rate, RateChoice::Automatic, "Automatique");
+            if ui.selectable_label(matches!(rate, RateChoice::Bitrate(_)), "Fixe").clicked() {
+                *rate = RateChoice::Bitrate(usual);
+            }
+            if ui
+                .selectable_label(matches!(rate, RateChoice::Quality(_)), "Qualité constante")
+                .on_hover_text("CRF ou CQ : la taille du fichier s'adapte au contenu")
+                .clicked()
+            {
+                *rate = RateChoice::Quality(codec.default_quality());
+            }
+            match rate {
+                RateChoice::Automatic => {
+                    ui.label(RichText::new(rate_text(automatic)).color(theme::TEXT_DIM));
+                }
+                RateChoice::Bitrate(megabits) => {
+                    ui.add(egui::DragValue::new(megabits).range(BITRATES).suffix(" Mb/s"));
+                }
+                RateChoice::Quality(quality) => {
+                    ui.add(egui::DragValue::new(quality).range(0..=codec.max_quality()))
+                        .on_hover_text("Plus bas : meilleure image et fichier plus gros");
+                }
+            }
+        });
     }
 
     fn contents(&mut self, ui: &mut egui::Ui, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
@@ -112,7 +290,7 @@ impl RenderDialog {
                     let shown = self.path.as_ref().map_or("(aucun)".to_owned(), |path| path.display().to_string());
                     ui.label(RichText::new(shown).monospace().small());
                     if ui.button("Parcourir...").clicked() {
-                        let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4 (H.264 + AAC)", &["mp4"]);
+                        let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4", &["mp4"]);
                         if let Some(current) = &self.path {
                             if let Some(folder) = current.parent() {
                                 dialog = dialog.set_directory(folder);
@@ -139,6 +317,14 @@ impl RenderDialog {
                     });
                 ui.end_row();
 
+                ui.label("Encodeur");
+                self.encoder_choice(ui);
+                ui.end_row();
+
+                ui.label("Débit vidéo");
+                self.rate_choice(ui, &editor.project);
+                ui.end_row();
+
                 ui.label("");
                 let has_selection = editor.time_selection.is_some();
                 ui.add_enabled(
@@ -150,7 +336,7 @@ impl RenderDialog {
             });
         });
 
-        let settings = PRESETS[self.preset].settings(&editor.project);
+        let settings = self.encoding.settings(self.preset, &editor.project);
         let range = export_range(editor, self.loop_only && editor.time_selection.is_some());
         let rate = editor.project.settings.frame_rate;
         let length = range.map_or("rien à rendre".to_owned(), |(start, end)| {
@@ -158,11 +344,12 @@ impl RenderDialog {
         });
         ui.label(
             RichText::new(format!(
-                "{}×{} · {:.2} i/s · {:.1} Mb/s · AAC {} kb/s {:.1} kHz · {length}",
+                "{}×{} · {:.2} i/s · {} {} · AAC {} kb/s {:.1} kHz · {length}",
                 settings.width,
                 settings.height,
                 settings.frame_rate.as_f64(),
-                settings.video_bitrate as f64 / 1e6,
+                settings.encoder.codec.name(),
+                rate_text(settings.rate),
                 settings.audio_bitrate / 1000,
                 f64::from(settings.audio_rate) / 1000.0,
             ))
@@ -216,6 +403,7 @@ impl RenderDialog {
                     };
                     let ctx = ui.ctx().clone();
                     self.message = None;
+                    self.asked = settings.encoder;
                     self.job = Some(ExportJob::start(device, queue, request, move || ctx.request_repaint()));
                     editor.status = "Rendu en cours...".to_owned();
                 }
@@ -254,6 +442,31 @@ mod tests {
         dialog.select_preset("a preset that no longer exists");
         assert_eq!(dialog.preset_name(), "720p");
         assert_ne!(default, "720p");
+    }
+
+    #[test]
+    fn the_choices_become_encoder_settings() {
+        let project = Project::new("choices");
+        let mut choice = EncodingChoice::default();
+        let automatic = choice.settings(0, &project);
+        assert_eq!((automatic.encoder, automatic.rate), (FALLBACK, PRESETS[0].settings(&project).rate));
+
+        choice.rate = RateChoice::Bitrate(25);
+        assert_eq!(choice.settings(0, &project).rate, RateControl::Bitrate(25_000_000));
+        choice.set_encoder(VideoEncoder::find("hevc_nvenc").unwrap());
+        assert_eq!(choice.settings(0, &project).encoder.id, "hevc_nvenc");
+        assert_eq!(choice.rate, RateChoice::Bitrate(25), "a bit rate means the same for all");
+
+        // A quality is kept from one encoder of a codec to another, not between codecs.
+        choice.rate = RateChoice::Quality(30);
+        choice.set_encoder(VideoEncoder::find("libx265").unwrap());
+        assert_eq!(choice.rate, RateChoice::Quality(30));
+        choice.set_encoder(VideoEncoder::find("libsvtav1").unwrap());
+        assert_eq!(choice.rate, RateChoice::Quality(VideoCodec::Av1.default_quality()));
+
+        // An encoder this version does not know.
+        let unknown = EncodingChoice { encoder: Some("h266_magic".into()), ..Default::default() };
+        assert_eq!(unknown.settings(0, &project).encoder, FALLBACK);
     }
 
     #[test]
