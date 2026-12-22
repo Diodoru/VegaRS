@@ -898,6 +898,7 @@ fn label_fr(label: &str) -> &str {
 fn describe(error: &EditError) -> String {
     match error {
         EditError::MediaKindMismatch => "ce fichier n'a ni l'image ni le son du média à remplacer".to_owned(),
+        EditError::MediaInUse(_) => "un événement utilise encore ce média".to_owned(),
         EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
