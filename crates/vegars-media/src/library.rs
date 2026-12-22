@@ -1,8 +1,8 @@
 //! Background import of media files.
 //!
 //! [`MediaLibrary::import`] returns immediately. A worker thread probes the
-//! file, then decodes its audio and builds its waveform peaks; progress is
-//! reported through [`LibraryEvent`]s that the UI polls once per frame. The
+//! file, then decodes its audio and builds its waveform peaks, unless an
+//! earlier session kept them (see [`MediaCache`]); progress is reported through [`LibraryEvent`]s that the UI polls once per frame. The
 //! UI thread never waits on the disk or on a decoder.
 
 use std::collections::{HashMap, HashSet};
@@ -14,9 +14,14 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::decode::decode_audio_streams;
+use crate::gate::Gate;
+use crate::media_cache::MediaCache;
 use crate::pcm::{PcmStore, PcmWriter, PCM_RATE};
 use crate::peaks::Peaks;
 use crate::probe::{probe, MediaInfo};
+
+/// Files decoded at the same time.
+const DECODERS: usize = 2;
 
 /// The sound of one audio stream of a file.
 pub struct AudioAsset {
@@ -89,6 +94,10 @@ struct Shared {
     in_flight: Mutex<HashSet<PathBuf>>,
     waker: Mutex<Option<Waker>>,
     sender: Sender<LibraryEvent>,
+    /// Where decoded audio is kept; `None` to keep it in memory.
+    cache: Option<MediaCache>,
+    /// Files decoded together are limited: they share the same disk.
+    gate: Gate,
 }
 
 impl Shared {
@@ -114,20 +123,32 @@ pub struct MediaLibrary {
 
 impl Default for MediaLibrary {
     fn default() -> Self {
+        Self::build(None)
+    }
+}
+
+impl MediaLibrary {
+    /// A library that keeps decoded audio in memory.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A library that keeps decoded audio on disk, in `cache`.
+    pub fn with_cache(cache: MediaCache) -> Self {
+        Self::build(Some(cache))
+    }
+
+    fn build(cache: Option<MediaCache>) -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded();
         let shared = Shared {
             assets: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
             waker: Mutex::new(None),
             sender,
+            cache,
+            gate: Gate::new(DECODERS),
         };
         Self { shared: Arc::new(shared), receiver }
-    }
-}
-
-impl MediaLibrary {
-    pub fn new() -> Self {
-        Self::default()
     }
 
     /// Function called from worker threads whenever there is something new
@@ -191,22 +212,46 @@ fn import_file(shared: &Shared, path: &Path) {
             return;
         }
     };
-    let new_audio = |stream: usize| AudioAsset { stream, pcm: Arc::default(), peaks: Arc::default() };
-    let audio = info.audio.iter().map(|stream| new_audio(stream.index)).collect();
+    // What an earlier session kept is ready at once.
+    let cache = shared.cache.as_ref();
+    let key = cache.filter(|_| !info.audio.is_empty()).and_then(|cache| cache.key(path));
+    let kept = cache.zip(key.as_deref());
+    let mut missing = Vec::new();
+    let mut drafts = Vec::new();
+    let mut audio = Vec::new();
+    for stream in info.audio.iter().map(|stream| stream.index) {
+        let (pcm, peaks) = match kept.and_then(|(cache, key)| cache.open(key, stream)) {
+            Some(found) => found,
+            None => {
+                missing.push(audio.len());
+                let mut draft = kept.and_then(|(cache, key)| cache.create(key, stream));
+                let store = draft.as_mut().map(|draft| std::mem::take(&mut draft.store)).unwrap_or_default();
+                drafts.push(draft);
+                (store, Peaks::new())
+            }
+        };
+        audio.push(AudioAsset { stream, pcm: Arc::new(pcm), peaks: Arc::new(RwLock::new(peaks)) });
+    }
     let asset = Arc::new(MediaAsset { path: path.to_owned(), info, audio });
     lock(&shared.assets).insert(path.to_owned(), Arc::clone(&asset));
     shared.send(LibraryEvent::Probed(Arc::clone(&asset)));
     if asset.audio.is_empty() {
         return;
     }
+    if missing.is_empty() {
+        shared.send(LibraryEvent::AudioReady(path.to_owned()));
+        return;
+    }
 
+    let _place = shared.gate.enter();
     let write_peaks = |audio: &AudioAsset, update: &dyn Fn(&mut Peaks)| {
         update(&mut audio.peaks.write().unwrap_or_else(|poisoned| poisoned.into_inner()));
     };
-    let streams: Vec<usize> = asset.audio.iter().map(|audio| audio.stream).collect();
-    let mut writers: Vec<PcmWriter> = asset.audio.iter().map(|audio| PcmWriter::new(&audio.pcm)).collect();
+    let decoded: Vec<&AudioAsset> = missing.iter().map(|index| &asset.audio[*index]).collect();
+    let streams: Vec<usize> = decoded.iter().map(|audio| audio.stream).collect();
+    let mut writers: Vec<PcmWriter> = decoded.iter().map(|audio| PcmWriter::new(&audio.pcm)).collect();
     let result = decode_audio_streams(path, &streams, |position, samples| {
-        let audio = &asset.audio[position];
+        let audio = decoded[position];
         let before = audio.pcm.frames();
         writers[position].push(samples);
         write_peaks(audio, &|peaks| peaks.push(samples));
@@ -216,9 +261,16 @@ fn import_file(shared: &Shared, path: &Path) {
         }
         true
     });
-    for (audio, writer) in asset.audio.iter().zip(writers) {
+    for ((audio, writer), draft) in decoded.iter().zip(writers).zip(drafts) {
         writer.finish();
         write_peaks(audio, &Peaks::finish);
+        let (Some(cache), Some(draft)) = (cache, draft) else { continue };
+        if result.is_ok() {
+            cache.finish(draft, &audio.pcm, &audio.peaks.read().unwrap_or_else(|poisoned| poisoned.into_inner()));
+        } else {
+            // It may be read better another time.
+            cache.abandon(&draft);
+        }
     }
     match result {
         Ok(()) => shared.send(LibraryEvent::AudioReady(path.to_owned())),
@@ -291,6 +343,43 @@ mod tests {
         assert!(first(Some(1)) != first(Some(2)) && first(Some(2)) != first(Some(3)));
         assert_eq!(first(None), first(asset.info.main_audio));
         assert!(asset.audio_stream(Some(0)).is_none() && asset.audio_stream(Some(7)).is_none());
+    }
+
+    #[test]
+    fn the_next_session_finds_the_audio_already_decoded() {
+        let Some(path) = testutil::make_multitrack_video("sessions.mkv") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let folder = testutil::temp_path("sessions");
+        let import = |path: &Path| {
+            let library = MediaLibrary::with_cache(MediaCache::new(&folder, u64::MAX));
+            library.import(path);
+            let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
+            let ready = asset.is_ready();
+            assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
+            let sounds: Vec<_> =
+                asset.audio.iter().map(|audio| audio.pcm.snapshot().read(0, audio.pcm.frames())).collect();
+            let peaks: Vec<_> =
+                asset.audio.iter().map(|audio| audio.peaks.read().unwrap().range(0.0, 90_000.0)).collect();
+            (ready, sounds, peaks)
+        };
+        let (_, sounds, peaks) = import(&path);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+
+        // Moved meanwhile, and with one of its three streams lost.
+        let moved = testutil::temp_path("moved.mkv");
+        std::fs::rename(&path, &moved).unwrap();
+        let again = import(&moved);
+        assert_eq!(again, (true, sounds.clone(), peaks.clone()));
+        let one = std::fs::read_dir(&folder).unwrap().next().unwrap().unwrap().path();
+        std::fs::remove_file(one).unwrap();
+        let (ready, sounds_again, peaks_again) = import(&moved);
+        assert!(!ready && sounds_again == sounds && peaks_again == peaks);
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
+
+        std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

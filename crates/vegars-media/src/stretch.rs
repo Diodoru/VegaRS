@@ -5,6 +5,14 @@
 //! windows of the original taken at a different pace. Each window is placed
 //! where it lines up best with the end of the previous one, so periodic
 //! sounds keep their period — their pitch — whatever the speed.
+//!
+//! Only where the windows go has to be computed beforehand: that is a
+//! [`StretchMap`], a few hundred bytes per second. The sound itself is put
+//! together from the original when it is played.
+
+use std::sync::OnceLock;
+
+use crate::pcm::{interpolate, PcmSnapshot, PcmWindow};
 
 /// Window length, in frames (about 21 ms at 48 kHz).
 const WINDOW: usize = 1024;
@@ -15,85 +23,171 @@ const TOLERANCE: i64 = 384;
 /// The similarity search looks at one lag in `LAG_STEP` and one sample in `STRIDE`.
 const LAG_STEP: usize = 2;
 const STRIDE: usize = 4;
+/// Frames read at a time while looking for the positions.
+const READ_FRAMES: i64 = 1 << 16;
 
-/// Stretch interleaved stereo audio so that it plays `rate` times faster
-/// (slower below 1) at the same pitch. The result holds about
-/// `frames / rate` frames.
-pub fn time_stretch(input: &[i16], rate: f64) -> Vec<i16> {
-    let frames = input.len() / 2;
-    let rate = rate.clamp(0.05, 20.0);
-    let out_frames = (frames as f64 / rate).round() as usize;
-    if frames == 0 || out_frames == 0 {
-        return Vec::new();
-    }
-    if (rate - 1.0).abs() < 1e-9 {
-        return input[..frames * 2].to_vec();
-    }
-    // A mono mix decides where windows go; both channels then move together.
-    let mono: Vec<f32> =
-        input.as_chunks::<2>().0.iter().map(|frame| (f32::from(frame[0]) + f32::from(frame[1])) * 0.5).collect();
-    let sample = |frame: i64, channel: usize| -> f32 {
-        if frame < 0 || frame as usize >= frames {
-            0.0
-        } else {
-            f32::from(input[frame as usize * 2 + channel])
-        }
-    };
-    let window: Vec<f32> =
-        (0..WINDOW).map(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / WINDOW as f32).cos()).collect();
-
-    let mut out = vec![0.0_f32; (out_frames + WINDOW) * 2];
-    let last_start = frames as i64 - 1;
-    // Where the previous window was taken in the input.
-    let mut previous: i64 = 0;
-    let mut index = 0;
-    while index * HOP < out_frames {
-        let ideal = ((index * HOP) as f64 * rate).round() as i64;
-        let position = if index == 0 { 0 } else { best_position(&mono, ideal, previous + HOP as i64) };
-        let position = position.clamp(0, last_start.max(0));
-        for (n, weight) in window.iter().enumerate() {
-            // The very first half window has nothing to overlap with: keep it whole.
-            let weight = if index == 0 && n < HOP { 1.0 } else { *weight };
-            let at = (index * HOP + n) * 2;
-            out[at] += weight * sample(position + n as i64, 0);
-            out[at + 1] += weight * sample(position + n as i64, 1);
-        }
-        previous = position;
-        index += 1;
-    }
-    out.truncate(out_frames * 2);
-    out.into_iter().map(|value| value.round().clamp(-32_768.0, 32_767.0) as i16).collect()
+/// Weight of each sample of a window.
+fn weights() -> &'static [f32; WINDOW] {
+    static WEIGHTS: OnceLock<[f32; WINDOW]> = OnceLock::new();
+    WEIGHTS
+        .get_or_init(|| std::array::from_fn(|n| 0.5 - 0.5 * (std::f32::consts::TAU * n as f32 / WINDOW as f32).cos()))
 }
 
-/// The input position near `ideal` whose content is most similar to what
-/// naturally follows the previous window (`natural`), so that the two
-/// overlap without a phase jump.
-fn best_position(mono: &[f32], ideal: i64, natural: i64) -> i64 {
-    let frames = mono.len() as i64;
-    if natural < 0 || natural + HOP as i64 > frames {
-        return ideal;
+/// A mono mix of the part of the source being searched: it decides where
+/// windows go, and both channels then move together.
+struct Search<'a> {
+    source: &'a PcmSnapshot,
+    /// The part of the source to stretch starts here.
+    origin: u64,
+    frames: i64,
+    /// Position of the first sample held.
+    base: i64,
+    mono: Vec<f32>,
+}
+
+impl Search<'_> {
+    /// Hold the samples `from..to`, and forget those far before.
+    fn hold(&mut self, from: i64, to: i64) {
+        let held = self.base + self.mono.len() as i64;
+        if from - self.base > READ_FRAMES {
+            let forgotten = (from - self.base).min(self.mono.len() as i64);
+            self.mono.drain(..forgotten as usize);
+            self.base += forgotten;
+        }
+        let to = to.min(self.frames);
+        if to > held {
+            let end = (to + READ_FRAMES).min(self.frames);
+            let samples = self.source.read(self.origin + held as u64, self.origin + end as u64);
+            let mixed =
+                samples.as_chunks::<2>().0.iter().map(|[left, right]| (f32::from(*left) + f32::from(*right)) * 0.5);
+            self.mono.extend(mixed);
+        }
     }
-    let reference = &mono[natural as usize..natural as usize + HOP];
-    let mut best = (f32::NEG_INFINITY, ideal);
-    let mut lag = -TOLERANCE;
-    while lag <= TOLERANCE {
-        let candidate = ideal + lag;
-        if candidate >= 0 && candidate + HOP as i64 <= frames {
-            let segment = &mono[candidate as usize..candidate as usize + HOP];
-            let score: f32 = reference.iter().zip(segment).step_by(STRIDE).map(|(a, b)| a * b).sum();
+
+    fn segment(&self, from: i64) -> &[f32] {
+        let start = (from - self.base) as usize;
+        &self.mono[start..start + HOP]
+    }
+
+    /// The position near `ideal` whose content is most similar to what
+    /// naturally follows the previous window (`natural`), so that the two
+    /// overlap without a phase jump.
+    fn best_position(&mut self, ideal: i64, natural: i64) -> i64 {
+        let hop = HOP as i64;
+        if natural < 0 || natural + hop > self.frames {
+            return ideal;
+        }
+        self.hold(natural.min(ideal - TOLERANCE).max(0), natural.max(ideal + TOLERANCE) + hop);
+        let reference = self.segment(natural);
+        let mut best = (f32::NEG_INFINITY, ideal);
+        for lag in (-TOLERANCE..=TOLERANCE).step_by(LAG_STEP) {
+            let candidate = ideal + lag;
+            if candidate < 0 || candidate + hop > self.frames {
+                continue;
+            }
+            let score: f32 = reference.iter().zip(self.segment(candidate)).step_by(STRIDE).map(|(a, b)| a * b).sum();
             // Among equally good positions, stay closest to the ideal one.
             if score > best.0 || (score == best.0 && lag.abs() < (best.1 - ideal).abs()) {
                 best = (score, candidate);
             }
         }
-        lag += LAG_STEP as i64;
+        best.1
     }
-    best.1
+}
+
+/// How to play a part of a sound `rate` times faster at the same pitch.
+pub struct StretchMap {
+    /// Where the part starts in the source.
+    origin: i64,
+    /// Position of each window in the part.
+    positions: Vec<i32>,
+    out_frames: i64,
+}
+
+impl StretchMap {
+    /// Look for the windows that play the frames `from..to` of `source`
+    /// `rate` times faster (slower below 1).
+    pub fn new(source: &PcmSnapshot, from: u64, to: u64, rate: f64) -> Self {
+        let frames = to.saturating_sub(from) as i64;
+        let rate = rate.clamp(0.05, 20.0);
+        let out_frames = (frames as f64 / rate).round() as i64;
+        let mut search = Search { source, origin: from, frames, base: 0, mono: Vec::new() };
+        let mut positions: Vec<i32> = Vec::with_capacity((out_frames as usize).div_ceil(HOP));
+        // The positions fit: a part is at most 12 hours long.
+        while ((positions.len() * HOP) as i64) < out_frames {
+            let position = match positions.last() {
+                None => 0,
+                Some(previous) => {
+                    let ideal = ((positions.len() * HOP) as f64 * rate).round() as i64;
+                    search.best_position(ideal, i64::from(*previous) + HOP as i64)
+                }
+            };
+            positions.push(position.clamp(0, (frames - 1).max(0)) as i32);
+        }
+        Self { origin: from as i64, positions, out_frames }
+    }
+
+    /// Frames of the stretched sound.
+    pub fn frames(&self) -> i64 {
+        self.out_frames
+    }
+
+    /// The part of the source needed to play the stretched frames `from..to`.
+    pub fn window(&self, source: &PcmSnapshot, from: i64, to: i64) -> PcmWindow {
+        let hop = |frame: i64| (frame.clamp(0, self.out_frames) as usize / HOP).min(self.positions.len());
+        // A frame also belongs to the window before its own.
+        let used = &self.positions[hop(from).saturating_sub(1)..(hop(to) + 1).min(self.positions.len())];
+        let (Some(first), Some(last)) = (used.iter().min(), used.iter().max()) else { return source.window(0, 0) };
+        source.window(self.origin + i64::from(*first), self.origin + i64::from(*last) + WINDOW as i64)
+    }
+
+    /// A frame of the stretched sound, from a [`window`](Self::window) that covers it.
+    fn frame(&self, window: &PcmWindow, index: i64) -> [f32; 2] {
+        if index < 0 || index >= self.out_frames {
+            return [0.0; 2];
+        }
+        let (hop, within) = (index as usize / HOP, index as usize % HOP);
+        let mut sum = [0.0; 2];
+        let mut add = |hop: usize, within: usize, weight: f32| {
+            let Some(position) = self.positions.get(hop) else { return };
+            let [left, right] = window.frame(self.origin + i64::from(*position) + within as i64);
+            sum = [sum[0] + left * weight, sum[1] + right * weight];
+        };
+        if hop == 0 {
+            // The very first half window has nothing to overlap with: keep it whole.
+            add(0, within, 1.0);
+        } else {
+            add(hop, within, weights()[within]);
+            add(hop - 1, within + HOP, weights()[within + HOP]);
+        }
+        sum
+    }
+
+    /// The stretched sound at a fractional position, linearly interpolated.
+    pub fn sample(&self, window: &PcmWindow, position: f64) -> [f32; 2] {
+        interpolate(position, |index| self.frame(window, index))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pcm::PcmStore;
+
+    /// The whole of `input` stretched, put together like the mixer does.
+    fn time_stretch(input: &[i16], rate: f64) -> Vec<i16> {
+        let source = PcmStore::from_samples(input).snapshot();
+        let map = StretchMap::new(&source, 0, source.frames(), rate);
+        let starts = (0..map.frames()).step_by(256);
+        starts
+            .flat_map(|start| {
+                let end = (start + 256).min(map.frames());
+                let window = map.window(&source, start, end);
+                (start..end).flat_map(|index| map.frame(&window, index)).collect::<Vec<_>>()
+            })
+            .map(|value| (value * 32_768.0).round() as i16)
+            .collect()
+    }
 
     const RATE: f64 = 48_000.0;
 
@@ -144,14 +238,13 @@ mod tests {
     }
 
     #[test]
-    fn channels_stay_separate_and_unit_rate_is_untouched() {
+    fn channels_stay_separate() {
         // Left: 300 Hz, right: silence.
         let input: Vec<i16> = sine(300.0, 1.0).as_chunks::<2>().0.iter().flat_map(|frame| [frame[0], 0]).collect();
         let output = time_stretch(&input, 2.0);
         assert!(output.as_chunks::<2>().0.iter().all(|frame| frame[1] == 0));
         assert!((frequency(&output[4096..output.len() - 4096]) - 300.0).abs() < 6.0);
 
-        assert_eq!(time_stretch(&input, 1.0), input);
         assert!(time_stretch(&[], 2.0).is_empty());
     }
 
@@ -171,5 +264,24 @@ mod tests {
             frequency(reference)
         );
         assert!((rms(middle) - rms(reference)).abs() < 0.03);
+    }
+
+    #[test]
+    fn a_part_plays_the_same_from_anywhere_and_in_any_order() {
+        // Long enough for the search to read its source in several times.
+        let input = sine(440.0, 6.0);
+        let source = PcmStore::from_samples(&input).snapshot();
+        let (from, to) = (48_000, 5 * 48_000);
+        let map = StretchMap::new(&source, from, to, 1.3);
+        assert_eq!(map.frames(), (4.0 * 48_000.0 / 1.3_f64).round() as i64);
+        let whole = map.window(&source, 0, map.frames());
+        for start in [100_000, 3, 57_123, 140_000] {
+            let window = map.window(&source, start, start + 100);
+            for index in start..start + 100 {
+                assert_eq!(map.frame(&window, index), map.frame(&whole, index), "frame {index}");
+            }
+        }
+        assert_eq!(map.frame(&whole, -1), [0.0; 2]);
+        assert_eq!(map.frame(&whole, map.frames()), [0.0; 2]);
     }
 }
