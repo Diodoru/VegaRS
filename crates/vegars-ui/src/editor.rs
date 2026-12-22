@@ -460,6 +460,7 @@ impl Editor {
                 LibraryEvent::Probed(asset) => self.media_probed(&asset.path, &asset.info),
                 LibraryEvent::AudioReady(_) => {}
                 LibraryEvent::Failed { path, error } => {
+                    tracing::warn!(path = %path.display(), error, "media not read");
                     self.pending_imports.retain(|(pending, _)| *pending != path);
                     self.cancel_relinks(&path);
                     let in_project = self.project.media.iter().any(|media| media.path == path);

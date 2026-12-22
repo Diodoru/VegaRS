@@ -262,8 +262,9 @@ pub fn available_encoders() -> &'static [VideoEncoder] {
         probe::init();
         // Those of the other makes fail, loudly.
         ffmpeg::log::set_level(ffmpeg::log::Level::Quiet);
-        let working = ENCODERS.into_iter().filter(|encoder| encoder.works()).collect();
+        let working: Vec<_> = ENCODERS.into_iter().filter(|encoder| encoder.works()).collect();
         ffmpeg::log::set_level(ffmpeg::log::Level::Error);
+        tracing::info!(encoders = ?working.iter().map(|encoder| encoder.id).collect::<Vec<_>>(), "video encoders");
         working
     })
 }
@@ -275,8 +276,9 @@ pub(crate) fn open_or_fall_back(
     format: &VideoFormat,
     global_header: bool,
 ) -> Result<(VideoEncoder, encoder::video::Encoder), MediaError> {
-    if let Ok(encoder) = wanted.open(format, global_header) {
-        return Ok((wanted, encoder));
+    match wanted.open(format, global_header) {
+        Ok(encoder) => return Ok((wanted, encoder)),
+        Err(error) => tracing::warn!(encoder = wanted.id, %error, "encoder replaced by {}", FALLBACK.id),
     }
     let format = match format.rate {
         // The scale of another codec means nothing to this one.

@@ -25,6 +25,9 @@ wgpu = "30"
 pollster = "1"
 ab_glyph = "0.2"
 epaint_default_fonts = "0.38"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "registry", "std", "tracing-log"] }
 
 [profile.dev]
 opt-level = 1
