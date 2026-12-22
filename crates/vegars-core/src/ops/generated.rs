@@ -3,14 +3,15 @@
 
 use crate::error::{EditError, EditResult};
 use crate::event::{EventContent, EventSpec};
-use crate::fx::VideoFx;
+use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, TrackId};
+use crate::keyframe;
 use crate::ops::edit::for_each_event;
 use crate::ops::ripple::insert_event;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
-use crate::transform::{self, Transform2D, TransformKey};
+use crate::transform::{Transform2D, TransformKey};
 
 /// Insert an adjustment event or a generated media event on a video track.
 pub fn insert_generated(
@@ -44,10 +45,34 @@ pub fn set_event_content(project: &mut Project, id: EventId, content: EventConte
     Ok(())
 }
 
-/// Set the video effects of the given events.
+/// Set the video effects of the given events. Those animated by keyframes keep
+/// following them.
 pub fn set_event_fx(project: &mut Project, ids: &[EventId], fx: VideoFx) -> EditResult<()> {
     let fx = fx.clamped();
     for_each_event(project, ids, |event| event.fx = fx)
+}
+
+/// Add an effect keyframe, or replace the one at the same time. The time is
+/// kept inside the event.
+pub fn set_fx_key(project: &mut Project, id: EventId, key: FxKey) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    let key = FxKey { time: key.time.clamp(Time::ZERO, event.length), fx: key.fx.clamped(), ..key };
+    keyframe::insert(&mut event.fx_keys, key);
+    Ok(())
+}
+
+/// Remove an effect keyframe. Removing the last one leaves the event with the
+/// fixed effects that keyframe held.
+pub fn remove_fx_key(project: &mut Project, id: EventId, index: usize) -> EditResult<()> {
+    let event = project.event_mut(id)?;
+    if index >= event.fx_keys.len() {
+        return Err(EditError::NothingToDo("no such keyframe"));
+    }
+    let removed = event.fx_keys.remove(index);
+    if event.fx_keys.is_empty() {
+        event.fx = removed.fx;
+    }
+    Ok(())
 }
 
 /// Set the pan/crop of the given events.
@@ -62,7 +87,7 @@ pub fn set_transform_key(project: &mut Project, id: EventId, key: TransformKey) 
     let event = project.event_mut(id)?;
     let key =
         TransformKey { time: key.time.clamp(Time::ZERO, event.length), transform: key.transform.clamped(), ..key };
-    transform::insert_key(&mut event.transform_keys, key);
+    keyframe::insert(&mut event.transform_keys, key);
     Ok(())
 }
 
@@ -87,6 +112,35 @@ mod tests {
 
     fn solid() -> EventContent {
         EventContent::SolidColor { color: [200, 30, 30, 255] }
+    }
+
+    #[test]
+    fn effects_follow_their_keyframes() {
+        use crate::keyframe::Interpolation;
+        let (mut project, track) = project_with_track();
+        let id = add(&mut project, track, 10.0, 8.0);
+        let key = |time, exposure, interpolation| FxKey {
+            time: secs(time),
+            fx: VideoFx { exposure, ..Default::default() },
+            interpolation,
+        };
+        set_fx_key(&mut project, id, key(4.0, 2.0, Interpolation::Hold)).unwrap();
+        set_fx_key(&mut project, id, key(0.0, 0.0, Interpolation::Linear)).unwrap();
+        // Outside of the event and of the ranges: brought back.
+        set_fx_key(&mut project, id, key(99.0, 9.0, Interpolation::Linear)).unwrap();
+        let exposure = |project: &Project, id, time| project.event(id).unwrap().fx_at(secs(time)).exposure;
+        for (time, expected) in [(10.0, 0.0), (12.0, 1.0), (14.0, 2.0), (17.9, 2.0), (18.0, 3.0)] {
+            assert_eq!(exposure(&project, id, time), expected, "at {time}");
+        }
+        // Cut in two, both parts keep changing as they did.
+        let right = crate::ops::split_event(&mut project, id, secs(13.0)).unwrap();
+        assert_eq!((exposure(&project, id, 12.0), exposure(&project, right, 13.5)), (1.0, 1.75));
+
+        for _ in 0..3 {
+            remove_fx_key(&mut project, id, 0).unwrap();
+        }
+        assert_eq!((project.event(id).unwrap().fx.exposure, exposure(&project, id, 12.0)), (3.0, 3.0));
+        assert!(remove_fx_key(&mut project, id, 0).is_err());
     }
 
     #[test]
@@ -137,8 +191,8 @@ mod tests {
 
     #[test]
     fn keyframes_animate_the_pan_crop_and_follow_edits() {
+        use crate::keyframe::Interpolation;
         use crate::ops::{split_event, stretch_event_end, trim_event_start};
-        use crate::transform::Interpolation;
         let (mut project, video) = project_with_track();
         let id = add(&mut project, video, 10.0, 10.0);
         let key = |at: f64, x: f32| TransformKey {

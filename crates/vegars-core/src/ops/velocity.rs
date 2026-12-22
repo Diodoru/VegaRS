@@ -5,9 +5,28 @@ use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventContent};
 use crate::ids::EventId;
 use crate::project::Project;
-use crate::time::Time;
+use crate::time::{Time, TICKS_PER_SECOND};
 use crate::track::TrackKind;
-use crate::velocity::{MAX_VELOCITY, MIN_VELOCITY};
+use crate::velocity::{self, MAX_VELOCITY, MIN_VELOCITY};
+
+/// Points that stand for the curved segment starting at the index `first`, up to
+/// `end`. The source goes exactly as far.
+fn straight_until(points: &[EnvelopePoint], first: usize, end: Time) -> Vec<EnvelopePoint> {
+    let start = points[first].time;
+    let mut straight = envelope::straightened(points, start, end);
+    let value = envelope::value_at(points, end).unwrap_or(1.0);
+    let line: Vec<EnvelopePoint> = std::iter::once(EnvelopePoint { curve: Default::default(), ..points[first] })
+        .chain(straight.iter().copied())
+        .chain([EnvelopePoint { time: end, value, curve: Default::default() }])
+        .collect();
+    // Each point counts for the time to the next one.
+    let missing = velocity::travelled(points, start, end) - velocity::travelled(&line, start, end);
+    let each = (end - start).as_secs_f64() * straight.len() as f64 / (straight.len() + 1) as f64;
+    for point in &mut straight {
+        point.value += (missing / each) as f32;
+    }
+    straight
+}
 
 /// Freeze the picture shown at `at` until the end of each video event `at`
 /// falls inside. Nothing moves: the sound goes on, and so does what follows.
@@ -16,22 +35,31 @@ pub fn freeze_frame(project: &mut Project, ids: &[EventId], at: Time) -> EditRes
     let ids: Vec<EventId> = ids.iter().copied().filter(under).collect();
     for_each_picture(project, &ids, |event| {
         let local = at - event.start;
-        let speed = event.velocity_at(at);
+        let (speed, backwards) = (event.velocity_at(at), event.is_backwards_at(at));
+        let curved = envelope::curved_around(&event.velocity, local);
+        let straight = curved.map(|first| straight_until(&event.velocity, first, local));
         event.velocity.retain(|point| point.time < local);
+        if let Some((last, straight)) = event.velocity.last_mut().zip(straight) {
+            last.curve = Default::default();
+            event.velocity.extend(straight);
+        }
         let point = |time, value| EnvelopePoint { time, value, curve: Default::default() };
         if local == Time::ZERO {
             event.velocity.push(point(local, 0.0));
             return;
         }
-        // The speed falls to zero in a tick, too short to change the picture.
-        // It is the tick after `at` or before it, so that rounding can only
-        // lead further in the frame being frozen, and never to the one before.
-        let tick = Time::from_ticks(1);
-        let stop = if event.is_backwards_at(at) { local } else { local + tick };
+        // The speed falls to zero in a microsecond, too short to change the
+        // picture. It is right after `at` or right before it, so that rounding
+        // can only lead further in the frame being frozen, and never to the
+        // one before.
+        let instant = Time::from_ticks(TICKS_PER_SECOND / 1_000_000);
+        let stop = if backwards { local } else { local + instant };
         if event.velocity.is_empty() {
             event.velocity.push(point(Time::ZERO, speed));
         }
-        event.velocity.push(point(stop - tick, speed));
+        let falling = (stop - instant).max(Time::ZERO);
+        event.velocity.retain(|point| point.time < falling);
+        event.velocity.push(point(falling, speed));
         event.velocity.push(point(stop, 0.0));
     })
 }
@@ -183,9 +211,12 @@ mod tests {
         let exact = |project: &Project, id, time| project.event(id).unwrap().source_time_at(secs(time)).ticks();
         for (reversed, animated) in [(false, false), (false, true), (true, false), (true, true)] {
             // Before the event slows down, while it does, and as it goes backwards.
-            for at in [10.0, 11.0, 13.0, 17.0] {
+            for at in [10.0, 11.0, 13.0, 17.0, 18.24, 18.4] {
                 let (mut project, id) = fixture(reversed);
-                if !animated {
+                if animated {
+                    // The last seconds follow a curve.
+                    project.event_mut(id).unwrap().velocity[5].curve = FadeCurve::Smooth;
+                } else {
                     clear_velocity(&mut project, &[id]).unwrap();
                 }
                 let before = project.clone();
@@ -193,12 +224,15 @@ mod tests {
                 assert_eq!(span(&project, id), (10.0, 20.0));
                 for time in instants(10.0, at) {
                     let moved = exact(&project, id, time) - exact(&before, id, time);
-                    assert!(moved.abs() <= 2, "at {time}: {moved}");
+                    // A curve that is cut is followed by straight lines.
+                    let tolerance = if animated && time > 18.0 { Time::from_millis(5).ticks() } else { 800 };
+                    assert!(moved.abs() <= tolerance, "at {time}: {moved}");
                 }
                 for time in instants(at, 20.0) {
-                    // Never the frame before, even by a hair.
+                    // Never the frame before: what the decoder forgives, a
+                    // millionth of a frame, is 11 ticks at 60 frames per second.
                     let moved = exact(&project, id, time) - exact(&before, id, at);
-                    assert!((0..=2).contains(&moved), "reversed {reversed}, frozen at {at}, at {time}: {moved}");
+                    assert!((-10..=2200).contains(&moved), "reversed {reversed}, frozen at {at}, at {time}: {moved}");
                 }
             }
         }

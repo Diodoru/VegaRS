@@ -17,7 +17,8 @@ const FORMAT: &str = "vegars-project";
 /// most. Version 3 came with track automation, audio effects, transitions and
 /// blend modes: an earlier VegaRS would open such a project and lose them
 /// without a word. Version 4 has velocity envelopes, for the same reason.
-const VERSION: u32 = 4;
+/// Version 5 has effect keyframes, more curves, keying, masks and LUTs.
+const VERSION: u32 = 5;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
@@ -122,6 +123,9 @@ mod tests {
             value: 0.7,
             curve: FadeCurve::Fast,
         });
+        let bezier = crate::Interpolation::Bezier([0.1, -0.5, 0.7, 1.2]);
+        let fx = crate::VideoFx { exposure: 1.0, ..Default::default() };
+        ops::set_fx_key(&mut project, v, crate::FxKey { time: secs(1.0), fx, interpolation: bezier }).unwrap();
         project.auto_ripple = true;
         project
     }

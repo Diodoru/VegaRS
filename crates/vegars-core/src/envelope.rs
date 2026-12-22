@@ -76,9 +76,27 @@ pub fn insert_point(points: &mut Vec<EnvelopePoint>, point: EnvelopePoint) -> us
     }
 }
 
+/// The segment around `time`, as the index of its first point, when it is
+/// curved in a way that cutting it there would change.
+pub(crate) fn curved_around(points: &[EnvelopePoint], time: Time) -> Option<usize> {
+    let next = points.partition_point(|point| point.time <= time);
+    let first = next.checked_sub(1).filter(|_| next < points.len())?;
+    (points[first].time < time && !points[first].curve.can_be_cut()).then_some(first)
+}
+
+/// Points joined by straight lines that follow an envelope closely strictly
+/// between two instants.
+pub(crate) fn straightened(points: &[EnvelopePoint], from: Time, to: Time) -> Vec<EnvelopePoint> {
+    const PIECES: i64 = 8;
+    let time_of = |piece: i64| from + Time::from_ticks((to - from).ticks() * piece / PIECES);
+    let point = |time| value_at(points, time).map(|value| EnvelopePoint { time, value, curve: FadeCurve::Linear });
+    (1..PIECES).filter_map(|piece| point(time_of(piece))).collect()
+}
+
 /// The part of an envelope between `from` and `to`, re-based so that `from`
 /// becomes zero. Points are added at both ends so the shape is preserved
-/// exactly, whatever was cut off. An empty envelope stays empty.
+/// exactly, whatever was cut off; a curved segment that is cut keeps its far
+/// end instead, outside of the part. An empty envelope stays empty.
 pub fn slice(points: &[EnvelopePoint], from: Time, to: Time) -> Vec<EnvelopePoint> {
     let (Some(start_value), Some(end_value)) = (value_at(points, from), value_at(points, to)) else {
         return Vec::new();
@@ -87,12 +105,16 @@ pub fn slice(points: &[EnvelopePoint], from: Time, to: Time) -> Vec<EnvelopePoin
         let before = points.partition_point(|p| p.time <= time);
         points[before.saturating_sub(1)].curve
     };
-    let mut sliced = vec![EnvelopePoint { time: Time::ZERO, value: start_value, curve: curve_at(from) }];
-    sliced.extend(
-        points.iter().filter(|p| from < p.time && p.time < to).map(|p| EnvelopePoint { time: p.time - from, ..*p }),
-    );
-    if to > from {
-        sliced.push(EnvelopePoint { time: to - from, value: end_value, curve: curve_at(to) });
+    let moved = |point: &EnvelopePoint| EnvelopePoint { time: point.time - from, ..*point };
+    let mut sliced = vec![match curved_around(points, from) {
+        Some(first) => moved(&points[first]),
+        None => EnvelopePoint { time: Time::ZERO, value: start_value, curve: curve_at(from) },
+    }];
+    sliced.extend(points.iter().filter(|p| from < p.time && p.time < to).map(moved));
+    match curved_around(points, to) {
+        Some(first) if to > from => sliced.push(moved(&points[first + 1])),
+        _ if to > from => sliced.push(EnvelopePoint { time: to - from, value: end_value, curve: curve_at(to) }),
+        _ => {}
     }
     sliced
 }
@@ -133,10 +155,21 @@ impl Envelope {
         let (Some(before), Some(after)) = (self.value_at(from), self.value_at(to)) else { return };
         let inside = |point: &EnvelopePoint| from < point.time && point.time < to;
         let level = before == after && !self.points.iter().any(inside);
-        let curve = self.points[self.points.partition_point(|point| point.time <= to).saturating_sub(1)].curve;
+        let mut curve = self.points[self.points.partition_point(|point| point.time <= to).saturating_sub(1)].curve;
         let points = std::mem::take(&mut self.points);
-        let (left, right): (Vec<_>, Vec<_>) =
-            points.into_iter().filter(|point| point.time < from || point.time >= to).partition(|p| p.time < from);
+        let (mut left, mut right): (Vec<EnvelopePoint>, Vec<EnvelopePoint>) =
+            points.iter().copied().filter(|point| point.time < from || point.time >= to).partition(|p| p.time < from);
+        // Curved segments that are cut become straight pieces.
+        if let Some(first) = curved_around(&points, from) {
+            if let Some(last) = left.last_mut() {
+                last.curve = FadeCurve::Linear;
+            }
+            left.extend(straightened(&points, points[first].time, from));
+        }
+        if let Some(first) = curved_around(&points, to) {
+            curve = FadeCurve::Linear;
+            right.splice(0..0, straightened(&points, to, points[first + 1].time));
+        }
         self.points = left;
         let mut start = from;
         if !level && from > Time::ZERO {
@@ -166,6 +199,33 @@ mod tests {
 
     fn point(secs: i64, value: f32) -> EnvelopePoint {
         EnvelopePoint { time: Time::from_secs(secs), value, curve: FadeCurve::Linear }
+    }
+
+    #[test]
+    fn curves_keep_their_shape_when_they_are_cut() {
+        for curve in [FadeCurve::Smooth, FadeCurve::Fast, FadeCurve::Hold] {
+            let points =
+                [EnvelopePoint { curve, ..point(2, 0.0) }, EnvelopePoint { curve, ..point(10, 1.0) }, point(12, 0.0)];
+            for (from, to) in [(4, 7), (0, 5), (3, 11), (2, 10)] {
+                let (start, end) = (Time::from_secs(from), Time::from_secs(to));
+                let sliced = slice(&points, start, end);
+                for step in 0..=20 {
+                    let time = Time::from_ticks((end - start).ticks() * step / 20);
+                    let (before, after) = (value_at(&points, start + time), value_at(&sliced, time));
+                    assert!((before.unwrap() - after.unwrap()).abs() < 1e-5, "{curve:?} {from}..{to} at {time:?}");
+                }
+            }
+            // Taking a stretch out of it leaves both sides as they were, but
+            // for the curves being followed by short straight lines.
+            let mut envelope = Envelope { kind: EnvelopeKind::Volume, points: points.to_vec() };
+            envelope.remove_range(Time::from_secs(4), Time::from_secs(8));
+            for tenth in 0..80 {
+                let time = Time::from_millis(tenth * 100 + 50);
+                let origin = if tenth < 40 { time } else { time + Time::from_secs(4) };
+                let (before, after) = (value_at(&points, origin).unwrap(), envelope.value_at(time).unwrap());
+                assert!((before - after).abs() < 0.01, "{curve:?} at {time:?}: {before} became {after}");
+            }
+        }
     }
 
     #[test]

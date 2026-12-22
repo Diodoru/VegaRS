@@ -4,11 +4,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::envelope::{self, EnvelopePoint};
 use crate::fade::Fade;
-use crate::fx::VideoFx;
+use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, GroupId, MediaId};
+use crate::keyframe;
 use crate::media::AudioSource;
 use crate::time::Time;
-use crate::transform::{self, Transform2D, TransformKey};
+use crate::transform::{Transform2D, TransformKey};
 use crate::transition::Transition;
 use crate::velocity;
 
@@ -162,6 +163,10 @@ pub struct Event {
     /// Video effects of the event (colour grading, blur).
     #[serde(default)]
     pub fx: VideoFx,
+    /// Effect keyframes, sorted, with times from the event start. When not
+    /// empty they animate the effects instead of `fx`.
+    #[serde(default)]
+    pub fx_keys: Vec<FxKey>,
     /// Keep the pitch of the sound when the event is time-stretched, instead
     /// of letting it rise or fall with the speed.
     #[serde(default = "yes")]
@@ -207,6 +212,7 @@ impl Event {
             reversed: false,
             content: EventContent::Media,
             fx: VideoFx::default(),
+            fx_keys: Vec::new(),
             preserve_pitch: true,
             transform: Transform2D::default(),
             transform_keys: Vec::new(),
@@ -316,6 +322,9 @@ impl Event {
         for key in &mut self.transform_keys {
             key.time -= from;
         }
+        for key in &mut self.fx_keys {
+            key.time -= from;
+        }
         for point in &mut self.velocity {
             point.time -= from;
         }
@@ -329,6 +338,9 @@ impl Event {
         for key in &mut self.transform_keys {
             key.time = key.time.scale(factor);
         }
+        for key in &mut self.fx_keys {
+            key.time = key.time.scale(factor);
+        }
         for point in &mut self.velocity {
             point.time = point.time.scale(factor);
         }
@@ -337,7 +349,13 @@ impl Event {
     /// Pan/crop of the event at timeline position `time`: animated by its
     /// keyframes if it has any, its fixed transform otherwise.
     pub fn transform_at(&self, time: Time) -> Transform2D {
-        transform::transform_at(&self.transform_keys, time - self.start).unwrap_or(self.transform)
+        keyframe::value_at(&self.transform_keys, time - self.start).unwrap_or(self.transform)
+    }
+
+    /// Effects of the event at timeline position `time`: animated by its
+    /// keyframes if it has any, its fixed effects otherwise.
+    pub fn fx_at(&self, time: Time) -> VideoFx {
+        keyframe::value_at(&self.fx_keys, time - self.start).unwrap_or(self.fx)
     }
 
     /// Keep both fades inside the event after a length change.

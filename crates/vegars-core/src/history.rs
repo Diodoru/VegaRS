@@ -15,7 +15,7 @@ use crate::envelope::{EnvelopeKind, EnvelopePoint};
 use crate::error::{EditError, EditResult};
 use crate::event::{EventContent, EventSpec};
 use crate::fade::FadeCurve;
-use crate::fx::VideoFx;
+use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
 use crate::master::MasterBus;
 use crate::media::MediaSource;
@@ -143,6 +143,15 @@ pub enum Edit {
     SetEventFx {
         ids: Vec<EventId>,
         fx: VideoFx,
+    },
+    /// Add an effect keyframe or replace the one at the same time.
+    SetFxKey {
+        id: EventId,
+        key: FxKey,
+    },
+    RemoveFxKey {
+        id: EventId,
+        index: usize,
     },
     /// Pan/crop.
     SetEventTransform {
@@ -352,6 +361,8 @@ impl Edit {
             Edit::InsertGenerated { .. } => "Insert Generated Media",
             Edit::SetEventContent { .. } | Edit::SetTitleLook { .. } => "Generated Media Properties",
             Edit::SetEventFx { .. } => "Event FX",
+            Edit::SetFxKey { .. } => "Event FX Keyframe",
+            Edit::RemoveFxKey { .. } => "Delete Event FX Keyframe",
             Edit::SetEventTransform { .. } => "Pan/Crop",
             Edit::SetTransformKey { .. } => "Pan/Crop Keyframe",
             Edit::RemoveTransformKey { .. } => "Delete Pan/Crop Keyframe",
@@ -440,6 +451,8 @@ impl Edit {
             Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
             Edit::SetTitleLook { ids, look } => ops::set_title_look(project, ids, look)?,
             Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
+            Edit::SetFxKey { id, key } => ops::set_fx_key(project, *id, *key)?,
+            Edit::RemoveFxKey { id, index } => ops::remove_fx_key(project, *id, *index)?,
             Edit::SetEventTransform { ids, transform } => ops::set_event_transform(project, ids, *transform)?,
             Edit::SetTransformKey { id, key } => ops::set_transform_key(project, *id, *key)?,
             Edit::RemoveTransformKey { id, index } => ops::remove_transform_key(project, *id, *index)?,
