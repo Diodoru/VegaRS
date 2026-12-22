@@ -137,6 +137,7 @@ mod tests {
             content: LayerContent::Solid { color: [r, g, b, 1.0] },
             gain: 1.0,
             fx: VideoFx::default(),
+            lut: None,
             transform,
         };
         let turned = Transform2D { scale: [0.5, 0.5], rotation: 30.0, ..Default::default() };

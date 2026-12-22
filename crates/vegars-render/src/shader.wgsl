@@ -24,14 +24,15 @@ struct Params {
     misc: vec4<f32>,
     // blur sigma in steps, track level, blend mode, unused.
     extra: vec4<f32>,
-    // Lift, one over gamma and gain, for red, green and blue.
+    // Lift, one over gamma and gain, for red, green and blue. gain.w is how
+    // much of the LUT applies.
     lift: vec4<f32>,
     gamma: vec4<f32>,
     gain: vec4<f32>,
     // Chroma key: chroma of the colour, tolerance, softness.
     key: vec4<f32>,
-    // Whether there is a chroma key, its spill removal, unused, aspect ratio of
-    // the picture the mask is on.
+    // Whether there is a chroma key, its spill removal, steps of the LUT (0
+    // without one), aspect ratio of the picture the mask is on.
     key_more: vec4<f32>,
     // Mask: centre, half size in units of the height of the picture.
     mask: vec4<f32>,
@@ -45,6 +46,7 @@ struct Params {
 @group(0) @binding(2) var tex0: texture_2d<f32>;
 @group(0) @binding(3) var tex1: texture_2d<f32>;
 @group(0) @binding(4) var tex2: texture_2d<f32>;
+@group(0) @binding(5) var lut: texture_3d<f32>;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -96,7 +98,14 @@ fn grade(rgb: vec3<f32>) -> vec3<f32> {
     let contrasted = (wheeled - vec3<f32>(0.5)) * (1.0 + params.grade.y) + vec3<f32>(0.5);
     let luma = dot(contrasted, vec3<f32>(0.2126, 0.7152, 0.0722));
     let saturated = vec3<f32>(luma) + (contrasted - vec3<f32>(luma)) * params.grade.z;
-    return clamp(saturated, vec3<f32>(0.0), vec3<f32>(1.0));
+    let graded = clamp(saturated, vec3<f32>(0.0), vec3<f32>(1.0));
+    let steps = params.key_more.z;
+    if (steps < 1.5) {
+        return graded;
+    }
+    // The first and last steps are at the centre of their texels.
+    let looked_up = textureSampleLevel(lut, samp, (graded * (steps - 1.0) + 0.5) / steps, 0.0).rgb;
+    return mix(graded, looked_up, params.gain.w);
 }
 
 // The colour without the light of the background, and its opacity: same maths
