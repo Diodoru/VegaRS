@@ -13,38 +13,55 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use crate::decode::decode_audio;
+use crate::decode::decode_audio_streams;
 use crate::pcm::{PcmStore, PcmWriter, PCM_RATE};
 use crate::peaks::Peaks;
 use crate::probe::{probe, MediaInfo};
+
+/// The sound of one audio stream of a file.
+pub struct AudioAsset {
+    /// Index of the stream in the file.
+    pub stream: usize,
+    /// Decoded audio, filled progressively.
+    pub pcm: Arc<PcmStore>,
+    /// Waveform peaks, filled progressively along with `pcm`.
+    pub peaks: Arc<RwLock<Peaks>>,
+}
 
 /// A media file known to the library.
 pub struct MediaAsset {
     pub path: PathBuf,
     pub info: MediaInfo,
-    /// Decoded audio, filled progressively. `None` for files without audio.
-    pub pcm: Option<Arc<PcmStore>>,
-    /// Waveform peaks, filled progressively along with `pcm`.
-    pub peaks: Option<Arc<RwLock<Peaks>>>,
+    /// One entry per audio stream, in file order; empty without audio.
+    pub audio: Vec<AudioAsset>,
 }
 
 impl MediaAsset {
+    /// The sound of an audio stream: the one at index `stream` in the file,
+    /// or the main one for `None`.
+    pub fn audio_stream(&self, stream: Option<usize>) -> Option<&AudioAsset> {
+        let wanted = stream.or(self.info.main_audio)?;
+        self.audio.iter().find(|audio| audio.stream == wanted)
+    }
+
     /// Fraction of the audio decoded so far, `1.0` when done or without audio.
     pub fn audio_progress(&self) -> f32 {
-        let Some(pcm) = &self.pcm else { return 1.0 };
-        if pcm.is_complete() {
+        if self.is_ready() {
             return 1.0;
         }
         let expected = self.info.duration.as_secs_f64() * f64::from(PCM_RATE);
         if expected <= 0.0 {
             return 0.0;
         }
-        (pcm.frames() as f64 / expected).clamp(0.0, 0.99) as f32
+        // The streams are decoded together: the most advanced one tells how
+        // far into the file the decoder is.
+        let decoded = self.audio.iter().map(|audio| audio.pcm.frames()).max().unwrap_or(0);
+        (decoded as f64 / expected).clamp(0.0, 0.99) as f32
     }
 
     /// Whether everything that will be decoded has been.
     pub fn is_ready(&self) -> bool {
-        self.pcm.as_ref().is_none_or(|pcm| pcm.is_complete())
+        self.audio.iter().all(|audio| audio.pcm.is_complete())
     }
 }
 
@@ -169,29 +186,35 @@ fn import_file(shared: &Shared, path: &Path) {
             return;
         }
     };
-    let pcm = info.audio.map(|_| Arc::new(PcmStore::new()));
-    let peaks = info.audio.map(|_| Arc::new(RwLock::new(Peaks::new())));
-    let asset = Arc::new(MediaAsset { path: path.to_owned(), info, pcm: pcm.clone(), peaks: peaks.clone() });
+    let new_audio = |stream: usize| AudioAsset { stream, pcm: Arc::default(), peaks: Arc::default() };
+    let audio = info.audio.iter().map(|stream| new_audio(stream.index)).collect();
+    let asset = Arc::new(MediaAsset { path: path.to_owned(), info, audio });
     lock(&shared.assets).insert(path.to_owned(), Arc::clone(&asset));
-    shared.send(LibraryEvent::Probed(asset));
+    shared.send(LibraryEvent::Probed(Arc::clone(&asset)));
+    if asset.audio.is_empty() {
+        return;
+    }
 
-    let (Some(pcm), Some(peaks)) = (pcm, peaks) else { return };
-    let write_peaks = |update: &mut dyn FnMut(&mut Peaks)| {
-        update(&mut peaks.write().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    let write_peaks = |audio: &AudioAsset, update: &dyn Fn(&mut Peaks)| {
+        update(&mut audio.peaks.write().unwrap_or_else(|poisoned| poisoned.into_inner()));
     };
-    let mut writer = PcmWriter::new(&pcm);
-    let result = decode_audio(path, |samples| {
-        let before = pcm.frames();
-        writer.push(samples);
-        write_peaks(&mut |peaks| peaks.push(samples));
-        if pcm.frames() != before {
+    let streams: Vec<usize> = asset.audio.iter().map(|audio| audio.stream).collect();
+    let mut writers: Vec<PcmWriter> = asset.audio.iter().map(|audio| PcmWriter::new(&audio.pcm)).collect();
+    let result = decode_audio_streams(path, &streams, |position, samples| {
+        let audio = &asset.audio[position];
+        let before = audio.pcm.frames();
+        writers[position].push(samples);
+        write_peaks(audio, &|peaks| peaks.push(samples));
+        if audio.pcm.frames() != before {
             // A new chunk is readable: let the waveform grow on screen.
             shared.wake();
         }
         true
     });
-    writer.finish();
-    write_peaks(&mut |peaks| peaks.finish());
+    for (audio, writer) in asset.audio.iter().zip(writers) {
+        writer.finish();
+        write_peaks(audio, &Peaks::finish);
+    }
     match result {
         Ok(()) => shared.send(LibraryEvent::AudioReady(path.to_owned())),
         Err(error) => shared.send(LibraryEvent::Failed { path: path.to_owned(), error: error.to_string() }),
@@ -229,13 +252,40 @@ mod tests {
 
         assert!(asset.is_ready());
         assert_eq!(asset.audio_progress(), 1.0);
-        assert_eq!(asset.pcm.as_ref().unwrap().frames(), u64::from(PCM_RATE));
-        let peaks = asset.peaks.as_ref().unwrap().read().unwrap();
+        let sound = asset.audio_stream(None).unwrap();
+        assert_eq!(sound.pcm.frames(), u64::from(PCM_RATE));
+        let peaks = sound.peaks.read().unwrap();
         assert_eq!(peaks.frames(), u64::from(PCM_RATE));
         let (min, max) = peaks.range(0.0, f64::from(PCM_RATE)).unwrap();
         assert!((max - 0.5).abs() < 0.01 && (min + 0.5).abs() < 0.01);
         assert!(wakes.load(Ordering::Relaxed) >= 2);
         assert!(library.get(&path).is_some());
+    }
+
+    #[test]
+    fn every_audio_stream_gets_its_own_sound_and_waveform() {
+        let Some(path) = testutil::make_multitrack_video("library.mkv") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let library = MediaLibrary::new();
+        library.import(&path);
+        let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(asset.audio.iter().map(|audio| audio.stream).collect::<Vec<_>>(), [1, 2, 3]);
+        assert!(asset.is_ready());
+        for audio in &asset.audio {
+            let frames = audio.pcm.frames();
+            assert!((frames as i64 - 2 * i64::from(PCM_RATE)).abs() < 4800, "stream {}: {frames} frames", audio.stream);
+            assert_eq!(audio.peaks.read().unwrap().frames(), frames);
+        }
+        // Three different sounds, and `None` stands for the main one.
+        let first = |stream| asset.audio_stream(stream).unwrap().pcm.snapshot().read(20_000, 20_400);
+        assert!(first(Some(1)) != first(Some(2)) && first(Some(2)) != first(Some(3)));
+        assert_eq!(first(None), first(asset.info.main_audio));
+        assert!(asset.audio_stream(Some(0)).is_none() && asset.audio_stream(Some(7)).is_none());
     }
 
     #[test]

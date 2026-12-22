@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use vegars_core::{FrameRate, MediaId, Project, Time};
+use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
 use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
 use vegars_media::{ExportSettings, Mp4Encoder, PcmStore, VideoFrame, VideoReader, EXPORT_AUDIO_RATE};
 
@@ -59,7 +59,7 @@ pub struct ExportRequest {
     pub range: (Time, Time),
     pub project: Project,
     /// Decoded audio of the media of the project.
-    pub audio: HashMap<MediaId, Arc<PcmStore>>,
+    pub audio: HashMap<AudioSource, Arc<PcmStore>>,
 }
 
 impl ExportRequest {
@@ -163,7 +163,7 @@ fn render_to_file(
     let mut compositor = Compositor::new(device, queue);
     compositor.resize(settings.width, settings.height);
     let mut frames = BlockingFrames { project: &request.project, readers: HashMap::new() };
-    let sources: Sources = request.audio.iter().map(|(media, store)| (*media, store.snapshot())).collect();
+    let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
     let mut stretched = StretchCache::default();
     stretched.prepare(&request.project, &sources, true);
@@ -301,7 +301,7 @@ mod tests {
             settings: PRESETS[4].settings(&project),
             range: (Time::ZERO, secs(2.0)),
             project,
-            audio: HashMap::from([(media, store)]),
+            audio: HashMap::from([(AudioSource::main(media), store)]),
         }
     }
 
