@@ -5,13 +5,11 @@
 //! - [`compositor`]: the `wgpu` passes that draw a scene — YUV conversion,
 //!   colour grading, blur, pan/crop, crossfades, track opacity, adjustment
 //!   events;
-//! - [`loudness`]: exports brought to a given loudness;
 //! - [`text`]: titles rasterised into pictures.
 
 pub mod compositor;
 pub mod export;
 pub mod fonts;
-pub mod loudness;
 pub mod scene;
 pub mod text;
 
