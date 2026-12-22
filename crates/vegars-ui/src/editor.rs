@@ -754,6 +754,7 @@ fn label_fr(label: &str) -> &str {
         "Rename Track" => "Renommer la piste",
         "Track Color" => "Couleur de la piste",
         "Track Pan" => "Panoramique de la piste",
+        "Relink Media" => "Relocaliser un média",
         "Project Properties" => "Propriétés du projet",
         "Reverse" => "Inverser",
         "Reset Rate" => "Vitesse 1.0x",
@@ -797,6 +798,7 @@ fn label_fr(label: &str) -> &str {
 /// French description of an edit error for the status bar.
 fn describe(error: &EditError) -> String {
     match error {
+        EditError::MediaKindMismatch => "ce fichier n'a ni l'image ni le son du média à remplacer".to_owned(),
         EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
@@ -806,6 +808,7 @@ fn describe(error: &EditError) -> String {
         EditError::TrackOutOfRange => "pas de piste à cet endroit".to_owned(),
         EditError::TrackKindMismatch => "piste de type différent".to_owned(),
         EditError::EventNotFound(_)
+        | EditError::MediaNotFound(_)
         | EditError::TrackNotFound(_)
         | EditError::MarkerNotFound(_)
         | EditError::RegionNotFound(_) => "élément introuvable".to_owned(),
