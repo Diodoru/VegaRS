@@ -29,6 +29,8 @@ pub const LOOP: Color32 = Color32::from_rgb(0x45, 0xD0, 0x8C);
 pub const ADJUSTMENT: Color32 = Color32::from_rgb(0x8E, 0x6B, 0xC2);
 /// Level envelope line and keyframes.
 pub const ENVELOPE: Color32 = Color32::from_rgb(0x8F, 0xD3, 0xFF);
+/// Velocity envelope of the video events.
+pub const VELOCITY: Color32 = Color32::from_rgb(0x7C, 0xE3, 0x8B);
 /// Envelopes of whole tracks: volume or opacity, and pan.
 pub const TRACK_ENVELOPE: Color32 = Color32::from_rgb(0xFF, 0x9F, 0x5A);
 pub const PAN_ENVELOPE: Color32 = Color32::from_rgb(0xD7, 0x8C, 0xFF);

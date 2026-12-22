@@ -1,0 +1,258 @@
+//! Edits of the velocity envelopes of video events.
+
+use crate::envelope::{self, EnvelopePoint};
+use crate::error::{EditError, EditResult};
+use crate::event::{Event, EventContent};
+use crate::ids::EventId;
+use crate::project::Project;
+use crate::time::Time;
+use crate::track::TrackKind;
+use crate::velocity::{MAX_VELOCITY, MIN_VELOCITY};
+
+/// Whether an event on a track of `kind` can have a velocity envelope.
+pub fn takes_velocity(kind: TrackKind, event: &Event) -> bool {
+    kind == TrackKind::Video && event.content == EventContent::Media
+}
+
+/// Change the events of `ids` that can have a velocity envelope. The sounds
+/// grouped with them go on at their own speed.
+fn for_each_picture(project: &mut Project, ids: &[EventId], change: impl Fn(&mut Event)) -> EditResult<()> {
+    let mut pictures = Vec::new();
+    for id in ids {
+        let (track, event) = project.find_event(*id).ok_or(EditError::EventNotFound(*id))?;
+        if takes_velocity(track.kind, event) {
+            pictures.push(*id);
+        }
+    }
+    if pictures.is_empty() {
+        return Err(EditError::NothingToDo("no video event selected"));
+    }
+    for id in pictures {
+        change(project.event_mut(id)?);
+    }
+    Ok(())
+}
+
+/// Give events a velocity envelope: flat, at their current speed. Those that
+/// already have one keep it.
+pub fn add_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    for_each_picture(project, ids, |event| {
+        if event.velocity.is_empty() {
+            event.velocity.push(EnvelopePoint { time: Time::ZERO, value: 1.0, curve: Default::default() });
+        }
+    })
+}
+
+pub fn clear_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    for_each_picture(project, ids, |event| event.velocity.clear())
+}
+
+/// The event `id`, which must have a velocity envelope.
+fn animated(project: &mut Project, id: EventId) -> EditResult<&mut Event> {
+    let event = project.event_mut(id)?;
+    if event.velocity.is_empty() {
+        return Err(EditError::NothingToDo("the event has no velocity envelope"));
+    }
+    Ok(event)
+}
+
+/// Add a point (`index` is `None`) or move the one at `index`. Its time is
+/// relative to the start of the event and kept inside of it.
+pub fn set_velocity_point(
+    project: &mut Project,
+    id: EventId,
+    index: Option<usize>,
+    point: EnvelopePoint,
+) -> EditResult<()> {
+    let event = animated(project, id)?;
+    if let Some(index) = index {
+        if index >= event.velocity.len() {
+            return Err(EditError::NothingToDo("no such keyframe"));
+        }
+        event.velocity.remove(index);
+    }
+    let time = point.time.clamp(Time::ZERO, event.length);
+    let value = point.value.clamp(MIN_VELOCITY, MAX_VELOCITY);
+    envelope::insert_point(&mut event.velocity, EnvelopePoint { time, value, ..point });
+    Ok(())
+}
+
+/// Remove a point; the envelope goes away with its last one.
+pub fn remove_velocity_point(project: &mut Project, id: EventId, index: usize) -> EditResult<()> {
+    let event = animated(project, id)?;
+    if index >= event.velocity.len() {
+        return Err(EditError::NothingToDo("no such keyframe"));
+    }
+    event.velocity.remove(index);
+    Ok(())
+}
+
+/// Speed up or slow down a whole envelope.
+pub fn offset_velocity(project: &mut Project, id: EventId, delta: f32) -> EditResult<()> {
+    for point in &mut animated(project, id)?.velocity {
+        point.value = (point.value + delta).clamp(MIN_VELOCITY, MAX_VELOCITY);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fade::FadeCurve;
+    use crate::ops::{
+        reverse_events, slip_events, split_event, stretch_event_end, stretch_event_start, trim_event_end,
+        trim_event_start,
+    };
+    use crate::project::testutil::*;
+
+    fn point(time: f64, value: f32) -> EnvelopePoint {
+        EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear }
+    }
+
+    /// An event from 10 s to 20 s, 30 s into its source: normal speed for two
+    /// seconds, slowing down to a freeze at 4 s, backwards from 6 s to 8 s,
+    /// then three times faster.
+    fn fixture(reversed: bool) -> (Project, EventId) {
+        let (mut project, track) = project_with_track();
+        let media = project.add_media("C:/footage/take.mp4", secs(100.0), None, None);
+        let id = add(&mut project, track, 10.0, 10.0);
+        let event = project.event_mut(id).unwrap();
+        (event.media, event.source_offset, event.rate) = (Some(media), secs(30.0), 2.0);
+        add_velocity(&mut project, &[id]).unwrap();
+        let points = [point(2.0, 1.0), point(4.0, 0.0), point(5.0, 0.0), point(6.0, -1.0), point(8.0, -1.0)];
+        for new in points.into_iter().chain([EnvelopePoint { curve: FadeCurve::Smooth, ..point(8.5, 3.0) }]) {
+            set_velocity_point(&mut project, id, None, new).unwrap();
+        }
+        if reversed {
+            reverse_events(&mut project, &[id]).unwrap();
+        }
+        (project, id)
+    }
+
+    fn source_at(project: &Project, id: EventId, time: f64) -> f64 {
+        project.event(id).unwrap().source_time_at(secs(time)).as_secs_f64()
+    }
+
+    /// Every tenth of a second of the timeline from `from` to `to`.
+    fn instants(from: f64, to: f64) -> impl Iterator<Item = f64> {
+        (0..((to - from) * 10.0).round() as i32).map(move |step| from + f64::from(step) / 10.0)
+    }
+
+    #[test]
+    fn the_source_follows_the_velocity() {
+        let (project, id) = fixture(false);
+        // At twice the normal rate: 2 s, then 1 s while slowing down.
+        for (time, expected) in [(10.0, 30.0), (12.0, 34.0), (14.0, 36.0), (15.0, 36.0), (16.0, 35.0), (18.0, 31.0)] {
+            let source = source_at(&project, id, time);
+            assert!((source - expected).abs() < 1e-6, "at {time}: {source}");
+        }
+        let event = project.event(id).unwrap();
+        assert!(!event.is_backwards_at(secs(11.0)) && event.is_backwards_at(secs(17.0)));
+        assert_eq!(event.velocity_at(secs(14.5)), 0.0);
+    }
+
+    #[test]
+    fn a_flat_envelope_changes_nothing() {
+        for reversed in [false, true] {
+            let (mut project, id) = fixture(reversed);
+            clear_velocity(&mut project, &[id]).unwrap();
+            let before: Vec<f64> = instants(10.0, 20.0).map(|time| source_at(&project, id, time)).collect();
+            add_velocity(&mut project, &[id]).unwrap();
+            let after: Vec<f64> = instants(10.0, 20.0).map(|time| source_at(&project, id, time)).collect();
+            assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-6));
+        }
+    }
+
+    #[test]
+    fn trimming_and_splitting_never_change_what_is_shown_when() {
+        for reversed in [false, true] {
+            let (before, id) = fixture(reversed);
+            let same = |after: &Project, part: EventId, from: f64, to: f64| {
+                for time in instants(from, to) {
+                    let (expected, actual) = (source_at(&before, id, time), source_at(after, part, time));
+                    assert!(
+                        (expected - actual).abs() < 1e-6,
+                        "at {time}, reversed {reversed}: {actual}, not {expected}"
+                    );
+                }
+            };
+            let mut trimmed = before.clone();
+            trim_event_start(&mut trimmed, id, secs(13.3)).unwrap();
+            same(&trimmed, id, 13.3, 20.0);
+            trim_event_end(&mut trimmed, id, secs(16.7)).unwrap();
+            same(&trimmed, id, 13.3, 16.7);
+            // Both edges back where they were: nothing was lost.
+            trim_event_start(&mut trimmed, id, secs(10.0)).unwrap();
+            trim_event_end(&mut trimmed, id, secs(20.0)).unwrap();
+            same(&trimmed, id, 10.0, 20.0);
+
+            let mut split = before.clone();
+            let right = split_event(&mut split, id, secs(16.4)).unwrap();
+            same(&split, id, 10.0, 16.4);
+            same(&split, right, 16.4, 20.0);
+        }
+    }
+
+    #[test]
+    fn stretching_shows_the_same_over_another_length() {
+        for reversed in [false, true] {
+            let (before, id) = fixture(reversed);
+            let mut longer = before.clone();
+            stretch_event_end(&mut longer, id, secs(26.0)).unwrap();
+            let mut earlier = before.clone();
+            stretch_event_start(&mut earlier, id, secs(5.0)).unwrap();
+            for step in 0..20 {
+                let part = f64::from(step) / 20.0;
+                let expected = source_at(&before, id, 10.0 + 10.0 * part);
+                assert!((source_at(&longer, id, 10.0 + 16.0 * part) - expected).abs() < 1e-6);
+                assert!((source_at(&earlier, id, 5.0 + 15.0 * part) - expected).abs() < 1e-6);
+            }
+        }
+    }
+
+    #[test]
+    fn slipping_stops_at_the_furthest_the_event_goes() {
+        let (mut project, id) = fixture(false);
+        slip_events(&mut project, &[id], secs(-500.0)).unwrap();
+        let furthest = instants(10.0, 20.0).map(|time| source_at(&project, id, time)).fold(0.0, f64::max);
+        assert!((99.0..=100.0).contains(&furthest), "{furthest}");
+        // Before the start of the media there is only its first frame.
+        slip_events(&mut project, &[id], secs(500.0)).unwrap();
+        set_velocity_point(&mut project, id, Some(0), point(0.0, -1.0)).unwrap();
+        assert_eq!(source_at(&project, id, 10.5), 0.0);
+    }
+
+    #[test]
+    fn points_stay_in_the_event_and_in_range() {
+        let (mut project, id) = fixture(false);
+        set_velocity_point(&mut project, id, Some(1), point(99.0, 9.0)).unwrap();
+        let last = *project.event(id).unwrap().velocity.last().unwrap();
+        assert_eq!((last.time, last.value), (secs(10.0), MAX_VELOCITY));
+        offset_velocity(&mut project, id, -10.0).unwrap();
+        assert!(project.event(id).unwrap().velocity.iter().all(|point| point.value == MIN_VELOCITY));
+        while !project.event(id).unwrap().velocity.is_empty() {
+            remove_velocity_point(&mut project, id, 0).unwrap();
+        }
+        assert!(offset_velocity(&mut project, id, 1.0).is_err());
+        assert!(set_velocity_point(&mut project, id, None, point(1.0, 1.0)).is_err());
+    }
+
+    #[test]
+    fn sounds_and_titles_keep_their_speed() {
+        let (mut project, _) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "A");
+        let sound = add(&mut project, audio, 0.0, 5.0);
+        assert!(add_velocity(&mut project, &[sound]).is_err());
+        let video = project.tracks[0].id;
+        let title = crate::ops::insert_generated(
+            &mut project,
+            video,
+            "titre",
+            secs(20.0),
+            secs(5.0),
+            EventContent::default_text(),
+        )
+        .unwrap();
+        assert!(add_velocity(&mut project, &[title]).is_err());
+    }
+}

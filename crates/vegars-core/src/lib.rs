@@ -23,6 +23,7 @@ pub mod time;
 pub mod track;
 pub mod transform;
 pub mod transition;
+pub mod velocity;
 
 pub use audio_fx::{AudioFx, Compressor, Ducking, EqBand, Equalizer, Gate};
 pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};

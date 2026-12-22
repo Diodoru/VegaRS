@@ -216,7 +216,7 @@ pub struct AttributeSet {
     pub pan_crop: bool,
     /// Flat level and level envelope: opacity or volume.
     pub level: bool,
-    /// Playback rate, and whether the pitch is kept.
+    /// Playback rate, velocity envelope, and whether the pitch is kept.
     pub speed: bool,
 }
 
@@ -284,6 +284,12 @@ fn with_attributes(event: &Event, model: &Event, kind: TrackKind, attributes: At
     if attributes.speed && !event.content.is_generated() && !model.content.is_generated() {
         updated.rate = model.rate;
         updated.preserve_pitch = model.preserve_pitch;
+        if is_video {
+            updated.velocity = model.velocity.clone();
+            for point in &mut updated.velocity {
+                point.time = point.time.scale(stretch);
+            }
+        }
     }
     updated
 }

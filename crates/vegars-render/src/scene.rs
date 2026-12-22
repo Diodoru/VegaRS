@@ -16,7 +16,7 @@ pub enum LayerContent {
     Media {
         media: MediaId,
         source: Time,
-        /// The event plays its media backwards.
+        /// The media goes backwards at that moment.
         reversed: bool,
     },
     /// A flat RGBA colour (straight alpha, `0..=1`).
@@ -144,7 +144,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
                 project.media(media)?.video?;
-                LayerContent::Media { media, source: event.source_time_at(time), reversed: event.reversed }
+                LayerContent::Media { media, source: event.source_time_at(time), reversed: event.is_backwards_at(time) }
             }
             None => {
                 let [r, g, b] = placeholder_rgb(content_seed(event));
@@ -257,6 +257,28 @@ mod tests {
         let (mut project, upper, _) = two_tracks();
         add(&mut project, upper, "late", 5.0, 5.0);
         assert_eq!(build_scene(&project, secs(1.0)), Scene::default());
+    }
+
+    #[test]
+    fn the_velocity_of_an_event_freezes_and_reverses_its_media() {
+        let (mut project, upper, _) = two_tracks();
+        let video = VideoStreamInfo { width: 640, height: 360, frame_rate: FrameRate::FPS_25 };
+        let clip = project.add_media("clip.mp4", secs(60.0), Some(video), None);
+        let id = add(&mut project, upper, "clip", 0.0, 10.0);
+        (project.event_mut(id).unwrap().media, project.event_mut(id).unwrap().source_offset) = (Some(clip), secs(20.0));
+        ops::velocity::add_velocity(&mut project, &[id]).unwrap();
+        for (time, value) in [(2.0, 1.0), (3.0, 0.0), (5.0, 0.0), (6.0, -1.0)] {
+            let point = vegars_core::EnvelopePoint { time: secs(time), value, curve: Default::default() };
+            ops::velocity::set_velocity_point(&mut project, id, None, point).unwrap();
+        }
+        for (time, expected, backwards) in
+            [(1.0, 21.0, false), (3.0, 22.5, false), (4.9, 22.5, false), (8.0, 20.0, true)]
+        {
+            let scene = build_scene(&project, secs(time));
+            let LayerContent::Media { source, reversed, .. } = scene.tracks[0].layers[0].content else { panic!() };
+            assert!((source.as_secs_f64() - expected).abs() < 1e-6, "at {time}: {source:?}");
+            assert_eq!(reversed, backwards, "at {time}");
+        }
     }
 
     #[test]
