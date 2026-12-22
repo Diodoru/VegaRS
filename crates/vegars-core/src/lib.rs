@@ -4,6 +4,7 @@
 //! the editing operations and their undo history, so everything here is unit
 //! testable and shared as-is by the UI, media and render crates.
 
+pub mod audio_fx;
 pub mod crossfade;
 pub mod envelope;
 pub mod error;
@@ -22,6 +23,7 @@ pub mod time;
 pub mod track;
 pub mod transform;
 
+pub use audio_fx::{AudioFx, Compressor, Ducking, EqBand, Equalizer, Gate};
 pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};
 pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
 pub use error::{EditError, EditResult};

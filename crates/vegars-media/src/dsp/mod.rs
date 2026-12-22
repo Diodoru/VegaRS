@@ -3,7 +3,10 @@
 //! Processors work on interleaved stereo and keep a state from one call to
 //! the next: what comes out does not depend on how the sound is cut in blocks.
 
+pub mod biquad;
 pub mod limiter;
+pub mod loudness;
+pub mod track_fx;
 pub mod true_peak;
 
 /// Decibels to a linear level.
