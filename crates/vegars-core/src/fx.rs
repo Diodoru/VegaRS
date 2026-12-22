@@ -7,6 +7,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::keyframe::{Interpolation, Keyframe};
+use crate::keying::ChromaKey;
+use crate::mask::Mask;
 use crate::time::Time;
 
 /// Settings missing from a project file, because they did not exist when it
@@ -26,11 +28,62 @@ pub struct VideoFx {
     pub tint: f32,
     /// Gaussian blur radius, in pixels at project resolution.
     pub blur: f32,
+    /// Balance of the dark, middle and light tones.
+    pub wheels: Wheels,
+    /// Has no effect on adjustment events, which have nothing behind them.
+    pub key: ChromaKey,
+    pub mask: Mask,
+}
+
+/// Red, green and blue added to the dark tones (`lift`), bent in the middle ones
+/// (`gamma`) and multiplied in the light ones (`gain`).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wheels {
+    pub lift: [f32; 3],
+    pub gamma: [f32; 3],
+    pub gain: [f32; 3],
+}
+
+impl Default for Wheels {
+    fn default() -> Self {
+        Self { lift: [0.0; 3], gamma: [1.0; 3], gain: [1.0; 3] }
+    }
+}
+
+impl Wheels {
+    pub const LIFT_RANGE: (f32, f32) = (-0.5, 0.5);
+    pub const GAMMA_RANGE: (f32, f32) = (0.2, 4.0);
+    pub const GAIN_RANGE: (f32, f32) = (0.0, 4.0);
+
+    fn clamped(self) -> Self {
+        let clamp = |values: [f32; 3], range: (f32, f32)| values.map(|value| value.clamp(range.0, range.1));
+        Self {
+            lift: clamp(self.lift, Self::LIFT_RANGE),
+            gamma: clamp(self.gamma, Self::GAMMA_RANGE),
+            gain: clamp(self.gain, Self::GAIN_RANGE),
+        }
+    }
+
+    fn apply(&self, value: f32, channel: usize) -> f32 {
+        let lifted = value + self.lift[channel] * (1.0 - value);
+        (lifted * self.gain[channel]).max(0.0).powf(1.0 / self.gamma[channel])
+    }
 }
 
 impl Default for VideoFx {
     fn default() -> Self {
-        Self { exposure: 0.0, contrast: 0.0, saturation: 1.0, temperature: 0.0, tint: 0.0, blur: 0.0 }
+        Self {
+            exposure: 0.0,
+            contrast: 0.0,
+            saturation: 1.0,
+            temperature: 0.0,
+            tint: 0.0,
+            blur: 0.0,
+            wheels: Wheels::default(),
+            key: ChromaKey::default(),
+            mask: Mask::default(),
+        }
     }
 }
 
@@ -59,12 +112,17 @@ impl VideoFx {
             temperature: clamp(self.temperature, Self::TEMPERATURE_RANGE),
             tint: clamp(self.tint, Self::TINT_RANGE),
             blur: clamp(self.blur, Self::BLUR_RANGE),
+            wheels: self.wheels.clamped(),
+            key: self.key.clamped(),
+            mask: self.mask.clamped(),
         }
     }
 
-    /// The effects `t` of the way from `self` to `other`.
+    /// The effects `t` of the way from `self` to `other`. What is on or off
+    /// changes at the end.
     pub fn lerp(&self, other: &VideoFx, t: f32) -> VideoFx {
         let mix = |a: f32, b: f32| a + (b - a) * t;
+        let mix3 = |a: [f32; 3], b: [f32; 3]| [0, 1, 2].map(|channel| mix(a[channel], b[channel]));
         // A motion that overshoots must not leave the ranges.
         VideoFx {
             exposure: mix(self.exposure, other.exposure),
@@ -73,13 +131,26 @@ impl VideoFx {
             temperature: mix(self.temperature, other.temperature),
             tint: mix(self.tint, other.tint),
             blur: mix(self.blur, other.blur),
+            wheels: Wheels {
+                lift: mix3(self.wheels.lift, other.wheels.lift),
+                gamma: mix3(self.wheels.gamma, other.wheels.gamma),
+                gain: mix3(self.wheels.gain, other.wheels.gain),
+            },
+            key: ChromaKey {
+                enabled: self.key.enabled,
+                color: mix3(self.key.color, other.key.color),
+                tolerance: mix(self.key.tolerance, other.key.tolerance),
+                softness: mix(self.key.softness, other.key.softness),
+                spill: mix(self.key.spill, other.key.spill),
+            },
+            mask: self.mask.lerp(&other.mask, t),
         }
         .clamped()
     }
 
     /// Apply the colour grade to an RGB value in `0..=1`. Order: exposure,
-    /// white balance, contrast, saturation. Blur is spatial and has no
-    /// effect on a single colour.
+    /// white balance, wheels, contrast, saturation. Blur and masks are spatial
+    /// and have no effect on a single colour.
     pub fn grade(&self, rgb: [f32; 3]) -> [f32; 3] {
         let gain = 2.0_f32.powf(self.exposure);
         let balance = [
@@ -89,8 +160,8 @@ impl VideoFx {
         ];
         let mut out = [0.0; 3];
         for channel in 0..3 {
-            let exposed = rgb[channel] * gain * balance[channel];
-            out[channel] = (exposed - 0.5) * (1.0 + self.contrast) + 0.5;
+            let balanced = self.wheels.apply(rgb[channel] * gain * balance[channel], channel);
+            out[channel] = (balanced - 0.5) * (1.0 + self.contrast) + 0.5;
         }
         let luma = 0.2126 * out[0] + 0.7152 * out[1] + 0.0722 * out[2];
         out.map(|value| (luma + (value - luma) * self.saturation).clamp(0.0, 1.0))
@@ -136,6 +207,22 @@ mod tests {
     }
 
     #[test]
+    fn wheels_act_on_the_tones_they_are_for() {
+        let grade = |wheels, value| VideoFx { wheels, ..Default::default() }.grade([value; 3])[0];
+        let lift = Wheels { lift: [0.2; 3], ..Default::default() };
+        assert!((grade(lift, 0.0) - 0.2).abs() < 1e-6 && (grade(lift, 1.0) - 1.0).abs() < 1e-6);
+        let gain = Wheels { gain: [0.5; 3], ..Default::default() };
+        assert_eq!((grade(gain, 0.0), grade(gain, 1.0)), (0.0, 0.5));
+        let gamma = Wheels { gamma: [2.0; 3], ..Default::default() };
+        assert_eq!((grade(gamma, 0.0), grade(gamma, 1.0)), (0.0, 1.0));
+        assert!((grade(gamma, 0.25) - 0.5).abs() < 1e-6);
+        // Each channel is on its own.
+        let warm = VideoFx { wheels: Wheels { gain: [1.0, 0.8, 0.5], ..Default::default() }, ..Default::default() };
+        let [r, g, b] = warm.grade([0.8; 3]);
+        assert!((r - 0.8).abs() < 1e-6 && (g - 0.64).abs() < 1e-6 && (b - 0.4).abs() < 1e-6);
+    }
+
+    #[test]
     fn settings_unknown_to_an_older_version_are_neutral() {
         let old: VideoFx = serde_json::from_str(r#"{ "exposure": 1.5, "contrast": 0.2 }"#).unwrap();
         assert_eq!(old, VideoFx { exposure: 1.5, contrast: 0.2, ..Default::default() });
@@ -175,9 +262,24 @@ mod tests {
 
     #[test]
     fn clamping_keeps_parameters_in_range() {
-        let wild = VideoFx { exposure: 9.0, contrast: -4.0, saturation: 5.0, temperature: 2.0, tint: -2.0, blur: -1.0 };
-        let expected =
-            VideoFx { exposure: 3.0, contrast: -1.0, saturation: 2.0, temperature: 1.0, tint: -1.0, blur: 0.0 };
+        let wild = VideoFx {
+            exposure: 9.0,
+            contrast: -4.0,
+            saturation: 5.0,
+            temperature: 2.0,
+            tint: -2.0,
+            blur: -1.0,
+            ..Default::default()
+        };
+        let expected = VideoFx {
+            exposure: 3.0,
+            contrast: -1.0,
+            saturation: 2.0,
+            temperature: 1.0,
+            tint: -1.0,
+            blur: 0.0,
+            ..Default::default()
+        };
         assert_eq!(wild.clamped(), expected);
     }
 }
