@@ -265,9 +265,9 @@ mod tests {
         add(&mut project, upper, "a", 0.0, 10.0);
         let b = add(&mut project, upper, "b", 8.0, 10.0);
         let push = Transition { kind: vegars_core::TransitionKind::Push, direction: Default::default() };
-        ops::set_transition(&mut project, &[b], Some(push)).unwrap();
+        ops::transition::set_transition(&mut project, &[b], Some(push)).unwrap();
         ops::set_event_gain(&mut project, &[b], 0.5).unwrap();
-        ops::set_track_blend(&mut project, upper, BlendMode::Screen).unwrap();
+        ops::transition::set_track_blend(&mut project, upper, BlendMode::Screen).unwrap();
 
         let scene = build_scene(&project, secs(8.5));
         let track = &scene.tracks[0];

@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::EventId;
+
 /// How the picture of an event takes the place of the previous one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TransitionKind {
@@ -71,6 +73,19 @@ pub struct Transition {
     pub kind: TransitionKind,
     #[serde(default)]
     pub direction: Direction,
+}
+
+/// Two events in the middle of a transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveTransition {
+    pub transition: Transition,
+    pub outgoing: EventId,
+    pub incoming: EventId,
+    /// From 0, only the outgoing event, to 1, only the incoming one. It
+    /// follows the fade-in curve of the incoming event.
+    pub progress: f32,
+    /// Gains of both events, without the crossfade between them.
+    pub gains: [f32; 2],
 }
 
 /// How a video track is laid over those below it.

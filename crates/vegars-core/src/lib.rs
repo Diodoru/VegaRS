@@ -22,7 +22,7 @@ pub mod track;
 pub mod transform;
 pub mod transition;
 
-pub use crossfade::{compute_overlaps, event_gain_at, ActiveTransition, Overlap, OverlapKind};
+pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};
 pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
 pub use error::{EditError, EditResult};
 pub use event::{Event, EventContent, EventSpec, TextAlign, TextStyle};
@@ -37,4 +37,4 @@ pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};
 pub use track::{Track, TrackKind};
 pub use transform::{Interpolation, Transform2D, TransformKey};
-pub use transition::{BlendMode, Direction, Transition, TransitionKind};
+pub use transition::{ActiveTransition, BlendMode, Direction, Transition, TransitionKind};
