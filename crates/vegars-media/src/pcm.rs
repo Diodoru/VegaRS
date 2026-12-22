@@ -7,13 +7,21 @@
 //! forwards or backwards.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 /// Sample rate every source is converted to when decoded.
 pub const PCM_RATE: u32 = 48_000;
 
 /// Frames per chunk. Decoded audio becomes readable one chunk at a time.
 pub const CHUNK_FRAMES: usize = 1 << 14;
+
+/// A chunk of silence, shared by all stores. Recordings with a stream per
+/// source are silent most of the time on some of them (a muted microphone, a
+/// voice chat nobody speaks in): that must not cost memory.
+fn silent_chunk() -> Arc<[i16]> {
+    static SILENCE: OnceLock<Arc<[i16]>> = OnceLock::new();
+    Arc::clone(SILENCE.get_or_init(|| vec![0; CHUNK_FRAMES * 2].into()))
+}
 
 #[derive(Default)]
 pub struct PcmStore {
@@ -58,7 +66,9 @@ impl PcmStore {
 
     fn publish(&self, chunk: Vec<i16>) {
         let frames = chunk.len() as u64 / 2;
-        self.chunks.write().unwrap_or_else(|poisoned| poisoned.into_inner()).push(chunk.into());
+        let silent = chunk.len() == CHUNK_FRAMES * 2 && chunk.iter().all(|sample| *sample == 0);
+        let chunk = if silent { silent_chunk() } else { chunk.into() };
+        self.chunks.write().unwrap_or_else(|poisoned| poisoned.into_inner()).push(chunk);
         self.frames.fetch_add(frames, Ordering::AcqRel);
     }
 }
@@ -169,6 +179,21 @@ mod tests {
         writer.finish();
         assert_eq!(store.frames(), CHUNK_FRAMES as u64 + 100);
         assert!(store.is_complete());
+    }
+
+    #[test]
+    fn silence_is_stored_once() {
+        let mut samples = vec![0; CHUNK_FRAMES * 2 * 3 + 20];
+        // A single sample is enough for a chunk to have its own storage.
+        samples[CHUNK_FRAMES * 2 + 7] = 1;
+        let (a, b) = (PcmStore::from_samples(&samples).snapshot(), PcmStore::from_samples(&samples).snapshot());
+
+        assert_eq!(a.frames(), CHUNK_FRAMES as u64 * 3 + 10);
+        assert_eq!(a.read(0, a.frames()), samples);
+        assert!(Arc::ptr_eq(&a.chunks[0], &a.chunks[2]) && Arc::ptr_eq(&a.chunks[0], &b.chunks[0]));
+        assert!(!Arc::ptr_eq(&a.chunks[1], &b.chunks[1]));
+        // An incomplete last chunk keeps its own length.
+        assert_eq!(a.chunks[3].len(), 20);
     }
 
     #[test]
