@@ -99,7 +99,7 @@ fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource, offline: bool) -
 
 pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     let panel = ui.available_rect_before_wrap();
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut state.view, ViewMode::Grid, "Grille").on_hover_text("Vue en vignettes");
         ui.selectable_value(&mut state.view, ViewMode::List, "Liste").on_hover_text("Vue détaillée");
         ui.separator();
