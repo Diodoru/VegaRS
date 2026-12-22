@@ -23,7 +23,9 @@ use crate::proxies::size_name;
 use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
 use crate::relink;
 use crate::render_dialog::RenderDialog;
+use crate::shortcut_keys::Keymap;
 use crate::shortcuts::{self, Action, FileAction};
+use crate::shortcuts_dialog::ShortcutsDialog;
 use crate::theme;
 
 /// Answer to the "unsaved changes" question.
@@ -40,6 +42,7 @@ pub struct VegarsApp {
     panels: Panels,
     render: RenderDialog,
     attributes: AttributesDialog,
+    shortcuts: ShortcutsDialog,
     /// User preferences, mirrored to `config.json`.
     config: UserConfig,
     config_store: ConfigStore,
@@ -98,6 +101,7 @@ impl VegarsApp {
             editor.use_proxies = config.use_proxies;
         }
         editor.adapt_to_first_video = !config.keep_project_settings;
+        editor.keymap = Keymap::from_saved(&config.shortcuts);
         let config_dir = config::config_dir();
         let instance = recovery::lock_instance(config_dir.as_deref());
         let mut recovery = RecoveryDialog::default();
@@ -112,6 +116,7 @@ impl VegarsApp {
             panels,
             render,
             attributes: AttributesDialog::default(),
+            shortcuts: ShortcutsDialog::default(),
             config,
             config_store,
             autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
@@ -134,6 +139,7 @@ impl VegarsApp {
             (self.config.use_proxies, self.config.proxy_size) = (self.editor.use_proxies, proxies.size());
         }
         self.config.keep_project_settings = !self.editor.adapt_to_first_video;
+        self.config.shortcuts = self.editor.keymap.to_saved();
         if !self.recovery.is_open() {
             self.config.last_project = self.editor.project_path.clone();
         }
@@ -294,11 +300,12 @@ impl VegarsApp {
                     editor.leave_request = Some(Leave::New);
                     ui.close();
                 }
-                for (label, shortcut, action) in [
-                    ("Ouvrir...", "Ctrl+O", FileAction::Open),
-                    ("Enregistrer", "Ctrl+S", FileAction::Save),
-                    ("Enregistrer sous...", "Ctrl+Maj+S", FileAction::SaveAs),
+                for (label, action) in [
+                    ("Ouvrir...", FileAction::Open),
+                    ("Enregistrer", FileAction::Save),
+                    ("Enregistrer sous...", FileAction::SaveAs),
                 ] {
+                    let shortcut = editor.keymap.text(Action::File(action));
                     if ui.add(egui::Button::new(label).shortcut_text(shortcut)).clicked() {
                         *file_action = Some(action);
                         ui.close();
@@ -310,7 +317,8 @@ impl VegarsApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.button("Rendre en tant que...").clicked() {
+                let shortcut = editor.keymap.text(Action::File(FileAction::Render));
+                if ui.add(egui::Button::new("Rendre en tant que...").shortcut_text(shortcut)).clicked() {
                     *file_action = Some(FileAction::Render);
                     ui.close();
                 }
@@ -324,29 +332,31 @@ impl VegarsApp {
                 let undo = editor.undo_label().map_or("Annuler".to_owned(), |label| format!("Annuler : {label}"));
                 let redo = editor.redo_label().map_or("Rétablir".to_owned(), |label| format!("Rétablir : {label}"));
                 let mut action = None;
-                let mut item = |ui: &mut Ui, text: &str, shortcut: &str, picked: Action| {
+                let keymap = editor.keymap.clone();
+                let mut item = |ui: &mut Ui, text: &str, picked: Action| {
+                    let shortcut = keymap.text(picked);
                     if ui.add(egui::Button::new(text).shortcut_text(shortcut)).clicked() {
                         action = Some(picked);
                         ui.close();
                     }
                 };
-                item(ui, &undo, "Ctrl+Z", Action::Undo);
-                item(ui, &redo, "Ctrl+Maj+Z", Action::Redo);
+                item(ui, &undo, Action::Undo);
+                item(ui, &redo, Action::Redo);
                 ui.separator();
-                item(ui, "Couper", "Ctrl+X", Action::Cut);
-                item(ui, "Copier", "Ctrl+C", Action::Copy);
-                item(ui, "Coller", "Ctrl+V", Action::Paste);
-                item(ui, "Coller les attributs...", "Ctrl+Maj+V", Action::PasteAttributes);
-                item(ui, "Dupliquer", "Ctrl+D", Action::Duplicate);
+                item(ui, "Couper", Action::Cut);
+                item(ui, "Copier", Action::Copy);
+                item(ui, "Coller", Action::Paste);
+                item(ui, "Coller les attributs...", Action::PasteAttributes);
+                item(ui, "Dupliquer", Action::Duplicate);
                 ui.separator();
-                item(ui, "Découper", "S", Action::Split);
-                item(ui, "Rogner le début au curseur", "Alt+[", Action::TrimStart);
-                item(ui, "Rogner la fin au curseur", "Alt+]", Action::TrimEnd);
-                item(ui, "Supprimer", "Suppr", Action::Delete);
-                item(ui, "Tout sélectionner", "Ctrl+A", Action::SelectAll);
+                item(ui, "Découper", Action::Split);
+                item(ui, "Rogner le début au curseur", Action::TrimStart);
+                item(ui, "Rogner la fin au curseur", Action::TrimEnd);
+                item(ui, "Supprimer", Action::Delete);
+                item(ui, "Tout sélectionner", Action::SelectAll);
                 ui.separator();
-                item(ui, "Grouper", "G", Action::Group);
-                item(ui, "Dégrouper", "U", Action::Ungroup);
+                item(ui, "Grouper", Action::Group);
+                item(ui, "Dégrouper", Action::Ungroup);
                 if let Some(action) = action {
                     shortcuts::run(editor, action, now);
                 }
@@ -362,11 +372,11 @@ impl VegarsApp {
                     ui.close();
                 }
                 ui.separator();
-                if ui.add(egui::Button::new("Marqueur").shortcut_text("M")).clicked() {
+                if ui.add(egui::Button::new("Marqueur").shortcut_text(editor.keymap.text(Action::Marker))).clicked() {
                     editor.add_marker(now);
                     ui.close();
                 }
-                if ui.add(egui::Button::new("Région").shortcut_text("R")).clicked() {
+                if ui.add(egui::Button::new("Région").shortcut_text(editor.keymap.text(Action::Region))).clicked() {
                     editor.add_region();
                     ui.close();
                 }
@@ -389,20 +399,29 @@ impl VegarsApp {
             });
 
             ui.menu_button("Options", |ui| {
+                if ui.button("Raccourcis clavier...").clicked() {
+                    self.shortcuts.show_window();
+                    ui.close();
+                }
+                ui.separator();
                 let mut snapping = editor.snapping;
-                if ui.add(egui::Checkbox::new(&mut snapping, "Aimantation (F8)")).changed() {
+                let text = editor.keymap.hint("Aimantation", Action::ToggleSnapping);
+                if ui.add(egui::Checkbox::new(&mut snapping, text)).changed() {
                     editor.toggle_snapping();
                 }
                 let mut envelopes = editor.show_envelopes;
-                if ui.add(egui::Checkbox::new(&mut envelopes, "Enveloppes de niveau (V)")).changed() {
+                let text = editor.keymap.hint("Enveloppes de niveau", Action::ToggleEnvelopes);
+                if ui.add(egui::Checkbox::new(&mut envelopes, text)).changed() {
                     editor.toggle_envelopes();
                 }
                 let mut looping = editor.loop_playback;
-                if ui.add(egui::Checkbox::new(&mut looping, "Lecture en boucle (Q)")).changed() {
+                let text = editor.keymap.hint("Lecture en boucle", Action::ToggleLoop);
+                if ui.add(egui::Checkbox::new(&mut looping, text)).changed() {
                     editor.toggle_loop();
                 }
                 let mut ripple = editor.project.auto_ripple;
-                if ui.add(egui::Checkbox::new(&mut ripple, "Auto-Ripple (Ctrl+L)")).changed() {
+                let text = editor.keymap.hint("Auto-Ripple", Action::ToggleAutoRipple);
+                if ui.add(egui::Checkbox::new(&mut ripple, text)).changed() {
                     editor.toggle_auto_ripple();
                 }
                 ui.separator();
@@ -485,15 +504,13 @@ impl VegarsApp {
     fn toolbar(&mut self, ui: &mut Ui) {
         let editor = &mut self.editor;
         ui.horizontal(|ui| {
-            if ui.selectable_label(editor.snapping, "Aimantation").on_hover_text("Aimantation magnétique, F8").clicked()
-            {
+            let hint = editor.keymap.hint("Aimantation magnétique", Action::ToggleSnapping);
+            if ui.selectable_label(editor.snapping, "Aimantation").on_hover_text(hint).clicked() {
                 editor.toggle_snapping();
             }
-            if ui
-                .selectable_label(editor.project.auto_ripple, "Auto-Ripple")
-                .on_hover_text("Les événements suivants suivent les modifications, Ctrl+L")
-                .clicked()
-            {
+            let hint =
+                editor.keymap.hint("Les événements suivants suivent les modifications", Action::ToggleAutoRipple);
+            if ui.selectable_label(editor.project.auto_ripple, "Auto-Ripple").on_hover_text(hint).clicked() {
                 editor.toggle_auto_ripple();
             }
             ui.separator();
@@ -501,13 +518,18 @@ impl VegarsApp {
                 editor.generate_test_clips();
             }
             ui.separator();
-            ui.label(
-                RichText::new(
-                    "S découper · G/U grouper · M marqueur · R région · Espace/Entrée lecture · J K L navette",
-                )
-                .color(theme::TEXT_DIM)
-                .small(),
-            );
+            let reminders = [
+                ("découper", Action::Split),
+                ("grouper", Action::Group),
+                ("marqueur", Action::Marker),
+                ("région", Action::Region),
+                ("lecture", Action::PlayReturn),
+                ("lecture sur place", Action::PlayStay),
+            ];
+            let reminders = reminders.map(|(name, action)| (editor.keymap.text(action), name));
+            let shown = reminders.iter().filter(|(keys, _)| !keys.is_empty());
+            let text = shown.map(|(keys, name)| format!("{keys} {name}")).collect::<Vec<_>>().join(" · ");
+            ui.label(RichText::new(text).color(theme::TEXT_DIM).small());
         });
     }
 
@@ -537,7 +559,7 @@ impl eframe::App for VegarsApp {
         self.editor.sync_proxies();
         self.editor.tick(now);
         if !self.recovery.is_open() {
-            if project_dialog::shortcut_pressed(&ctx) {
+            if !self.editor.choosing_shortcut && project_dialog::shortcut_pressed(&ctx) {
                 self.properties.show_window(&self.editor);
             }
             for action in shortcuts::handle(&ctx, &mut self.editor, now) {
@@ -566,6 +588,7 @@ impl eframe::App for VegarsApp {
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
         self.attributes.ui(&ctx, &mut self.editor);
+        self.shortcuts.ui(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.focus_fx) {
             if let Some(tab) = self.dock.find_tab(&Tab::VideoFx) {
                 // The tab was just found: it exists.

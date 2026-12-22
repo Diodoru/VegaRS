@@ -46,6 +46,8 @@ pub struct UserConfig {
     pub keep_project_settings: bool,
     /// The project being worked on, to find its backup after a crash.
     pub last_project: Option<PathBuf>,
+    /// Shortcuts that are not the default ones, by command.
+    pub shortcuts: crate::shortcut_keys::Saved,
 }
 
 /// Environment variable that moves the configuration folder, for a portable
@@ -166,6 +168,7 @@ mod tests {
             proxy_size: ProxySize::P720,
             keep_project_settings: true,
             last_project: Some(PathBuf::from("D:/films/voyage.vrs")),
+            shortcuts: [("split".to_owned(), vec!["Ctrl+B".to_owned()])].into(),
         }
     }
 
