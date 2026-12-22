@@ -2,9 +2,12 @@
 //! and placing them on the timeline.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use egui::{Response, Sense, Ui};
-use vegars_core::{ops, EditResult, EventId, EventSpec, MediaId, Project, Time, TrackId, TrackKind};
+use vegars_core::{
+    ops, AudioStreamInfo, EditResult, EventId, EventSpec, MediaId, Project, Time, Track, TrackId, TrackKind,
+};
 use vegars_media::MediaInfo;
 
 /// Where an imported file goes on the timeline.
@@ -33,18 +36,31 @@ const STILL_LENGTH: Time = Time::from_secs(5);
 
 /// Add the file to the media pool of the project, unless it is already there.
 pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> MediaId {
+    refresh_media(project, path, info);
     match project.media.iter().find(|media| media.path == path) {
         Some(media) => media.id,
         None => project.add_media(path, info.duration, info.video, info.audio.iter().cloned()),
     }
 }
 
-/// The track of `kind` to place an event on: the one at `preferred` if it
-/// has the right kind, else the first one of that kind, else a new one.
-fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<usize>) -> TrackId {
-    let of_kind =
-        |project: &Project, index: usize| project.tracks.get(index).filter(|track| track.kind == kind).map(|t| t.id);
-    if let Some(id) = preferred.and_then(|index| of_kind(project, index)) {
+/// Bring the audio streams listed for a file already in the pool in line
+/// with what the file holds: projects saved by earlier versions only list
+/// one of them.
+pub fn refresh_media(project: &mut Project, path: &Path, info: &MediaInfo) {
+    for media in project.media.iter_mut().filter(|media| media.path == path && media.audio != info.audio) {
+        Arc::make_mut(media).audio = info.audio.clone();
+    }
+}
+
+/// `track` if it is of the given kind.
+fn of_kind(project: &Project, track: Option<TrackId>, kind: TrackKind) -> Option<TrackId> {
+    track.filter(|id| project.track(*id).is_some_and(|track| track.kind == kind))
+}
+
+/// The track of `kind` to place an event on: `preferred` if it has the right
+/// kind, else the first one of that kind, else a new one.
+fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<TrackId>) -> TrackId {
+    if let Some(id) = of_kind(project, preferred, kind) {
         return id;
     }
     if let Some(track) = project.tracks.iter().find(|track| track.kind == kind) {
@@ -57,8 +73,50 @@ fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<usize>
     project.add_track(kind, name)
 }
 
-/// Place a media file on the timeline: a video event and an audio event,
-/// grouped, for a file that has both streams. Returns the created events.
+/// Name of an audio stream: the one in the file, or its number.
+fn stream_name(stream: &AudioStreamInfo, position: usize) -> String {
+    stream.title.clone().unwrap_or_else(|| format!("Audio {}", position + 1))
+}
+
+/// Whether a track is called "Audio" and a number, as new tracks are.
+fn has_default_name(track: &Track) -> bool {
+    track.name.strip_prefix("Audio ").is_some_and(|number| number.parse::<u32>().is_ok())
+}
+
+/// The tracks to place the audio streams of a file on, one each.
+///
+/// A single stream goes where any sound would. Several get a track of their
+/// own, named after them: the one that already has that name, so that all the
+/// recordings of a session line up; else an unused track, which takes the
+/// name; else a new one.
+fn audio_tracks(project: &mut Project, streams: &[AudioStreamInfo], preferred: Option<TrackId>) -> Vec<TrackId> {
+    if streams.len() <= 1 {
+        return streams.iter().map(|_| target_track(project, TrackKind::Audio, preferred)).collect();
+    }
+    // The track under the pointer, if any, is for the first stream.
+    let mut chosen: Vec<TrackId> = of_kind(project, preferred, TrackKind::Audio).into_iter().collect();
+    for (position, stream) in streams.iter().enumerate().skip(chosen.len()) {
+        let name = stream_name(stream, position);
+        let free = |track: &&Arc<Track>| track.kind == TrackKind::Audio && !chosen.contains(&track.id);
+        let named = project.tracks.iter().filter(free).find(|track| track.name == name).map(|track| track.id);
+        let unused = || {
+            let unused = |track: &&Arc<Track>| track.events.is_empty() && has_default_name(track);
+            project.tracks.iter().filter(free).find(unused).map(|track| track.id)
+        };
+        let track = named.or_else(unused).unwrap_or_else(|| project.add_track(TrackKind::Audio, name.clone()));
+        if stream.title.is_some() {
+            if let Ok(track) = project.track_mut(track) {
+                track.name = name;
+            }
+        }
+        chosen.push(track);
+    }
+    chosen
+}
+
+/// Place a media file on the timeline: a video event if it has a picture,
+/// and an audio event for each of its audio streams, all grouped. Returns
+/// the created events.
 pub fn place_media(
     project: &mut Project,
     path: &Path,
@@ -68,14 +126,28 @@ pub fn place_media(
     let media = register_media(project, path, info);
     let name = path.file_stem().map_or_else(|| "Média".to_owned(), |stem| stem.to_string_lossy().into_owned());
     let length = if info.duration > Time::ZERO { info.duration } else { STILL_LENGTH };
-    let spec =
-        EventSpec { name, media: Some(media), start: placement.at.max(Time::ZERO), length, source_offset: Time::ZERO };
+    let start = placement.at.max(Time::ZERO);
+    let spec = |name: String| EventSpec { name, media: Some(media), start, length, source_offset: Time::ZERO };
 
-    let mut created = Vec::new();
-    let kinds = [(TrackKind::Video, info.video.is_some()), (TrackKind::Audio, !info.audio.is_empty())];
-    for (kind, _) in kinds.into_iter().filter(|(_, present)| *present) {
-        let track = target_track(project, kind, placement.track_index);
-        created.push(ops::insert_event(project, track, spec.clone())?);
+    // Adding tracks changes their positions: remember the track itself.
+    let preferred = placement.track_index.and_then(|index| project.tracks.get(index)).map(|track| track.id);
+    let mut events = Vec::new();
+    if info.video.is_some() {
+        events.push((target_track(project, TrackKind::Video, preferred), spec(name.clone())));
+    }
+    let pictures = events.len();
+    for (position, track) in audio_tracks(project, &info.audio, preferred).into_iter().enumerate() {
+        let stream = &info.audio[position];
+        let several = info.audio.len() > 1;
+        events.push((
+            track,
+            spec(if several { format!("{name} – {}", stream_name(stream, position)) } else { name.clone() }),
+        ));
+    }
+
+    let created = ops::insert_events(project, events)?;
+    for (id, stream) in created[pictures..].iter().zip(&info.audio) {
+        project.event_mut(*id)?.audio_stream = Some(stream.index);
     }
     if created.len() > 1 {
         ops::group_events(project, &created)?;
@@ -85,7 +157,7 @@ pub fn place_media(
 
 #[cfg(test)]
 mod tests {
-    use vegars_core::{AudioStreamInfo, FrameRate, VideoStreamInfo};
+    use vegars_core::{FrameRate, RippleScope, VideoStreamInfo};
 
     use super::*;
 
@@ -154,6 +226,98 @@ mod tests {
         assert_eq!(project.track(second_video).unwrap().events.len(), 1);
         assert_eq!(project.track(audio).unwrap().events.len(), 1);
         assert!(project.tracks[0].events.is_empty());
+    }
+
+    /// A recording with a picture and an audio stream per title, as OBS makes them.
+    fn recording(titles: &[Option<&str>]) -> MediaInfo {
+        let stream = |(position, title): (usize, &Option<&str>)| AudioStreamInfo {
+            sample_rate: 48_000,
+            channels: 2,
+            index: position + 1,
+            title: title.map(str::to_owned),
+        };
+        MediaInfo { audio: titles.iter().enumerate().map(stream).collect(), main_audio: Some(1), ..info(true, false) }
+    }
+
+    /// Name and number of events of each audio track.
+    fn audio_layout(project: &Project) -> Vec<(&str, usize)> {
+        let audio = project.tracks.iter().filter(|track| track.kind == TrackKind::Audio);
+        audio.map(|track| (track.name.as_str(), track.events.len())).collect()
+    }
+
+    #[test]
+    fn every_audio_stream_gets_a_track_named_after_it() {
+        let mut project = Project::new("test");
+        project.add_track(TrackKind::Video, "Vidéo 1");
+        project.add_track(TrackKind::Audio, "Audio 1");
+        let session = recording(&[Some("Jeu"), Some("Micro"), None]);
+
+        let created = place_media(&mut project, Path::new("partie 1.mkv"), &session, at(2)).unwrap();
+
+        // The unused default track is taken over, the others are created.
+        assert_eq!(audio_layout(&project), [("Jeu", 1), ("Micro", 1), ("Audio 3", 1)]);
+        let sounds: Vec<_> = created[1..].iter().map(|id| project.event(*id).unwrap()).collect();
+        assert_eq!(sounds.iter().map(|event| event.audio_stream).collect::<Vec<_>>(), [Some(1), Some(2), Some(3)]);
+        assert_eq!(sounds[1].name, "partie 1 – Micro");
+        let picture = project.event(created[0]).unwrap();
+        assert_eq!((picture.name.as_str(), picture.audio_stream), ("partie 1", None));
+        assert!(picture.group.is_some() && sounds.iter().all(|event| event.group == picture.group));
+        assert!(sounds.iter().all(|event| (event.start, event.media) == (picture.start, picture.media)));
+        // One file, one entry in the media pool.
+        assert_eq!((project.media.len(), project.media[0].audio.len()), (1, 3));
+
+        // The next recording of the session lines up on the same tracks.
+        place_media(&mut project, Path::new("partie 2.mkv"), &session, at(20)).unwrap();
+        assert_eq!(audio_layout(&project), [("Jeu", 2), ("Micro", 2), ("Audio 3", 2)]);
+    }
+
+    #[test]
+    fn untitled_streams_are_numbered_and_used_tracks_keep_their_name() {
+        let mut project = Project::new("test");
+        place_media(&mut project, Path::new("musique.wav"), &info(false, true), at(0)).unwrap();
+        // "Audio 1" is in use: it is shared by the stream of that name, never renamed.
+        place_media(&mut project, Path::new("a.mkv"), &recording(&[None, None]), at(20)).unwrap();
+        assert_eq!(audio_layout(&project), [("Audio 1", 2), ("Audio 2", 1)]);
+        place_media(&mut project, Path::new("b.mkv"), &recording(&[Some("Jeu"), None]), at(40)).unwrap();
+        assert_eq!(audio_layout(&project), [("Audio 1", 2), ("Audio 2", 2), ("Jeu", 1)]);
+    }
+
+    #[test]
+    fn dropped_on_an_audio_track_the_first_stream_goes_there() {
+        let mut project = Project::new("test");
+        project.add_track(TrackKind::Audio, "Ambiance");
+        project.add_track(TrackKind::Audio, "Voix");
+        let dropped = Placement { at: Time::ZERO, track_index: Some(1) };
+        place_media(&mut project, Path::new("a.mkv"), &recording(&[None, Some("Micro")]), dropped).unwrap();
+        assert_eq!(audio_layout(&project), [("Ambiance", 0), ("Voix", 1), ("Micro", 1)]);
+    }
+
+    #[test]
+    fn a_recording_dropped_with_ripple_stays_in_sync() {
+        let mut project = Project::new("test");
+        let session = recording(&[Some("Jeu"), Some("Micro")]);
+        let first = place_media(&mut project, Path::new("1.mkv"), &session, at(0)).unwrap();
+        (project.auto_ripple, project.ripple_scope) = (true, RippleScope::AllTracks);
+
+        let second = place_media(&mut project, Path::new("2.mkv"), &session, at(0)).unwrap();
+
+        let starts = |ids: &[EventId]| ids.iter().map(|id| project.event(*id).unwrap().start).collect::<Vec<_>>();
+        assert_eq!(starts(&second), [Time::ZERO; 3]);
+        assert_eq!(starts(&first), [Time::from_secs(12); 3]);
+    }
+
+    #[test]
+    fn the_streams_of_a_known_file_are_brought_up_to_date() {
+        // As opened from a project of an earlier version: a single stream.
+        let mut project = Project::new("test");
+        let path = Path::new("obs.mkv");
+        let old = AudioStreamInfo { sample_rate: 48_000, channels: 2, ..Default::default() };
+        project.add_media(path, Time::from_secs(12), None, Some(old));
+
+        refresh_media(&mut project, path, &recording(&[Some("Jeu"), Some("Micro")]));
+
+        assert_eq!(project.media[0].audio.len(), 2);
+        assert_eq!(project.media[0].audio[1].title.as_deref(), Some("Micro"));
     }
 
     #[test]

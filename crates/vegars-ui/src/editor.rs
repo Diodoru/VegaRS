@@ -394,6 +394,7 @@ impl Editor {
         for event in self.library.poll() {
             match event {
                 LibraryEvent::Probed(asset) => {
+                    import::refresh_media(&mut self.project, &asset.path, &asset.info);
                     let (mine, others) = std::mem::take(&mut self.pending_imports)
                         .into_iter()
                         .partition(|(path, _)| *path == asset.path);
