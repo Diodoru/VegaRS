@@ -5,6 +5,7 @@ use vegars_core::{Event, EventId, Project, Track};
 
 use super::envelope::{self, EnvelopeHit};
 use super::layout::Layout;
+use super::velocity;
 use super::view::TimelineView;
 
 /// Width of the trim zone at each end of an event.
@@ -29,6 +30,8 @@ pub enum Zone {
     EnvelopePoint(usize),
     /// The level line: drag to change the level, double-click to add a keyframe.
     EnvelopeLine,
+    /// The velocity envelope: drag to move, double-click to add or delete keyframes.
+    Velocity(EnvelopeHit),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +80,8 @@ pub fn hit_test_with(
         .then(|| envelope::hit(layout, view, event, envelope::area(rect), track.kind.max_level(), pos))
         .flatten();
 
+    let on_velocity = envelopes.then(|| velocity::hit(layout, view, event, rect, pos)).flatten();
+
     let zone = if pos.y <= rect.top() + FADE_STRIP_HEIGHT && to_fade_in.min(to_fade_out) <= HANDLE_PIXELS {
         if to_fade_in <= to_fade_out {
             Zone::FadeIn
@@ -85,12 +90,16 @@ pub fn hit_test_with(
         }
     } else if let Some(EnvelopeHit::Point(index)) = on_envelope {
         Zone::EnvelopePoint(index)
+    } else if let Some(point @ EnvelopeHit::Point(_)) = on_velocity {
+        Zone::Velocity(point)
     } else if pos.x <= rect.left() + edge {
         Zone::LeftEdge
     } else if pos.x >= rect.right() - edge {
         Zone::RightEdge
     } else if on_envelope == Some(EnvelopeHit::Line) {
         Zone::EnvelopeLine
+    } else if let Some(line) = on_velocity {
+        Zone::Velocity(line)
     } else {
         Zone::Body
     };

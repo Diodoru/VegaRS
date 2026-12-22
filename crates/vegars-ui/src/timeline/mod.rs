@@ -14,6 +14,7 @@ pub mod mixing;
 pub mod pan;
 pub mod ruler;
 pub mod track_envelope;
+pub mod velocity;
 pub mod view;
 
 use std::time::Instant;
@@ -323,6 +324,13 @@ impl TimelinePanel {
         let on_event = hover.and_then(|hit| {
             let track = editor.project.tracks.get(hit.track_index)?;
             let event = track.event(hit.event)?;
+            if let Zone::Velocity(part) = hit.zone {
+                let value = match part {
+                    envelope::EnvelopeHit::Point(index) => event.velocity.get(index)?.value,
+                    envelope::EnvelopeHit::Line => event.velocity_at(time),
+                };
+                return Some(velocity::value_text(value));
+            }
             let level = match hit.zone {
                 Zone::EnvelopePoint(index) => event.envelope.get(index)?.value,
                 Zone::EnvelopeLine => event.level_at(time),
@@ -358,6 +366,9 @@ fn double_click(editor: &mut Editor, layout: &Layout, pos: egui::Pos2) {
     }
     let Some(hit) = hit_at(editor, layout, pos) else { return };
     match hit.zone {
+        Zone::Velocity(part) => {
+            velocity::double_click(editor, hit.event, part, layout.x_to_time(&editor.view, pos.x));
+        }
         Zone::EnvelopePoint(index) => {
             editor.apply(vegars_core::Edit::RemoveEnvelopePoint { id: hit.event, index });
         }

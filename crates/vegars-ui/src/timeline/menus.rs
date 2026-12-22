@@ -97,6 +97,28 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             ui.close();
         }
     }
+    let pictures: Vec<_> = editor
+        .selected_of_kind(vegars_core::TrackKind::Video)
+        .into_iter()
+        .filter(|id| editor.project.event(*id).is_some_and(|event| event.content == EventContent::Media))
+        .collect();
+    if !pictures.is_empty() {
+        let mut animated =
+            pictures.iter().all(|id| editor.project.event(*id).is_some_and(|event| !event.velocity.is_empty()));
+        let hint = "Fait varier la vitesse de l'image, de -100 % à 300 % ; 0 % fige l'image.\n\
+                    Glissez la ligne verte, double-cliquez pour ajouter un point.\n\
+                    Le son garde sa vitesse.";
+        if ui.checkbox(&mut animated, "Enveloppe de vélocité").on_hover_text(hint).changed() {
+            if animated {
+                editor.apply(Edit::AddVelocity { ids: pictures });
+                // It would be confusing not to see what was just added.
+                editor.show_envelopes = true;
+            } else {
+                editor.apply(Edit::ClearVelocity { ids: pictures });
+            }
+            ui.close();
+        }
+    }
     if entry(ui, "Réinitialiser la vitesse (1.0x)", "") {
         editor.apply(Edit::ResetRate { ids: editor.selection().to_vec() });
     }
