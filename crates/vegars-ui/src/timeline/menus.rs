@@ -5,6 +5,7 @@ use std::time::Instant;
 use egui::{Button, Ui};
 use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
 
+use super::curves::{self, PointRef};
 use super::markers::{self, Mark};
 use crate::editor::Editor;
 use crate::panels::video_fx;
@@ -22,6 +23,8 @@ pub enum ContextTarget {
     },
     /// A marker or a region (see [`super::markers::menu`]).
     Mark(Mark),
+    /// A point of an envelope (see [`super::curves::menu`]).
+    Point(PointRef),
 }
 
 /// Fade curves offered by the event menu, with their French names.
@@ -38,6 +41,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, target: ContextTarget, now: Instan
     match target {
         ContextTarget::Event(_) => event_menu(ui, editor, now),
         ContextTarget::Lane { track_index, time } => lane_menu(ui, editor, track_index, time),
+        ContextTarget::Point(point) => curves::menu(ui, editor, point),
         ContextTarget::Mark(mark) => return markers::menu(ui, editor, mark, now).then_some(mark),
     }
     None

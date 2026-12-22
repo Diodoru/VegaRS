@@ -16,6 +16,7 @@ pub fn curve_name(curve: FadeCurve) -> &'static str {
         FadeCurve::Slow => "Lent",
         FadeCurve::Smooth => "Doux",
         FadeCurve::Sharp => "Net",
+        FadeCurve::Hold => "Maintenu",
     }
 }
 

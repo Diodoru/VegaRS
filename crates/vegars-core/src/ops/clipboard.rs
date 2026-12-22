@@ -266,6 +266,10 @@ fn with_attributes(event: &Event, model: &Event, kind: TrackKind, attributes: At
     let has_picture = |event: &Event| is_video && event.content != EventContent::Adjustment;
     if attributes.fx && is_video {
         updated.fx = model.fx;
+        updated.fx_keys = model.fx_keys.clone();
+        for key in &mut updated.fx_keys {
+            key.time = key.time.scale(stretch);
+        }
     }
     if attributes.pan_crop && has_picture(event) && has_picture(model) {
         updated.transform = model.transform;
