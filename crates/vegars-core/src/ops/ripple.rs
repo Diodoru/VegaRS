@@ -71,12 +71,30 @@ pub(crate) fn shift_after(
 /// Add an event to a track. With auto-ripple on, downstream events are
 /// pushed right by the event length to make room for it.
 pub fn insert_event(project: &mut Project, track: TrackId, spec: EventSpec) -> EditResult<EventId> {
-    let (start, length) = (spec.start, spec.length);
-    let id = project.add_event(track, spec)?;
-    if let Some(targets) = targets(project, &[track]) {
-        shift_after(project, &targets, start, length, &HashSet::from([id]));
+    insert_events(project, vec![(track, spec)]).map(|ids| ids[0])
+}
+
+/// Add events that belong together, such as the picture and the sounds of a
+/// file. With auto-ripple on, downstream events make room for them once, and
+/// the new events stay aligned with each other.
+pub fn insert_events(project: &mut Project, events: Vec<(TrackId, EventSpec)>) -> EditResult<Vec<EventId>> {
+    let start = events.iter().map(|(_, spec)| spec.start).min();
+    let end = events.iter().map(|(_, spec)| spec.start + spec.length).max();
+    let (Some(start), Some(end)) = (start, end) else {
+        return Err(EditError::NothingToDo("no event to insert"));
+    };
+    let mut tracks: Vec<TrackId> = events.iter().map(|(track, _)| *track).collect();
+    // Each track is pushed once, however many events it receives.
+    tracks.sort();
+    tracks.dedup();
+    let mut ids = Vec::with_capacity(events.len());
+    for (track, spec) in events {
+        ids.push(project.add_event(track, spec)?);
     }
-    Ok(id)
+    if let Some(targets) = targets(project, &tracks) {
+        shift_after(project, &targets, start, end - start, &ids.iter().copied().collect());
+    }
+    Ok(ids)
 }
 
 /// Delete events (`Delete`), together with the members of their groups. With
@@ -140,6 +158,35 @@ mod tests {
     use crate::ops::marker::add_marker;
     use crate::project::testutil::*;
     use crate::track::TrackKind;
+
+    #[test]
+    fn events_inserted_together_stay_aligned_and_push_the_rest_once() {
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            let audio = project.add_track(TrackKind::Audio, "Audio 1");
+            let other = project.add_track(TrackKind::Audio, "Audio 2");
+            let after = [video, audio, other].map(|track| add(&mut project, track, 4.0, 3.0));
+            project.auto_ripple = true;
+            project.ripple_scope = scope;
+
+            let events = vec![
+                (video, spec(2.0, 5.0)),
+                (audio, spec(2.0, 5.0)),
+                // Two events on one track: it is still pushed only once.
+                (audio, spec(2.0, 1.0)),
+            ];
+            let created = insert_events(&mut project, events).unwrap();
+
+            let spans: Vec<_> = created.iter().map(|id| span(&project, *id)).collect();
+            assert_eq!(spans, [(2.0, 7.0), (2.0, 7.0), (2.0, 3.0)], "{scope:?}");
+            assert_eq!(span(&project, after[0]), (9.0, 12.0));
+            assert_eq!(span(&project, after[1]), (9.0, 12.0));
+            let expected = if scope == RippleScope::AllTracks { (9.0, 12.0) } else { (4.0, 7.0) };
+            assert_eq!(span(&project, after[2]), expected);
+        }
+        let (mut project, _) = project_with_track();
+        assert!(matches!(insert_events(&mut project, vec![]), Err(EditError::NothingToDo(_))));
+    }
 
     #[test]
     fn delete_without_ripple_leaves_a_gap() {

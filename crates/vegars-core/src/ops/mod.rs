@@ -21,6 +21,6 @@ pub use generated::{
 };
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
-pub use ripple::{delete_events, insert_event};
+pub use ripple::{delete_events, insert_event, insert_events};
 pub use split::{split_at, split_event};
 pub use track::{duplicate_track, rename_track, set_track_color};

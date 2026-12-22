@@ -1,0 +1,234 @@
+{
+  "format": "vegars-project",
+  "version": 1,
+  "project": {
+    "name": "test",
+    "settings": {
+      "width": 1920,
+      "height": 1080,
+      "frame_rate": {
+        "num": 30000,
+        "den": 1001
+      },
+      "sample_rate": 48000
+    },
+    "media": [
+      {
+        "id": 3,
+        "path": "C:/footage/take 01.mp4",
+        "name": "take 01.mp4",
+        "duration": 42336000000,
+        "video": {
+          "width": 1920,
+          "height": 1080,
+          "frame_rate": {
+            "num": 30000,
+            "den": 1001
+          }
+        },
+        "audio": {
+          "sample_rate": 48000,
+          "channels": 2
+        }
+      }
+    ],
+    "tracks": [
+      {
+        "id": 1,
+        "kind": "Video",
+        "name": "Video 1",
+        "color": [
+          91,
+          143,
+          199
+        ],
+        "mute": false,
+        "solo": false,
+        "level": 1.0,
+        "pan": 0.0,
+        "events": [
+          {
+            "id": 4,
+            "name": "clip",
+            "media": 3,
+            "start": 0,
+            "length": 7056000000,
+            "source_offset": 0,
+            "rate": 1.0,
+            "fade_in": {
+              "length": 0,
+              "curve": "Linear"
+            },
+            "fade_out": {
+              "length": 0,
+              "curve": "Smooth"
+            },
+            "gain": 1.0,
+            "envelope": [],
+            "group": 7,
+            "reversed": false,
+            "content": "Media",
+            "fx": {
+              "exposure": 0.0,
+              "contrast": 0.0,
+              "saturation": 1.0,
+              "temperature": 0.0,
+              "tint": 0.0,
+              "blur": 0.0
+            },
+            "preserve_pitch": true,
+            "transform": {
+              "position": [
+                0.0,
+                0.0
+              ],
+              "scale": [
+                1.0,
+                1.0
+              ],
+              "rotation": 0.0
+            },
+            "transform_keys": []
+          },
+          {
+            "id": 6,
+            "name": "clip",
+            "media": null,
+            "start": 5644800000,
+            "length": 7056000000,
+            "source_offset": 0,
+            "rate": 1.0,
+            "fade_in": {
+              "length": 0,
+              "curve": "Linear"
+            },
+            "fade_out": {
+              "length": 0,
+              "curve": "Linear"
+            },
+            "gain": 1.0,
+            "envelope": [],
+            "group": null,
+            "reversed": false,
+            "content": "Media",
+            "fx": {
+              "exposure": 0.0,
+              "contrast": 0.0,
+              "saturation": 1.0,
+              "temperature": 0.0,
+              "tint": 0.0,
+              "blur": 0.0
+            },
+            "preserve_pitch": true,
+            "transform": {
+              "position": [
+                0.0,
+                0.0
+              ],
+              "scale": [
+                1.0,
+                1.0
+              ],
+              "rotation": 0.0
+            },
+            "transform_keys": []
+          }
+        ],
+        "envelopes": [],
+        "height": 76.0
+      },
+      {
+        "id": 2,
+        "kind": "Audio",
+        "name": "Audio 1",
+        "color": [
+          95,
+          168,
+          122
+        ],
+        "mute": false,
+        "solo": false,
+        "level": 1.0,
+        "pan": 0.0,
+        "events": [
+          {
+            "id": 5,
+            "name": "clip",
+            "media": 3,
+            "start": 0,
+            "length": 5292000000,
+            "source_offset": 0,
+            "rate": 1.3333333333333333,
+            "fade_in": {
+              "length": 0,
+              "curve": "Linear"
+            },
+            "fade_out": {
+              "length": 0,
+              "curve": "Linear"
+            },
+            "gain": 1.0,
+            "envelope": [],
+            "group": 7,
+            "reversed": false,
+            "content": "Media",
+            "fx": {
+              "exposure": 0.0,
+              "contrast": 0.0,
+              "saturation": 1.0,
+              "temperature": 0.0,
+              "tint": 0.0,
+              "blur": 0.0
+            },
+            "preserve_pitch": true,
+            "transform": {
+              "position": [
+                0.0,
+                0.0
+              ],
+              "scale": [
+                1.0,
+                1.0
+              ],
+              "rotation": 0.0
+            },
+            "transform_keys": []
+          }
+        ],
+        "envelopes": [
+          {
+            "kind": "Volume",
+            "points": [
+              {
+                "time": 705600000,
+                "value": 0.7,
+                "curve": "Fast"
+              }
+            ]
+          }
+        ],
+        "height": 76.0
+      }
+    ],
+    "markers": [
+      {
+        "id": 8,
+        "number": 1,
+        "time": 1411200000,
+        "label": "intro"
+      }
+    ],
+    "regions": [
+      {
+        "id": 9,
+        "number": 1,
+        "start": 1411200000,
+        "end": 4233600000,
+        "label": "verse"
+      }
+    ],
+    "auto_ripple": true,
+    "ripple_scope": "AffectedTracks",
+    "next_id": 10
+  }
+}
