@@ -78,6 +78,8 @@ fn glow(count: u32, expected: f32) -> f32 {
     return 1.0 - exp(-60.0 * f32(count) / max(expected, 1.0));
 }
 
+// The channels of a colour are never written one by one through an index: the
+// shader compiler of Direct3D 12 stops on it.
 @fragment
 fn fs_scope(in: VertexOutput) -> @location(0) vec4<f32> {
     let at = clamp(in.at, vec2<f32>(0.0), vec2<f32>(0.99999));
@@ -93,9 +95,8 @@ fn fs_scope(in: VertexOutput) -> @location(0) vec4<f32> {
             let column = u32(at.x * f32(3u * PARADE_COLUMNS));
             let light = glow(counted[PARADE + column * LEVELS + row], scope.pixels / f32(PARADE_COLUMNS));
             let channel = column / PARADE_COLUMNS;
-            color = vec3<f32>(0.25);
-            color[channel] = 1.0;
-            color = color * light;
+            let own = vec3<bool>(channel == 0u, channel == 1u, channel == 2u);
+            color = select(vec3<f32>(0.25), vec3<f32>(1.0), own) * light;
         }
         case 2u: {
             let column = u32(at.x * f32(LEVELS));
@@ -109,12 +110,12 @@ fn fs_scope(in: VertexOutput) -> @location(0) vec4<f32> {
         }
         default: {
             let column = u32(at.x * f32(LEVELS));
-            for (var channel = 0u; channel < 3u; channel = channel + 1u) {
-                let height = f32(counted[HISTOGRAM + channel * LEVELS + column]) / f32(counted[HIGHEST]);
-                if (at.y < height) {
-                    color[channel] = 0.8;
-                }
-            }
+            let heights = vec3<f32>(
+                f32(counted[HISTOGRAM + column]),
+                f32(counted[HISTOGRAM + LEVELS + column]),
+                f32(counted[HISTOGRAM + 2u * LEVELS + column]),
+            ) / f32(counted[HIGHEST]);
+            color = select(vec3<f32>(0.0), vec3<f32>(0.8), vec3<f32>(at.y) < heights);
         }
     }
     return vec4<f32>(color, 1.0);
