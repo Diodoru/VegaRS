@@ -77,14 +77,25 @@ pub fn layout_to_text(dock: &DockState<Tab>) -> Option<String> {
     ron::to_string(dock).ok()
 }
 
-/// Rebuild a layout saved by [`layout_to_text`]. `None` if it cannot be
-/// read or does not hold every tab exactly once (a layout from another
-/// version must not make a panel unreachable).
+/// Rebuild a layout saved by [`layout_to_text`]. `None` if it cannot be read,
+/// or holds a tab twice. Tabs it lacks, because they did not exist when it was
+/// saved, join the first group: no panel is ever out of reach.
 pub fn layout_from_text(text: &str) -> Option<DockState<Tab>> {
-    let dock: DockState<Tab> = ron::from_str(text).ok()?;
+    let mut dock: DockState<Tab> = ron::from_str(text).ok()?;
     let tabs: Vec<Tab> = dock.iter_all_tabs().map(|(_, tab)| *tab).collect();
-    let complete = tabs.len() == Tab::ALL.len() && Tab::ALL.iter().all(|tab| tabs.contains(tab));
-    complete.then_some(dock)
+    let once = |tab: &Tab| tabs.iter().filter(|other| *other == tab).count() == 1;
+    if tabs.is_empty() || !tabs.iter().all(once) {
+        return None;
+    }
+    let front = dock.find_tab(&tabs[0]);
+    for missing in Tab::ALL.into_iter().filter(|tab| !tabs.contains(tab)) {
+        dock.push_to_first_leaf(missing);
+    }
+    // The newcomers do not hide what was shown.
+    if let Some(front) = front {
+        dock.set_active_tab(front).ok()?;
+    }
+    Some(dock)
 }
 
 /// State owned by the tabs themselves.
@@ -195,9 +206,17 @@ mod tests {
     fn incomplete_or_foreign_layouts_are_refused() {
         assert!(layout_from_text("(not: \"a layout\")").is_none());
         assert!(layout_from_text("").is_none());
-        // A layout missing panels would leave them unreachable.
+        let twice: DockState<Tab> = DockState::new(vec![Tab::Timeline, Tab::Preview, Tab::Timeline]);
+        assert!(layout_from_text(&layout_to_text(&twice).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_layout_saved_before_a_tab_existed_gets_it() {
         let partial: DockState<Tab> = DockState::new(vec![Tab::Timeline, Tab::Preview]);
-        assert!(layout_from_text(&layout_to_text(&partial).unwrap()).is_none());
+        let completed = layout_from_text(&layout_to_text(&partial).unwrap()).unwrap();
+        let mut tabs: Vec<Tab> = completed.iter_all_tabs().map(|(_, tab)| *tab).collect();
+        tabs.sort_by_key(|tab| *tab as u8);
+        assert_eq!(tabs, Tab::ALL);
     }
 
     #[test]
