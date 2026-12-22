@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::wgpu;
 use egui::{ProgressBar, RichText, Ui};
+use vegars_core::ops::precompose::Precomposition;
 use vegars_media::VideoEncoder;
 use vegars_render::{ExportJob, ExportRequest, Outcome};
 
@@ -25,6 +26,8 @@ struct Render {
     state: State,
     /// More about how it ended.
     note: String,
+    /// The events the file is to replace.
+    replaces: Option<Precomposition>,
 }
 
 /// A render that just ended.
@@ -33,6 +36,8 @@ pub struct Ended {
     pub outcome: Outcome,
     /// What to tell the user.
     pub text: String,
+    /// The events the file is to replace.
+    pub replaces: Option<Precomposition>,
 }
 
 #[derive(Default)]
@@ -47,12 +52,14 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 impl RenderQueue {
-    pub fn push(&mut self, request: ExportRequest) {
+    /// Add a render, whose file is to replace the events of `replaces`.
+    pub fn push(&mut self, request: ExportRequest, replaces: Option<Precomposition>) {
         self.renders.push(Render {
             path: request.path.clone(),
             encoder: request.settings.encoder,
             state: State::Waiting(Box::new(request)),
             note: String::new(),
+            replaces,
         });
     }
 
@@ -155,7 +162,7 @@ impl Render {
         };
         tracing::info!(succeeded = outcome == Outcome::Finished, "render: {text}");
         self.state = State::Ended(outcome.clone());
-        Some(Ended { path: self.path.clone(), outcome, text })
+        Some(Ended { path: self.path.clone(), outcome, text, replaces: self.replaces.take() })
     }
 
     /// Returns whether the render is to be taken off the list.
@@ -237,7 +244,7 @@ mod tests {
         let paths = ["un.mp4", "long.mp4", "absent/x.mp4", "deux.mp4"].map(|name| dir.join(name));
         let mut queue = RenderQueue::default();
         for (path, seconds) in paths.iter().zip([1, 3600, 1, 1]) {
-            queue.push(request(path.clone(), seconds));
+            queue.push(request(path.clone(), seconds), None);
         }
         assert!(queue.writes_to(&dir.join("UN.mp4")) && queue.is_busy());
         assert_eq!(queue.summary().as_deref(), Some("4 en attente"));

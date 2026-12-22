@@ -19,6 +19,7 @@ pub mod import;
 pub mod logs;
 pub mod panels;
 pub mod placeholder;
+pub mod precompositions;
 pub mod preview_gpu;
 pub mod project_dialog;
 pub mod proxies;

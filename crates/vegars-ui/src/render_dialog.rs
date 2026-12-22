@@ -8,10 +8,11 @@ use std::sync::{Arc, OnceLock};
 use eframe::wgpu;
 use egui::RichText;
 use serde::{Deserialize, Serialize};
+use vegars_core::ops::precompose::{precompose, Precomposition};
 use vegars_core::{Project, Time};
 use vegars_media::encoders::FALLBACK;
 use vegars_media::{available_encoders, EncoderFamily, ExportSettings, RateControl, VideoCodec, VideoEncoder};
-use vegars_render::{ExportRequest, PRESETS};
+use vegars_render::{ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
 use crate::editor::Editor;
@@ -20,6 +21,8 @@ use crate::theme;
 
 /// Index of the preset selected when the window opens: the project's own settings.
 const DEFAULT_PRESET: usize = PRESETS.len() - 1;
+
+const PRECOMPOSITION_QUALITY: u8 = 14;
 
 /// How the user wants the size of the video decided.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -71,6 +74,15 @@ impl EncodingChoice {
         }
         self.encoder = Some(encoder.id.to_owned());
     }
+}
+
+/// Settings for a file that goes back in the project: its size and frame rate,
+/// and a quality that leaves nothing to lose. H.264 is the lightest to read back.
+fn precomposition_settings(choice: &EncodingChoice, project: &Project) -> ExportSettings {
+    let chosen = choice.encoder();
+    let encoder = if chosen.codec == VideoCodec::H264 { chosen } else { FALLBACK };
+    let rate = RateControl::Quality(PRECOMPOSITION_QUALITY);
+    ExportSettings { encoder, rate, audio_bitrate: 320_000, ..PRESETS[DEFAULT_PRESET].settings(project) }
 }
 
 /// Name of an encoder for the user.
@@ -162,6 +174,9 @@ impl RenderDialog {
         let (has_gpu, waker) = (gpu.is_some(), ctx.clone());
         if let Some(ended) = self.queue.update(gpu, move || waker.request_repaint()) {
             editor.status = ended.text;
+            if let Some(events) = ended.replaces.filter(|_| ended.outcome == Outcome::Finished) {
+                editor.precomposed(ended.path, events);
+            }
         }
         if self.queue.is_busy() {
             // Keep the progress moving, here and in the status bar.
@@ -255,6 +270,50 @@ impl RenderDialog {
                 }
             }
         });
+    }
+
+    /// Render the selected events to a file, which will take their place. Asks
+    /// where to put it.
+    pub fn precompose(&mut self, editor: &mut Editor, has_gpu: bool) {
+        let events = match precompose(&editor.project, editor.selection()) {
+            Ok(events) => events,
+            Err(_) => {
+                editor.status = "Précomposer : sélectionnez d'abord des événements".to_owned();
+                return;
+            }
+        };
+        let folder = editor.project_path.as_ref().and_then(|path| path.parent());
+        let mut dialog = rfd::FileDialog::new().add_filter("Vidéo MP4", &["mp4"]);
+        if let Some(folder) = folder {
+            dialog = dialog.set_directory(folder);
+        }
+        let name = format!("{} - précomposition.mp4", editor.project.name);
+        let Some(path) = dialog.set_title("Précomposer dans un fichier").set_file_name(name).save_file() else {
+            return;
+        };
+        self.queue_precomposition(editor, events, path.with_extension("mp4"), has_gpu);
+    }
+
+    fn queue_precomposition(&mut self, editor: &mut Editor, events: Precomposition, path: PathBuf, has_gpu: bool) {
+        // What was read from a file of that name would be shown instead.
+        let known = editor.library.get(&path).is_some();
+        let previous = self.path.replace(path.clone());
+        let blocker =
+            self.blocker(editor, has_gpu, false).or(known.then_some("Ce fichier a déjà servi : changez de nom"));
+        self.path = previous;
+        if let Some(reason) = blocker {
+            editor.status = format!("Précomposer : {reason}");
+            return;
+        }
+        let request = ExportRequest {
+            path,
+            settings: precomposition_settings(&self.encoding, &editor.project),
+            range: events.range,
+            audio: audio_sources(&events.project, &editor.library),
+            project: events.project.clone(),
+        };
+        editor.status = "Précomposition en cours : les événements seront remplacés à la fin".to_owned();
+        self.queue.push(request, Some(events));
     }
 
     /// Why the render cannot be asked for, if it cannot.
@@ -360,13 +419,9 @@ impl RenderDialog {
             if start.clicked() {
                 if let (Some(path), Some(range)) = (self.path.clone(), range) {
                     editor.status = "Rendu en cours...".to_owned();
-                    self.queue.push(ExportRequest {
-                        path,
-                        settings,
-                        range,
-                        audio: audio_sources(&editor.project, &editor.library),
-                        project: editor.project.clone(),
-                    });
+                    let audio = audio_sources(&editor.project, &editor.library);
+                    let project = editor.project.clone();
+                    self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
                 }
             }
         });
@@ -457,5 +512,58 @@ mod tests {
         dialog.path = Some("C:/rushes/film.mp4".into());
         assert_eq!(dialog.blocker(&editor, true, false), None);
         assert!(dialog.blocker(&editor, false, false).unwrap().contains("GPU"));
+    }
+
+    /// The whole way, on a real render: a clip in two parts and its sound become
+    /// one file at the same place.
+    #[test]
+    fn events_are_replaced_with_their_render() {
+        let Some(gpu) = vegars_render::headless_device() else { return };
+        let dir = std::env::temp_dir().join(format!("vegars-precompose-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut editor = Editor::default();
+        (editor.project.settings.width, editor.project.settings.height) = (320, 180);
+        editor.generate_test_clips();
+        editor.set_selection(editor.project.tracks[0].events[..2].iter().map(|event| event.id).collect());
+        let before = editor.project.clone();
+        let mut dialog = RenderDialog::default();
+        let mut run = |editor: &mut Editor, name: &str, change: bool| {
+            let events = precompose(&editor.project, editor.selection()).unwrap();
+            dialog.queue_precomposition(editor, events, dir.join(name), true);
+            assert!(dialog.queue.is_busy(), "{}", editor.status);
+            if change {
+                editor.split(std::time::Instant::now());
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while dialog.queue.is_busy() || editor.precompositions.are_waiting() || editor.library.is_busy() {
+                assert!(std::time::Instant::now() < deadline, "{}", editor.status);
+                if let Some(ended) = dialog.queue.update(Some(gpu.clone()), || {}) {
+                    assert_eq!(ended.outcome, Outcome::Finished, "{}", ended.text);
+                    editor.precomposed(ended.path, ended.replaces.unwrap());
+                }
+                editor.poll_media();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        };
+
+        run(&mut editor, "ouverture.mp4", false);
+        // Two clips with their sounds: four events made way for two.
+        assert_eq!(editor.project.all_events().count(), before.all_events().count() - 2, "{}", editor.status);
+        let picture = editor.project.tracks[0].events[0].clone();
+        assert_eq!((picture.start, picture.length), (Time::ZERO, Time::from_secs(10)));
+        assert_eq!(picture.name, "ouverture");
+        assert_eq!(editor.selection().len(), 2);
+        let info = editor.project.media(picture.media.unwrap()).unwrap();
+        assert!((info.duration.as_secs_f64() - 10.0).abs() < 0.1 && info.audio.len() == 1);
+        editor.undo();
+        assert_eq!(editor.project, before);
+
+        // Cut meanwhile: the file no longer shows what is on the timeline.
+        editor.set_selection(before.tracks[0].events[..1].iter().map(|event| event.id).collect());
+        editor.cursor = Time::from_secs(3);
+        run(&mut editor, "autre.mp4", true);
+        assert!(editor.status.contains("ont changé"), "{}", editor.status);
+        assert!(editor.project.media.is_empty() && dir.join("autre.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
