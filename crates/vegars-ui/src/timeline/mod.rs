@@ -7,6 +7,7 @@ pub mod headers;
 pub mod hit;
 pub mod interaction;
 pub mod layout;
+pub mod markers;
 pub mod menus;
 pub mod ruler;
 pub mod view;
@@ -19,6 +20,7 @@ use self::headers::HeaderState;
 use self::hit::{hit_test_with, Zone};
 use self::interaction::Interaction;
 use self::layout::Layout;
+use self::markers::{Mark, Rename};
 use self::menus::ContextTarget;
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
@@ -33,6 +35,8 @@ pub struct TimelinePanel {
     headers: HeaderState,
     /// What the open context menu is about.
     context: Option<ContextTarget>,
+    /// The marker or region being renamed.
+    renaming: Option<Rename>,
     /// Where a media file being dragged over the timeline would land.
     drop_line: Option<vegars_core::Time>,
 }
@@ -51,6 +55,11 @@ impl TimelinePanel {
 
         let hover = self.handle_pointer(ui, editor, &layout, now);
         self.paint(ui, editor, &layout, now, hover);
+        if let Some(mut rename) = self.renaming.take() {
+            if rename.show(ui, editor, &layout) {
+                self.renaming = Some(rename);
+            }
+        }
         headers::show(ui, editor, &layout, &mut self.headers);
         headers::show_corner(ui, editor, &layout);
         show_scrollbar(ui, editor, &layout);
@@ -101,7 +110,10 @@ impl TimelinePanel {
         }
         if response.double_clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                double_click(editor, layout, pos);
+                match markers::hit(&editor.project, layout, &editor.view, pos) {
+                    Some(hit) => self.renaming = Rename::new(&editor.project, hit.mark),
+                    None => double_click(editor, layout, pos),
+                }
             }
         }
 
@@ -127,7 +139,11 @@ impl TimelinePanel {
             }
         }
         if let Some(target) = self.context {
-            response.context_menu(|ui| menus::show(ui, editor, target, now));
+            response.context_menu(|ui| {
+                if let Some(mark) = menus::show(ui, editor, target, now) {
+                    self.renaming = Rename::new(&editor.project, mark);
+                }
+            });
         }
 
         let hover = if self.interaction.is_dragging() {
@@ -135,7 +151,15 @@ impl TimelinePanel {
         } else {
             response.hover_pos().and_then(|pos| hit_at(editor, layout, pos))
         };
-        if self.interaction.is_slipping() {
+        let hovered_mark = response
+            .hover_pos()
+            .filter(|_| !self.interaction.is_dragging())
+            .and_then(|pos| markers::hit(&editor.project, layout, &editor.view, pos));
+        if let Some(part) = self.interaction.dragged_mark() {
+            ui.ctx().set_cursor_icon(markers::cursor_for(part, true));
+        } else if let Some(hit) = hovered_mark {
+            ui.ctx().set_cursor_icon(markers::cursor_for(hit.part, false));
+        } else if self.interaction.is_slipping() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
         } else if self.interaction.is_moving_events() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
@@ -150,6 +174,9 @@ impl TimelinePanel {
     /// What a right-click at `pos` is about. Right-clicking an event that is
     /// not selected selects it, so that the menu acts on what was clicked.
     fn context_target(&self, editor: &mut Editor, layout: &Layout, pos: egui::Pos2) -> ContextTarget {
+        if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
+            return ContextTarget::Mark(hit.mark);
+        }
         match hit_at(editor, layout, pos) {
             Some(hit) => {
                 if !editor.is_selected(hit.event) {
@@ -174,6 +201,15 @@ impl TimelinePanel {
         modifiers: egui::Modifiers,
         now: Instant,
     ) {
+        // On a marker, the cursor goes right to it and the selection is kept.
+        if let Some(mark @ Mark::Marker(_)) =
+            markers::hit(&editor.project, layout, &editor.view, pos).map(|hit| hit.mark)
+        {
+            if let Some((time, _)) = mark.span(&editor.project) {
+                editor.seek(now, time);
+            }
+            return;
+        }
         // The pan/crop button of a video event opens its controls.
         if let Some(hit) = hit_at(editor, layout, pos) {
             let track = &editor.project.tracks[hit.track_index];
@@ -342,4 +378,137 @@ fn show_scrollbar(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
     let color = if response.hovered() || response.dragged() { theme::TEXT_DIM } else { theme::BORDER };
     ui.painter().rect_filled(bar, 0.0, theme::PANEL);
     ui.painter().rect_filled(thumb, 3.0, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Event, Key, Modifiers, Pos2};
+    use vegars_core::{ops, Time};
+
+    use super::*;
+
+    /// The timeline panel alone in a window, driven by real input events.
+    struct Window {
+        ctx: egui::Context,
+        panel: TimelinePanel,
+        editor: Editor,
+        time: f64,
+    }
+
+    impl Window {
+        fn new() -> Self {
+            let mut editor = Editor::default();
+            editor.view.pixels_per_second = 10.0;
+            Self { ctx: egui::Context::default(), panel: TimelinePanel::default(), editor, time: 0.0 }
+        }
+
+        fn frame(&mut self, events: Vec<Event>) {
+            self.time += 0.02;
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(1214.0, 600.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let (panel, editor) = (&mut self.panel, &mut self.editor);
+            let output = self.ctx.run_ui(input, |ui| panel.show(ui, editor, Instant::now()));
+            output.drop_without_applying_deltas();
+        }
+
+        fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+            let modifiers = Modifiers::NONE;
+            self.frame(vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]);
+        }
+
+        fn click(&mut self, pos: Pos2, button: PointerButton) {
+            self.button(pos, button, true);
+            self.button(pos, button, false);
+        }
+
+        fn key(&mut self, key: Key) {
+            let modifiers = Modifiers::NONE;
+            self.frame(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+        }
+
+        /// A point of the marker bar.
+        fn on_bar(&self, seconds: f32) -> Pos2 {
+            pos2(layout::HEADER_WIDTH + seconds * 10.0, 8.0)
+        }
+
+        fn label(&self) -> &str {
+            &self.editor.project.markers[0].label
+        }
+    }
+
+    #[test]
+    fn a_marker_is_renamed_by_double_clicking_it() {
+        let mut window = Window::new();
+        ops::add_marker(&mut window.editor.project, Time::from_secs(20), "").unwrap();
+        window.frame(vec![]);
+        let flag = window.on_bar(20.5);
+
+        window.click(flag, PointerButton::Primary);
+        assert_eq!(window.editor.cursor, Time::from_secs(20));
+        window.click(flag, PointerButton::Primary);
+        window.frame(vec![Event::Text("refrain".to_owned())]);
+        assert_eq!(window.label(), "");
+        window.key(Key::Enter);
+        window.frame(vec![]);
+        assert_eq!(window.label(), "refrain");
+        assert!(window.panel.renaming.is_none());
+
+        // Escape gives up. The pause keeps this from being a triple click.
+        window.time += 2.0;
+        window.click(flag, PointerButton::Primary);
+        window.click(flag, PointerButton::Primary);
+        window.frame(vec![Event::Text("x".to_owned())]);
+        window.key(Key::Escape);
+        window.frame(vec![]);
+        assert!(window.panel.renaming.is_none());
+        assert_eq!(window.label(), "refrain");
+
+        // The old label is selected: typing replaces it.
+        window.time += 2.0;
+        window.click(flag, PointerButton::Primary);
+        window.click(flag, PointerButton::Primary);
+        window.frame(vec![Event::Text("couplet".to_owned())]);
+        window.key(Key::Enter);
+        assert_eq!(window.label(), "couplet");
+        window.editor.undo();
+        assert_eq!(window.label(), "refrain");
+        window.editor.undo();
+        assert_eq!((window.label(), window.editor.undo_label()), ("", None));
+    }
+
+    #[test]
+    fn a_marker_is_dragged_with_the_mouse_and_a_drag_elsewhere_selects_time() {
+        let mut window = Window::new();
+        ops::add_marker(&mut window.editor.project, Time::from_secs(20), "").unwrap();
+        window.frame(vec![]);
+
+        let drag = |window: &mut Window, from: f32, to: f32| {
+            window.button(window.on_bar(from), PointerButton::Primary, true);
+            window.frame(vec![Event::PointerMoved(window.on_bar((from + to) / 2.0))]);
+            window.frame(vec![Event::PointerMoved(window.on_bar(to))]);
+            window.button(window.on_bar(to), PointerButton::Primary, false);
+        };
+        drag(&mut window, 20.5, 40.5);
+        assert_eq!(window.editor.project.markers[0].time, Time::from_secs(40));
+        assert_eq!(window.editor.time_selection, None);
+        drag(&mut window, 50.0, 60.0);
+        assert_eq!(window.editor.project.markers[0].time, Time::from_secs(40));
+        assert_eq!(window.editor.time_selection, Some((Time::from_secs(50), Time::from_secs(60))));
+    }
+
+    #[test]
+    fn a_right_click_on_a_region_is_about_the_region() {
+        let mut window = Window::new();
+        let region = ops::add_region(&mut window.editor.project, Time::from_secs(10), Time::from_secs(20), "").unwrap();
+        window.frame(vec![]);
+
+        window.click(window.on_bar(15.0), PointerButton::Secondary);
+        assert_eq!(window.panel.context, Some(ContextTarget::Mark(Mark::Region(region))));
+        window.click(window.on_bar(30.0), PointerButton::Secondary);
+        assert!(matches!(window.panel.context, Some(ContextTarget::Lane { track_index: None, .. })));
+    }
 }
