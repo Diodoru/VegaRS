@@ -51,6 +51,7 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
         ("Couper", "Ctrl+X", Action::Cut),
         ("Copier", "Ctrl+C", Action::Copy),
         ("Coller au curseur", "Ctrl+V", Action::Paste),
+        ("Coller les attributs...", "Ctrl+Maj+V", Action::PasteAttributes),
         ("Dupliquer", "Ctrl+D", Action::Duplicate),
     ] {
         if entry(ui, text, shortcut) {

@@ -1,4 +1,5 @@
-//! Clipboard commands of the editor: cut, copy, paste and duplicate.
+//! Clipboard commands of the editor: cut, copy, paste, duplicate and paste
+//! attributes.
 //!
 //! The copied events live in the editor. The clipboard of the system only
 //! receives their names: that is a courtesy to other applications, and what
@@ -8,7 +9,7 @@
 use std::collections::HashSet;
 use std::time::Instant;
 
-use vegars_core::ops::{self, Clipboard};
+use vegars_core::ops::{self, AttributeSet, Clipboard};
 use vegars_core::{EventId, Project, Time, TrackId};
 
 use crate::editor::Editor;
@@ -86,11 +87,32 @@ impl Editor {
         }
         done
     }
+
+    /// `Ctrl+Shift+V`: ask which attributes of the copied events the
+    /// selected ones should take, when there are both.
+    pub fn ask_attributes(&mut self) {
+        if self.clipboard.is_none() {
+            self.status = "Coller les attributs : copiez d'abord un événement".to_owned();
+        } else if self.selection().is_empty() {
+            self.status = "Coller les attributs : sélectionnez les événements à modifier".to_owned();
+        } else {
+            self.attributes_requested = true;
+        }
+    }
+
+    /// Give the selected events the chosen attributes of the copied ones.
+    pub fn paste_attributes(&mut self, attributes: AttributeSet) -> bool {
+        let Some(clipboard) = self.clipboard.clone() else { return false };
+        let ids = self.selection().to_vec();
+        self.apply_with("Coller les attributs", move |project| {
+            ops::paste_attributes(project, &ids, &clipboard, attributes)
+        })
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use vegars_core::TrackKind;
+    use vegars_core::{Edit, TrackKind};
 
     use super::*;
 
@@ -186,6 +208,8 @@ mod tests {
         let before = editor.project.clone();
         editor.paste_at_cursor(Instant::now());
         assert!(editor.status.starts_with("Le presse-papiers est vide"));
+        editor.ask_attributes();
+        assert!(editor.status.contains("copiez d'abord"));
 
         editor.clear_selection();
         editor.cut_selection();
@@ -197,7 +221,29 @@ mod tests {
         editor.select_only(picture);
         editor.copy_selection();
         editor.clear_selection();
+        editor.ask_attributes();
+        assert!(!editor.attributes_requested && editor.status.contains("sélectionnez"));
         // A failed copy does not empty the clipboard.
         assert!(!editor.copy_selection() && editor.clipboard.is_some());
+    }
+
+    #[test]
+    fn attributes_are_pasted_on_the_whole_selection_in_one_step() {
+        let (mut editor, picture, _) = editor_with_clips();
+        editor.apply(Edit::SetEventGain { ids: vec![picture], gain: 0.25 });
+        editor.select_only(picture);
+        editor.copy_selection();
+        let others: Vec<EventId> = editor.project.tracks[0].events[1..3].iter().map(|event| event.id).collect();
+        editor.set_selection(others.clone());
+        editor.ask_attributes();
+        assert!(editor.attributes_requested);
+
+        assert!(editor.paste_attributes(AttributeSet::default()));
+        let gains =
+            |editor: &Editor| -> Vec<f32> { others.iter().map(|id| editor.project.event(*id).unwrap().gain).collect() };
+        assert_eq!(gains(&editor), vec![0.25, 0.25]);
+        assert_eq!(editor.selection(), others);
+        editor.undo();
+        assert_eq!(gains(&editor), vec![1.0, 1.0]);
     }
 }

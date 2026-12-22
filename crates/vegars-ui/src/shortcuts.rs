@@ -29,6 +29,8 @@ pub enum Action {
     Copy,
     /// `Ctrl+V`: paste the copied events at the cursor.
     Paste,
+    /// `Ctrl+Shift+V`: open the "Coller les attributs" window.
+    PasteAttributes,
     Duplicate,
     ToggleAutoRipple,
     ToggleSnapping,
@@ -61,7 +63,7 @@ pub enum Action {
 ///
 /// `Ctrl+C`, `Ctrl+X` and `Ctrl+V` are not here: they never arrive as keys
 /// (see [`clipboard_actions`]).
-const BINDINGS: [(Modifiers, Key, Action); 41] = [
+const BINDINGS: [(Modifiers, Key, Action); 42] = [
     (Modifiers::ALT, Key::OpenBracket, Action::TrimStart),
     (Modifiers::ALT, Key::CloseBracket, Action::TrimEnd),
     (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::S, Action::File(FileAction::SaveAs)),
@@ -71,6 +73,7 @@ const BINDINGS: [(Modifiers, Key, Action); 41] = [
     (Modifiers::COMMAND, Key::Z, Action::Undo),
     (Modifiers::COMMAND, Key::Y, Action::Redo),
     (Modifiers::COMMAND, Key::A, Action::SelectAll),
+    (Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::V, Action::PasteAttributes),
     (Modifiers::COMMAND, Key::D, Action::Duplicate),
     (Modifiers::COMMAND, Key::L, Action::ToggleAutoRipple),
     (Modifiers::NONE, Key::F8, Action::ToggleSnapping),
@@ -162,6 +165,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
             editor.copy_selection();
         }
         Action::Paste => editor.paste_at_cursor(now),
+        Action::PasteAttributes => editor.ask_attributes(),
         Action::Duplicate => editor.duplicate_selection(),
         Action::ToggleAutoRipple => editor.toggle_auto_ripple(),
         Action::ToggleSnapping => editor.toggle_snapping(),
@@ -204,6 +208,7 @@ mod tests {
         let position = |wanted: Action| BINDINGS.iter().position(|binding| binding.2 == wanted).unwrap();
         assert!(position(Action::ToggleAutoRipple) < position(Action::ShuttleForward));
         assert!(position(Action::Redo) < position(Action::Undo));
+        assert!(position(Action::PasteAttributes) < position(Action::ToggleEnvelopes));
         // Ctrl+Maj+S before Ctrl+S, itself before S.
         assert!(position(Action::File(FileAction::SaveAs)) < position(Action::File(FileAction::Save)));
         assert!(position(Action::File(FileAction::Save)) < position(Action::Split));
