@@ -7,9 +7,16 @@
 //! forward, behind it when playing in reverse. All frames share one
 //! least-recently-used cache bounded in bytes, so scrubbing back to a place
 //! just visited is instant.
+//!
+//! A picture can need several frames of one media at once: both sides of a
+//! crossfade between two parts of a recording, for example. Each then has its
+//! own decoder, that follows it from picture to picture ([`choose_lane`]).
+//!
+//! [`FramePool`] is the counterpart for exports, which wait for each frame.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 
@@ -26,6 +33,35 @@ const REVERSE_BATCH: i64 = 48;
 const NEAREST: i64 = 6;
 /// Default memory budget of the cache.
 pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
+
+/// Decoders a single media can have.
+const LANES: usize = 4;
+/// Files [`FramePool`] keeps open.
+const OPEN_READERS: usize = 8;
+
+/// Where a decoder of a media is, to choose which one reads a frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Lane {
+    /// Frame last asked from it.
+    target: i64,
+    /// Picture it was last used for.
+    picture: u64,
+}
+
+/// Which decoder should read the frame `target` for `picture`: the closest
+/// one that is not busy with another frame of the same picture. `None` when a
+/// new one should be opened.
+fn choose_lane(lanes: &[Lane], picture: u64, target: i64) -> Option<usize> {
+    let closest = |free: &dyn Fn(&Lane) -> bool| {
+        let candidates = lanes.iter().enumerate().filter(|(_, lane)| free(lane));
+        candidates.min_by_key(|(_, lane)| lane.target.abs_diff(target)).map(|(index, _)| index)
+    };
+    lanes
+        .iter()
+        .position(|lane| lane.target == target)
+        .or_else(|| closest(&|lane| lane.picture != picture))
+        .or_else(|| if lanes.len() < LANES { None } else { closest(&|_| true) })
+}
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
 type Key = (Arc<Path>, i64);
@@ -44,6 +80,10 @@ struct Store {
 }
 
 impl Store {
+    fn new(budget: usize) -> Self {
+        Self { frames: HashMap::new(), recency: VecDeque::new(), bytes: 0, budget }
+    }
+
     fn touch(&mut self, key: &Key) {
         if let Some(position) = self.recency.iter().rposition(|recent| recent == key) {
             self.recency.remove(position);
@@ -99,6 +139,7 @@ struct Shared {
 }
 
 struct Worker {
+    lane: Lane,
     request: Arc<(Mutex<Request>, Condvar)>,
     /// `Some` once the file is opened; `Err` if it has no readable video.
     info: Arc<Mutex<Option<Result<StreamInfo, ()>>>>,
@@ -107,7 +148,10 @@ struct Worker {
 
 pub struct FrameCache {
     shared: Arc<Shared>,
-    workers: Mutex<HashMap<PathBuf, Worker>>,
+    /// The decoders of each media; there is always at least one in a list.
+    workers: Mutex<HashMap<PathBuf, Vec<Worker>>>,
+    /// Number of the picture being composited.
+    picture: AtomicU64,
 }
 
 impl Default for FrameCache {
@@ -119,10 +163,10 @@ impl Default for FrameCache {
 impl FrameCache {
     /// A cache holding at most `budget` bytes of decoded frames.
     pub fn with_budget(budget: usize) -> Self {
-        let store = Store { frames: HashMap::new(), recency: VecDeque::new(), bytes: 0, budget };
         Self {
-            shared: Arc::new(Shared { store: Mutex::new(store), waker: Mutex::new(None) }),
+            shared: Arc::new(Shared { store: Mutex::new(Store::new(budget)), waker: Mutex::new(None) }),
             workers: Mutex::new(HashMap::new()),
+            picture: AtomicU64::new(0),
         }
     }
 
@@ -133,7 +177,7 @@ impl FrameCache {
 
     /// Stream properties of `path`, once its decoding thread has opened it.
     pub fn info(&self, path: &Path) -> Option<StreamInfo> {
-        lock(&self.workers).get(path).and_then(|worker| (*lock(&worker.info))?.ok())
+        lock(&self.workers).get(path).and_then(|workers| (*lock(&workers.first()?.info))?.ok())
     }
 
     /// Name of the GPU back-end decoding `path`, once known. `None` while it
@@ -144,13 +188,23 @@ impl FrameCache {
 
     /// Whether `path` turned out to have no readable video.
     pub fn has_failed(&self, path: &Path) -> bool {
-        lock(&self.workers).get(path).is_some_and(|worker| matches!(*lock(&worker.info), Some(Err(()))))
+        lock(&self.workers).get(path).is_some_and(|workers| Self::cannot_open(workers))
     }
 
     /// Try the files that could not be opened again the next time they are
     /// asked for: they may have come back, with an external drive for example.
     pub fn retry_failed(&self) {
-        lock(&self.workers).retain(|_, worker| !matches!(*lock(&worker.info), Some(Err(()))));
+        lock(&self.workers).retain(|_, workers| !Self::cannot_open(workers));
+    }
+
+    fn cannot_open(workers: &[Worker]) -> bool {
+        workers.first().is_some_and(|worker| matches!(*lock(&worker.info), Some(Err(()))))
+    }
+
+    /// Start asking for the frames of another picture. Those asked for until
+    /// the next call are needed together.
+    pub fn next_picture(&self) {
+        self.picture.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Bytes of decoded frames currently held.
@@ -164,11 +218,19 @@ impl FrameCache {
     /// enough is ready: ask again when woken.
     pub fn frame(&self, path: &Path, source: Time, reverse: bool) -> Option<Arc<VideoFrame>> {
         let mut workers = lock(&self.workers);
-        let worker = workers.entry(path.to_owned()).or_insert_with(|| self.spawn(path));
-        let info = (*lock(&worker.info))?.ok()?;
+        let workers = workers.entry(path.to_owned()).or_insert_with(|| vec![self.spawn(path)]);
+        let info = (*lock(&workers.first()?.info))?.ok()?;
         let target =
             if info.still { 0 } else { (source.as_secs_f64().max(0.0) * info.frame_rate + 1e-6).floor() as i64 };
         {
+            let picture = self.picture.load(Ordering::Relaxed);
+            let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
+            let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
+                workers.push(self.spawn(path));
+                workers.len() - 1
+            });
+            let worker = &mut workers[index];
+            worker.lane = Lane { target, picture };
             let (request, wake) = &*worker.request;
             let mut request = lock(request);
             if request.target != target || request.reverse != reverse || request.generation == 0 {
@@ -178,7 +240,6 @@ impl FrameCache {
                 wake.notify_one();
             }
         }
-        drop(workers);
 
         let path: Arc<Path> = Arc::from(path);
         let mut store = lock(&self.shared.store);
@@ -196,18 +257,19 @@ impl FrameCache {
             .name("vegars-video".to_owned())
             .spawn(move || decode_loop(&path, &shared, &worker_request, &worker_info))
             .ok();
-        Worker { request, info, thread }
+        // Not used for any picture yet.
+        Worker { lane: Lane { target: 0, picture: u64::MAX }, request, info, thread }
     }
 }
 
 impl Drop for FrameCache {
     fn drop(&mut self) {
         let mut workers = lock(&self.workers);
-        for worker in workers.values() {
+        for worker in workers.values().flatten() {
             lock(&worker.request.0).shutdown = true;
             worker.request.1.notify_all();
         }
-        for worker in workers.values_mut() {
+        for worker in workers.values_mut().flatten() {
             if let Some(thread) = worker.thread.take() {
                 let _ = thread.join();
             }
@@ -312,6 +374,92 @@ fn decode_loop(
     }
 }
 
+/// A file opened by a [`FramePool`].
+struct OpenReader {
+    path: Arc<Path>,
+    lane: Lane,
+    reader: VideoReader,
+}
+
+/// Frames read on demand and waited for: what an export needs.
+///
+/// The frames decoded on the way to the one asked for are kept for a while,
+/// so that playing a video backwards does not decode it from the previous key
+/// frame again for each frame.
+pub struct FramePool {
+    store: Store,
+    /// Open files, least recently used first.
+    readers: Vec<OpenReader>,
+    /// Files that cannot be read.
+    failed: HashSet<PathBuf>,
+    picture: u64,
+}
+
+impl Default for FramePool {
+    fn default() -> Self {
+        Self::with_budget(DEFAULT_BUDGET)
+    }
+}
+
+impl FramePool {
+    /// A pool keeping at most `budget` bytes of decoded frames.
+    pub fn with_budget(budget: usize) -> Self {
+        Self { store: Store::new(budget), readers: Vec::new(), failed: HashSet::new(), picture: 0 }
+    }
+
+    /// See [`FrameCache::next_picture`].
+    pub fn next_picture(&mut self) {
+        self.picture += 1;
+    }
+
+    /// The frame of `path` shown at `source`, a position in the media. `None`
+    /// for a file without readable picture.
+    pub fn frame(&mut self, path: &Path, source: Time) -> Option<Arc<VideoFrame>> {
+        let index = self.reader_for(path, source)?;
+        // The most recently used goes last.
+        let mut open = self.readers.remove(index);
+        let target = open.reader.frame_index_at(source);
+        open.lane = Lane { target, picture: self.picture };
+        let cached = self.store.get(&(Arc::clone(&open.path), target));
+        let frame = cached.or_else(|| {
+            let (store, path) = (&mut self.store, &open.path);
+            let mut keep = |frame: &Arc<VideoFrame>| store.insert((Arc::clone(path), frame.index), Arc::clone(frame));
+            open.reader.read_to(target, &mut keep).ok().flatten()
+        });
+        self.readers.push(open);
+        frame
+    }
+
+    /// Index of the reader of `path` to use for `source`, opened if needed.
+    fn reader_for(&mut self, path: &Path, source: Time) -> Option<usize> {
+        let (indices, lanes): (Vec<usize>, Vec<Lane>) = self
+            .readers
+            .iter()
+            .enumerate()
+            .filter(|(_, open)| *open.path == *path)
+            .map(|(index, open)| (index, open.lane))
+            .unzip();
+        if let Some(first) = indices.first() {
+            let target = self.readers[*first].reader.frame_index_at(source);
+            if let Some(chosen) = choose_lane(&lanes, self.picture, target) {
+                return Some(indices[chosen]);
+            }
+        }
+        if self.failed.contains(path) {
+            return None;
+        }
+        let Ok(reader) = VideoReader::open_accelerated(path) else {
+            self.failed.insert(path.to_owned());
+            return None;
+        };
+        if self.readers.len() >= OPEN_READERS {
+            self.readers.remove(0);
+        }
+        self.readers.push(OpenReader { path: Arc::from(path), lane: Lane { target: 0, picture: u64::MAX }, reader });
+        Some(self.readers.len() - 1)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::time::{Duration, Instant};
@@ -362,7 +510,7 @@ mod tests {
     fn the_store_evicts_the_least_recently_used_frames_by_size() {
         let path: Arc<Path> = Arc::from(Path::new("clip.mp4"));
         let key = |index: i64| (Arc::clone(&path), index);
-        let mut store = Store { frames: HashMap::new(), recency: VecDeque::new(), bytes: 0, budget: 300 };
+        let mut store = Store::new(300);
         for index in 0..3 {
             store.insert(key(index), blank(index, 100));
         }
@@ -378,6 +526,83 @@ mod tests {
         // A frame larger than the whole budget still gets in, alone.
         store.insert(key(9), blank(9, 1000));
         assert_eq!((store.frames.len(), store.bytes), (1, 1000));
+    }
+
+    #[test]
+    fn each_part_of_a_picture_keeps_its_own_decoder() {
+        let lane = |target, picture| Lane { target, picture };
+        // The first use, then the frames that follow, forwards or backwards.
+        assert_eq!(choose_lane(&[], 1, 40), None);
+        assert_eq!(choose_lane(&[lane(40, 1)], 2, 41), Some(0));
+        assert_eq!(choose_lane(&[lane(40, 1)], 2, 39), Some(0));
+        // A cut to somewhere else in the same media does not need another one.
+        assert_eq!(choose_lane(&[lane(40, 1)], 2, 9000), Some(0));
+        // A crossfade does, and each side then finds its own.
+        assert_eq!(choose_lane(&[lane(41, 2)], 2, 9000), None);
+        assert_eq!(choose_lane(&[lane(41, 2), lane(9000, 2)], 3, 42), Some(0));
+        assert_eq!(choose_lane(&[lane(42, 3), lane(9000, 2)], 3, 9001), Some(1));
+        // The very same frame twice in a picture is read once.
+        assert_eq!(choose_lane(&[lane(42, 3)], 3, 42), Some(0));
+        // There is a limit: past it they are shared.
+        let busy = [lane(0, 5), lane(100, 5), lane(200, 5), lane(300, 5)];
+        assert_eq!(choose_lane(&busy, 5, 190), Some(2));
+    }
+
+    #[test]
+    fn a_pool_reads_two_places_of_a_file_and_reads_backwards_from_memory() {
+        let Some(path) = testutil::make_test_video("pool.mp4", 4.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut pool = FramePool::default();
+        let at = |frame: i64| secs((frame as f64 + 0.5) / 25.0);
+        for step in 0..10 {
+            pool.next_picture();
+            assert_eq!(pool.frame(&path, at(5 + step)).unwrap().index, 5 + step);
+            assert_eq!(pool.frame(&path, at(80 + step)).unwrap().index, 80 + step);
+        }
+        assert_eq!(pool.readers.len(), 2);
+
+        // Backwards: read once, then everything is in memory.
+        let mut pool = FramePool::default();
+        for target in (20..60).rev() {
+            pool.next_picture();
+            assert_eq!(pool.frame(&path, at(target)).unwrap().index, target);
+        }
+        assert_eq!(pool.readers.len(), 1);
+        assert_eq!(pool.readers[0].reader.position(), Some(59), "it never had to go back");
+        drop(pool);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_pool_does_not_insist_on_files_it_cannot_read() {
+        let mut pool = FramePool::default();
+        let path = Path::new("Z:/vegars/missing.mp4");
+        assert!(pool.frame(path, Time::ZERO).is_none() && pool.frame(path, Time::ZERO).is_none());
+        assert!(pool.failed.contains(path));
+    }
+
+    #[test]
+    fn two_places_of_a_media_are_both_prefetched() {
+        let Some(path) = testutil::make_test_video("lanes.mp4", 4.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            cache.next_picture();
+            let both = [0.4, 3.0].map(|at| cache.frame(&path, secs(at), false).map(|frame| frame.index));
+            if both == [Some(10), Some(75)] {
+                break;
+            }
+            assert!(Instant::now() < deadline, "{both:?}");
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(lock(&cache.workers)[&path].len(), 2);
+        drop(cache);
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

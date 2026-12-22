@@ -38,7 +38,11 @@ const BLUR_TAPS: f32 = 16.0;
 pub trait FrameSource {
     /// The frame of `media` at `source`, or `None` if it is not available
     /// (yet): the compositor then keeps showing the last frame of that media.
-    fn frame(&mut self, media: MediaId, source: Time) -> Option<Arc<VideoFrame>>;
+    /// `reversed` tells that the media is played backwards on the timeline.
+    fn frame(&mut self, media: MediaId, source: Time, reversed: bool) -> Option<Arc<VideoFrame>>;
+
+    /// Called before the frames of each picture are asked for.
+    fn next_picture(&mut self) {}
 }
 
 /// Uniform block of the shaders (see `shader.wgsl`).
@@ -489,8 +493,8 @@ impl Compositor {
                 params.row0[3] = picture.mode;
                 Some((params, Some(picture), frame_aspect))
             }
-            LayerContent::Media { media, source } => {
-                let frame = match frames.frame(*media, *source) {
+            LayerContent::Media { media, source, reversed } => {
+                let frame = match frames.frame(*media, *source, *reversed) {
                     Some(frame) => {
                         self.last.insert(*media, Arc::clone(&frame));
                         frame
@@ -514,6 +518,7 @@ impl Compositor {
     pub fn render(&mut self, scene: &Scene, frames: &mut dyn FrameSource, blur_scale: f32) {
         let Some(mut targets) = self.targets.take() else { return };
         let size = targets.size;
+        frames.next_picture();
         let frame_aspect = size.0 as f32 / size.1 as f32;
         let blur_radius = |fx: &VideoFx, amount: f32| fx.blur * blur_scale * amount;
 
