@@ -107,6 +107,20 @@ impl EventContent {
         }
     }
 
+    /// The look of a subtitle, without text: small and outlined, at the bottom
+    /// of a frame of the given aspect ratio.
+    pub fn subtitle(frame_aspect: f32) -> Self {
+        EventContent::Text {
+            text: String::new(),
+            // The size is a fraction of the height: a tall and narrow frame
+            // needs a smaller one for the lines to fit.
+            size: 0.055 * frame_aspect.clamp(0.3, 1.0),
+            color: [0xFF; 4],
+            position: [0.5, 0.88],
+            style: TextStyle { outline_width: 0.08, ..TextStyle::default() },
+        }
+    }
+
     /// Whether the event is generated rather than read from a media file.
     pub fn is_generated(&self) -> bool {
         !matches!(self, EventContent::Media)
