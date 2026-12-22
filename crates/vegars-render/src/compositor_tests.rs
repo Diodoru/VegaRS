@@ -16,7 +16,7 @@ use crate::testutil::device;
 struct Frames(HashMap<MediaId, Arc<VideoFrame>>);
 
 impl FrameSource for Frames {
-    fn frame(&mut self, media: MediaId, _source: Time) -> Option<Arc<VideoFrame>> {
+    fn frame(&mut self, media: MediaId, _source: Time, _reversed: bool) -> Option<Arc<VideoFrame>> {
         self.0.get(&media).cloned()
     }
 }
@@ -71,7 +71,7 @@ fn track(layers: Vec<Layer>) -> TrackScene {
 
 fn media(id: u64) -> Layer {
     Layer {
-        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO },
+        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false },
         gain: 1.0,
         fx: VideoFx::default(),
         transform: Transform2D::default(),

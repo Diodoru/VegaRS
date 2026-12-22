@@ -23,8 +23,13 @@ struct CachedFrames<'a> {
 }
 
 impl FrameSource for CachedFrames<'_> {
-    fn frame(&mut self, media: MediaId, source: Time) -> Option<Arc<VideoFrame>> {
-        self.cache.frame(&self.project.media(media)?.path, source, self.reverse)
+    fn frame(&mut self, media: MediaId, source: Time, reversed: bool) -> Option<Arc<VideoFrame>> {
+        // Playing a reversed event backwards goes forward in its media.
+        self.cache.frame(&self.project.media(media)?.path, source, self.reverse != reversed)
+    }
+
+    fn next_picture(&mut self) {
+        self.cache.next_picture();
     }
 }
 

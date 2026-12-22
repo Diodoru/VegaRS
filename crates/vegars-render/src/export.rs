@@ -14,7 +14,7 @@ use std::thread;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
 use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
-use vegars_media::{ExportSettings, Mp4Encoder, PcmStore, VideoFrame, VideoReader, EXPORT_AUDIO_RATE};
+use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
 use crate::scene::build_scene;
@@ -120,20 +120,16 @@ pub enum Outcome {
 /// Frames for the compositor, decoded on demand and waited for.
 struct BlockingFrames<'a> {
     project: &'a Project,
-    /// `None` for a media that could not be opened.
-    readers: HashMap<MediaId, Option<VideoReader>>,
+    pool: FramePool,
 }
 
 impl FrameSource for BlockingFrames<'_> {
-    fn frame(&mut self, media: MediaId, source: Time) -> Option<Arc<VideoFrame>> {
-        let project = self.project;
-        let reader = self
-            .readers
-            .entry(media)
-            .or_insert_with(|| VideoReader::open_accelerated(&project.media(media)?.path).ok())
-            .as_mut()?;
-        let index = reader.frame_index_at(source);
-        reader.frame_at(index).ok().flatten()
+    fn frame(&mut self, media: MediaId, source: Time, _reversed: bool) -> Option<Arc<VideoFrame>> {
+        self.pool.frame(&self.project.media(media)?.path, source)
+    }
+
+    fn next_picture(&mut self) {
+        self.pool.next_picture();
     }
 }
 
@@ -169,7 +165,7 @@ fn render_to_file(
     let mut encoder = Mp4Encoder::create(&request.path, &settings).map_err(|error| error.to_string())?;
     let mut compositor = Compositor::new(device, queue);
     compositor.resize(settings.width, settings.height);
-    let mut frames = BlockingFrames { project: &request.project, readers: HashMap::new() };
+    let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
     let mut stretched = StretchCache::default();
