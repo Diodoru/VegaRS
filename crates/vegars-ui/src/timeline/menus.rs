@@ -47,7 +47,18 @@ fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
 /// Menu of an event. It acts on the selection, which contains the event
 /// that was right-clicked.
 fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
-    if entry(ui, "Couper au curseur", "S") {
+    for (text, shortcut, action) in [
+        ("Couper", "Ctrl+X", Action::Cut),
+        ("Copier", "Ctrl+C", Action::Copy),
+        ("Coller au curseur", "Ctrl+V", Action::Paste),
+        ("Dupliquer", "Ctrl+D", Action::Duplicate),
+    ] {
+        if entry(ui, text, shortcut) {
+            shortcuts::run(editor, action, now);
+        }
+    }
+    ui.separator();
+    if entry(ui, "Découper au curseur", "S") {
         shortcuts::run(editor, Action::Split, now);
     }
     if entry(ui, "Rogner le début au curseur", "Alt+[") {
@@ -96,6 +107,11 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
 
 /// Menu of an empty spot of the timeline.
 fn lane_menu(ui: &mut Ui, editor: &mut Editor, track_index: Option<usize>, time: Time) {
+    if entry(ui, "Coller ici", "") {
+        let onto = track_index.and_then(|index| editor.project.tracks.get(index)).map(|track| track.id);
+        editor.paste(time, onto);
+    }
+    ui.separator();
     if entry(ui, "Insérer un événement de réglage", "") {
         editor.insert_generated(EventContent::Adjustment, track_index, Some(time));
     }

@@ -232,6 +232,11 @@ impl VegarsApp {
                 item(ui, &undo, "Ctrl+Z", Action::Undo);
                 item(ui, &redo, "Ctrl+Maj+Z", Action::Redo);
                 ui.separator();
+                item(ui, "Couper", "Ctrl+X", Action::Cut);
+                item(ui, "Copier", "Ctrl+C", Action::Copy);
+                item(ui, "Coller", "Ctrl+V", Action::Paste);
+                item(ui, "Dupliquer", "Ctrl+D", Action::Duplicate);
+                ui.separator();
                 item(ui, "Découper", "S", Action::Split);
                 item(ui, "Rogner le début au curseur", "Alt+[", Action::TrimStart);
                 item(ui, "Rogner la fin au curseur", "Alt+]", Action::TrimEnd);
@@ -438,6 +443,9 @@ impl eframe::App for VegarsApp {
             }
         }
         Self::paint_drag_ghost(&ctx);
+        if let Some(text) = self.editor.system_clipboard.take() {
+            ctx.copy_text(text);
+        }
         self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         if self.editor.is_playing() {
