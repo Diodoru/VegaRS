@@ -110,6 +110,12 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             }
         }
     });
+    if let Some(media) = editor.selected_media() {
+        ui.separator();
+        if entry(ui, "Relocaliser le média...", "") {
+            editor.relinks.requested = Some(media);
+        }
+    }
 }
 
 /// Menu of an empty spot of the timeline.

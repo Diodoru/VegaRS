@@ -30,6 +30,18 @@ impl FrameRate {
     pub const NTSC_29_97: Self = Self::new(30_000, 1001);
     pub const NTSC_59_94: Self = Self::new(60_000, 1001);
 
+    /// The usual frame rates, slowest first.
+    pub const STANDARD: [Self; 8] = [
+        Self::NTSC_23_976,
+        Self::FPS_24,
+        Self::FPS_25,
+        Self::NTSC_29_97,
+        Self::FPS_30,
+        Self::FPS_50,
+        Self::NTSC_59_94,
+        Self::FPS_60,
+    ];
+
     pub const fn new(num: u32, den: u32) -> Self {
         assert!(num > 0 && den > 0, "frame rate terms must be non-zero");
         Self { num, den }

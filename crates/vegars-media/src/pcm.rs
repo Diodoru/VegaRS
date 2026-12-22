@@ -120,6 +120,14 @@ impl PcmSnapshot {
         self.frames
     }
 
+    /// Whether this is the same audio as `earlier`, or what it became as
+    /// decoding went on, rather than the sound of another file. Cheap: the
+    /// samples are shared, not compared.
+    pub fn continues(&self, earlier: &Self) -> bool {
+        self.chunks.len() >= earlier.chunks.len()
+            && self.chunks.iter().zip(&earlier.chunks).all(|(now, before)| Arc::ptr_eq(now, before))
+    }
+
     /// The stereo frame at `index`, as floats in `-1.0..=1.0`; silence outside the audio.
     pub fn frame(&self, index: i64) -> [f32; 2] {
         if index < 0 || index as u64 >= self.frames {

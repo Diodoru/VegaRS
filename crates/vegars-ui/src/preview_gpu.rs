@@ -70,6 +70,11 @@ impl PreviewRenderer {
         self.frames.set_waker(waker);
     }
 
+    /// Try the media that could not be opened again.
+    pub fn retry_failed(&self) {
+        self.frames.retry_failed();
+    }
+
     /// Composite `project` at `time` for a monitor of `available` physical
     /// pixels and return the texture to display. `reverse` tells which way
     /// playback is going, so that the right frames are decoded ahead.

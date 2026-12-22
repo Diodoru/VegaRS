@@ -12,10 +12,13 @@ use crate::audio::AudioClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
-use crate::editor::Editor;
+use crate::editor::{Editor, Leave};
 use crate::import::{MediaDrag, Placement};
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
+use crate::project_dialog::{self, ProjectDialog};
+use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
+use crate::relink;
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
@@ -39,10 +42,16 @@ pub struct VegarsApp {
     config_store: ConfigStore,
     /// Periodic `.vrs.bak` backup of unsaved work.
     autosave: Autosave,
-    /// The "unsaved changes" question is on screen.
-    confirm_close: bool,
+    /// Where the user is going, while the "unsaved changes" question is on screen.
+    leaving: Option<Leave>,
     /// The user decided: the window may close without asking again.
     allow_close: bool,
+    /// The "Propriétés du projet" window.
+    properties: ProjectDialog,
+    /// The question about the backups left by a crash.
+    recovery: RecoveryDialog,
+    /// Tells other VegaRS windows that this one is running.
+    _instance: Option<InstanceLock>,
 }
 
 impl VegarsApp {
@@ -74,6 +83,13 @@ impl VegarsApp {
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
         }
+        editor.adapt_to_first_video = !config.keep_project_settings;
+        let config_dir = config::config_dir();
+        let instance = recovery::lock_instance(config_dir.as_deref());
+        let mut recovery = RecoveryDialog::default();
+        if instance.is_some() {
+            recovery.ask(recovery::left_behind(config.last_project.as_deref(), config_dir.as_deref()));
+        }
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
@@ -85,8 +101,11 @@ impl VegarsApp {
             config,
             config_store,
             autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
-            confirm_close: false,
+            leaving: None,
             allow_close: false,
+            properties: ProjectDialog::default(),
+            recovery,
+            _instance: instance,
         }
     }
 
@@ -97,6 +116,10 @@ impl VegarsApp {
         self.config.media_view = self.panels.media.view;
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
+        self.config.keep_project_settings = !self.editor.adapt_to_first_video;
+        if !self.recovery.is_open() {
+            self.config.last_project = self.editor.project_path.clone();
+        }
     }
 
     /// Write the configuration when it changed; checked every few seconds.
@@ -107,15 +130,19 @@ impl VegarsApp {
         }
     }
 
-    /// Closing the window with unsaved changes asks what to do first.
-    fn guard_close(&mut self, ctx: &egui::Context, now: Instant) {
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && self.editor.is_dirty() {
+    /// Leave the project when asked to. With unsaved changes, ask what to do first.
+    fn guard_leave(&mut self, ctx: &egui::Context, now: Instant) {
+        let dirty = self.editor.is_dirty();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && dirty {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.confirm_close = true;
+            self.leaving = Some(Leave::Quit);
         }
-        if !self.confirm_close {
-            return;
+        match self.editor.leave_request.take() {
+            Some(request) if dirty => self.leaving = Some(request),
+            Some(request) => self.leave(request, ctx, now),
+            None => {}
         }
+        let Some(leaving) = self.leaving.clone() else { return };
         let mut choice = None;
         egui::Window::new("Modifications non enregistrées")
             .collapsible(false)
@@ -126,7 +153,10 @@ impl VegarsApp {
                     "Le projet « {} » contient des modifications non enregistrées.",
                     self.editor.project.name
                 ));
-                ui.label("Voulez-vous les enregistrer avant de quitter ?");
+                ui.label(match leaving {
+                    Leave::Quit => "Voulez-vous les enregistrer avant de quitter ?",
+                    Leave::New | Leave::Open(_) => "Voulez-vous les enregistrer avant de changer de projet ?",
+                });
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
                     for (label, answer) in [
@@ -142,26 +172,69 @@ impl VegarsApp {
             });
         match choice {
             Some(CloseChoice::Save) => {
-                self.file_action(FileAction::Save, now);
+                self.file_action(FileAction::Save);
                 // Still dirty if the save dialog was cancelled or the save failed: stay open.
-                self.confirm_close = self.editor.is_dirty();
-                if !self.confirm_close {
-                    self.allow_close = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                if !self.editor.is_dirty() {
+                    self.leaving = None;
+                    self.leave(leaving, ctx, now);
                 }
             }
             Some(CloseChoice::Discard) => {
-                self.confirm_close = false;
-                self.allow_close = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.leaving = None;
+                self.leave(leaving, ctx, now);
             }
-            Some(CloseChoice::Cancel) => self.confirm_close = false,
+            Some(CloseChoice::Cancel) => self.leaving = None,
             None => {}
         }
     }
 
+    /// Leave the project: its changes are saved, or the user gave them up.
+    fn leave(&mut self, to: Leave, ctx: &egui::Context, now: Instant) {
+        match to {
+            Leave::Quit => {
+                self.allow_close = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            Leave::New => {
+                self.autosave.discard();
+                self.editor.new_project(now);
+            }
+            Leave::Open(path) => {
+                let backup = recovery::protected_project(&path, config::config_dir().as_deref());
+                let opened = match backup {
+                    Some(project) => self.editor.restore_backup(&path, project, now),
+                    None => self.editor.open_project(&path, now),
+                };
+                // A project that cannot be opened leaves the current one in place.
+                if opened {
+                    self.autosave.discard();
+                    self.recovery.ask(recovery::newer_backup(&path));
+                }
+            }
+        }
+    }
+
+    /// Ask about the backups left by a crash, and act on the answer.
+    fn recover(&mut self, ctx: &egui::Context, now: Instant) {
+        let Some((backup, choice)) = self.recovery.ui(ctx) else { return };
+        match choice {
+            Choice::Restore => {
+                if self.editor.restore_backup(&backup.file, backup.project, now) {
+                    self.autosave.adopt(backup.file);
+                }
+            }
+            Choice::Ignore => {}
+            Choice::Delete => {
+                self.editor.status = match std::fs::remove_file(&backup.file) {
+                    Ok(()) => "Sauvegarde automatique supprimée".to_owned(),
+                    Err(error) => format!("Suppression impossible : {error}"),
+                };
+            }
+        }
+    }
+
     /// Run a file command, asking for a file when one is needed.
-    fn file_action(&mut self, action: FileAction, now: Instant) {
+    fn file_action(&mut self, action: FileAction) {
         let dialog = || rfd::FileDialog::new().add_filter("Projet VegaRS", &[PROJECT_EXTENSION]);
         // Backups are ordinary project files: they open like any other.
         let with_backups = || dialog().add_filter("Sauvegarde automatique VegaRS", &[BACKUP_SUFFIX]);
@@ -169,7 +242,7 @@ impl VegarsApp {
             FileAction::Render => self.render.show_window(&self.editor),
             FileAction::Open => {
                 if let Some(path) = with_backups().set_title("Ouvrir un projet").pick_file() {
-                    self.editor.open_project(&path, now);
+                    self.editor.leave_request = Some(Leave::Open(path));
                 }
             }
             FileAction::Save | FileAction::SaveAs => {
@@ -179,7 +252,10 @@ impl VegarsApp {
                     dialog().set_title("Enregistrer le projet").set_file_name(suggested).save_file()
                 });
                 if let Some(path) = chosen {
-                    self.editor.save_project(path.with_extension(PROJECT_EXTENSION));
+                    let path = path.with_extension(PROJECT_EXTENSION);
+                    if self.editor.save_project(path.clone()) {
+                        self.autosave.saved(&path);
+                    }
                 }
             }
         }
@@ -189,7 +265,7 @@ impl VegarsApp {
         let mut file_action = None;
         self.menus(ui, now, &mut file_action);
         if let Some(action) = file_action {
-            self.file_action(action, now);
+            self.file_action(action);
         }
     }
 
@@ -198,7 +274,7 @@ impl VegarsApp {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("Fichier", |ui| {
                 if ui.button("Nouveau projet").clicked() {
-                    editor.new_project(now);
+                    editor.leave_request = Some(Leave::New);
                     ui.close();
                 }
                 for (label, shortcut, action) in [
@@ -210,6 +286,11 @@ impl VegarsApp {
                         *file_action = Some(action);
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Propriétés...").shortcut_text("Alt+Entrée")).clicked() {
+                    self.properties.show_window(editor);
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Rendre en tant que...").clicked() {
@@ -345,12 +426,12 @@ impl VegarsApp {
 
     /// Files dropped on the window from the system: a project file is
     /// opened, media files are imported and placed at the cursor.
-    fn handle_dropped_files(&mut self, ctx: &egui::Context, now: Instant) {
+    fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         let placement = Placement { at: self.editor.cursor, track_index: None };
         for path in dropped.iter().map(|file| file.path().to_owned()) {
             if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION)) {
-                self.editor.open_project(&path, now);
+                self.editor.leave_request = Some(Leave::Open(path));
             } else {
                 self.editor.import_media(path, Some(placement));
             }
@@ -424,10 +505,15 @@ impl eframe::App for VegarsApp {
         let ctx = ui.ctx().clone();
         self.editor.poll_media();
         self.editor.tick(now);
-        for action in shortcuts::handle(&ctx, &mut self.editor, now) {
-            self.file_action(action, now);
+        if !self.recovery.is_open() {
+            if project_dialog::shortcut_pressed(&ctx) {
+                self.properties.show_window(&self.editor);
+            }
+            for action in shortcuts::handle(&ctx, &mut self.editor, now) {
+                self.file_action(action);
+            }
+            self.handle_dropped_files(&ctx);
         }
-        self.handle_dropped_files(&ctx, now);
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
@@ -437,7 +523,15 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
-        self.guard_close(&ctx, now);
+        self.properties.ui(&ctx, &mut self.editor);
+        relink::show(&ctx, &mut self.editor);
+        if std::mem::take(&mut self.editor.relinks.retry_failed) {
+            if let Some(preview) = &self.panels.preview {
+                preview.retry_failed();
+            }
+        }
+        self.recover(&ctx, now);
+        self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
         self.attributes.ui(&ctx, &mut self.editor);
@@ -465,9 +559,13 @@ impl eframe::App for VegarsApp {
 }
 
 impl VegarsApp {
-    /// Last chance to save the preferences, when the window closes.
+    /// When the window closes: save the preferences and tidy up.
     fn save_on_exit(&mut self) {
         self.sync_config(Instant::now(), true);
+        // Changes the user was not asked about keep their backup.
+        if self.allow_close || !self.editor.is_dirty() {
+            self.autosave.discard();
+        }
     }
 }
 

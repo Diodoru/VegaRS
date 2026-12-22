@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use egui::{Response, Sense, Ui};
+use egui::Response;
 use vegars_core::{
     ops, AudioStreamInfo, EditResult, EventId, EventSpec, MediaId, Project, Time, Track, TrackId, TrackKind,
 };
@@ -24,10 +24,12 @@ pub struct Placement {
 pub struct MediaDrag(pub PathBuf);
 
 /// Make the widget behind `response` a drag source for the file at `path`.
-pub fn drag_source(ui: &Ui, response: &Response, path: &Path) {
-    let drag = ui.interact(response.rect, response.id.with("media_drag"), Sense::drag());
-    if drag.drag_started() {
-        egui::DragAndDrop::set_payload(ui.ctx(), MediaDrag(path.to_owned()));
+/// It must sense both clicks and drags: a second widget over it, for the
+/// drags alone, would keep the clicks from reaching it.
+pub fn drag_source(response: &Response, path: &Path) {
+    debug_assert!(response.sense.senses_click() && response.sense.senses_drag());
+    if response.drag_started() {
+        egui::DragAndDrop::set_payload(&response.ctx, MediaDrag(path.to_owned()));
     }
 }
 

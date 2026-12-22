@@ -2,7 +2,7 @@
 
 use thiserror::Error;
 
-use crate::ids::{EventId, MarkerId, RegionId, TrackId};
+use crate::ids::{EventId, MarkerId, MediaId, RegionId, TrackId};
 
 #[derive(Clone, Debug, PartialEq, Error)]
 pub enum EditError {
@@ -26,6 +26,12 @@ pub enum EditError {
     TrackOutOfRange,
     #[error("events cannot move between video and audio tracks")]
     TrackKindMismatch,
+    #[error("media {0} not found")]
+    MediaNotFound(MediaId),
+    #[error("the file has neither the picture nor the sound of the media it would replace")]
+    MediaKindMismatch,
+    #[error("invalid project properties: {0}")]
+    InvalidSettings(&'static str),
     #[error("nothing to do: {0}")]
     NothingToDo(&'static str),
 }

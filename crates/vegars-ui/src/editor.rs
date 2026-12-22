@@ -9,15 +9,16 @@ use std::time::Instant;
 use vegars_core::ops::Clipboard;
 use vegars_core::persist;
 use vegars_core::{
-    event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, Project, Time, Track,
-    TrackId, TrackKind,
+    event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, MediaSource, Project,
+    ProjectSettings, Time, Track, TrackId, TrackKind,
 };
 
-use vegars_media::{LibraryEvent, MediaLibrary, Peaks};
+use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks};
 
 use crate::demo;
 use crate::import::{self, Placement};
 use crate::placeholder;
+use crate::relink::Relinks;
 use crate::snap;
 use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
@@ -25,6 +26,24 @@ use crate::transport::{Clock, Direction, PlaybackClock};
 
 /// Snapping distance, in screen pixels.
 pub const SNAP_PIXELS: f32 = 9.0;
+
+/// Where the user wants to go from the current project.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Leave {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
+/// The first video of the project does not have the properties of the
+/// project: an offer to adapt them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsOffer {
+    /// Name of the video.
+    pub video: String,
+    /// The properties the project would take.
+    pub settings: ProjectSettings,
+}
 
 pub struct Editor {
     pub project: Project,
@@ -41,11 +60,21 @@ pub struct Editor {
     pub thumbnails: Thumbnails,
     /// File the project was opened from or last saved to.
     pub project_path: Option<PathBuf>,
-    /// The project as it was last saved, opened or created.
-    saved: Project,
+    /// Set to leave the project. The application does it at the end of the
+    /// frame, after asking what to do with unsaved changes.
+    pub leave_request: Option<Leave>,
+    /// The project as it was last saved, opened or created. `None` if it was
+    /// never saved as it is: it comes from a backup.
+    saved: Option<Project>,
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Offline media being given another file (see [`crate::relink`]).
+    pub relinks: Relinks,
+    /// Offer to adapt the project to its first video when they differ.
+    pub adapt_to_first_video: bool,
+    /// The offer waiting for an answer.
+    pub settings_offer: Option<SettingsOffer>,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
@@ -78,7 +107,7 @@ impl Default for Editor {
 impl Editor {
     pub fn with_project(project: Project) -> Self {
         Self {
-            saved: project.clone(),
+            saved: Some(project.clone()),
             project,
             history: History::default(),
             selection: Vec::new(),
@@ -88,7 +117,11 @@ impl Editor {
             library: Arc::new(MediaLibrary::new()),
             thumbnails: Thumbnails::default(),
             project_path: None,
+            leave_request: None,
             pending_imports: Vec::new(),
+            relinks: Relinks::default(),
+            adapt_to_first_video: true,
+            settings_offer: None,
             snapping: true,
             loop_playback: false,
             focus_fx: false,
@@ -116,7 +149,9 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
-        self.saved = self.project.clone();
+        self.relinks = Relinks::default();
+        self.settings_offer = None;
+        self.saved = Some(self.project.clone());
         self.status = "Nouveau projet".to_owned();
     }
 
@@ -124,7 +159,7 @@ impl Editor {
     /// created. Tracks are copy-on-write, so this compares a few pointers:
     /// undoing back to the saved state makes the project clean again.
     pub fn is_dirty(&self) -> bool {
-        !same_content(&self.saved, &self.project)
+        !self.saved.as_ref().is_some_and(|saved| same_content(saved, &self.project))
     }
 
     /// Save the project to a `.vrs` file, which becomes the project file.
@@ -137,7 +172,7 @@ impl Editor {
             Ok(()) => {
                 self.status = format!("Projet enregistré : {}", path.display());
                 self.project_path = Some(path);
-                self.saved = self.project.clone();
+                self.saved = Some(self.project.clone());
                 true
             }
             Err(error) => {
@@ -158,18 +193,33 @@ impl Editor {
             }
         };
         self.clock.stop(now);
-        self.saved = project.clone();
+        self.saved = Some(project.clone());
         self.project = project;
         self.history = History::default();
         self.selection.clear();
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();
+        self.relinks = Relinks::default();
+        self.settings_offer = None;
         self.project_path = Some(path.to_owned());
         for media in &self.project.media {
             self.library.import(media.path.clone());
         }
         self.status = format!("Projet ouvert : {}", self.project.name);
+        true
+    }
+
+    /// Open the automatic backup at `file` as the project saved at `project`
+    /// (`None` if it never was). It has unsaved changes: what the backup
+    /// holds is not in the project file yet.
+    pub fn restore_backup(&mut self, file: &Path, project: Option<PathBuf>, now: Instant) -> bool {
+        if !self.open_project(file, now) {
+            return false;
+        }
+        self.project_path = project;
+        self.saved = None;
+        self.status = "Sauvegarde restaurée : enregistrez le projet pour la garder".to_owned();
         true
     }
 
@@ -391,9 +441,7 @@ impl Editor {
     /// it is added to the project media and, with a `placement`, placed on
     /// the timeline (see [`Editor::poll_media`]).
     pub fn import_media(&mut self, path: PathBuf, placement: Option<Placement>) {
-        let name =
-            path.file_name().map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into_owned());
-        self.status = format!("Import de {name}...");
+        self.status = format!("Import de {}...", MediaSource::name_of(&path));
         self.pending_imports.push((path.clone(), placement));
         self.library.import(path);
     }
@@ -403,39 +451,71 @@ impl Editor {
     pub fn poll_media(&mut self) {
         for event in self.library.poll() {
             match event {
-                LibraryEvent::Probed(asset) => {
-                    import::refresh_media(&mut self.project, &asset.path, &asset.info);
-                    let (mine, others) = std::mem::take(&mut self.pending_imports)
-                        .into_iter()
-                        .partition(|(path, _)| *path == asset.path);
-                    self.pending_imports = others;
-                    let requests: Vec<(PathBuf, Option<Placement>)> = mine;
-                    for (path, placement) in requests {
-                        let info = asset.info.clone();
-                        match placement {
-                            Some(placement) => {
-                                self.apply_with("Insérer un média", move |project| {
-                                    import::place_media(project, &path, &info, placement).map(|_| ())
-                                });
-                            }
-                            None if self.project.media.iter().any(|media| media.path == path) => {
-                                self.status = "Ce média est déjà dans le projet".to_owned();
-                            }
-                            None => {
-                                self.apply_with("Importer un média", move |project| {
-                                    import::register_media(project, &path, &info);
-                                    Ok(())
-                                });
-                            }
-                        }
-                    }
-                }
+                LibraryEvent::Probed(asset) => self.media_probed(&asset.path, &asset.info),
                 LibraryEvent::AudioReady(_) => {}
                 LibraryEvent::Failed { path, error } => {
                     self.pending_imports.retain(|(pending, _)| *pending != path);
-                    self.status = format!("Import impossible : {error}");
+                    self.cancel_relinks(&path);
+                    let in_project = self.project.media.iter().any(|media| media.path == path);
+                    self.status = if in_project && self.library.get(&path).is_none() {
+                        format!("Média hors ligne : {}", path.display())
+                    } else {
+                        format!("Import impossible : {error}")
+                    };
                 }
             }
+        }
+    }
+
+    /// A file was recognised: do what it was imported for.
+    fn media_probed(&mut self, path: &Path, info: &MediaInfo) {
+        self.finish_relinks(path, info);
+        import::refresh_media(&mut self.project, path, info);
+        let had_video = self.project.media.iter().any(|media| is_video(media));
+        let (mine, others): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_imports).into_iter().partition(|(pending, _)| pending == path);
+        self.pending_imports = others;
+        for (path, placement) in mine {
+            let info = info.clone();
+            match placement {
+                Some(placement) => {
+                    self.apply_with("Insérer un média", move |project| {
+                        import::place_media(project, &path, &info, placement).map(|_| ())
+                    });
+                }
+                None if self.project.media.iter().any(|media| media.path == path) => {
+                    self.status = "Ce média est déjà dans le projet".to_owned();
+                }
+                None => {
+                    self.apply_with("Importer un média", move |project| {
+                        import::register_media(project, &path, &info);
+                        Ok(())
+                    });
+                }
+            }
+        }
+        if self.adapt_to_first_video && !had_video {
+            self.offer_settings_of(path);
+        }
+    }
+
+    /// Offer to give the project the frame size and rate of the video at
+    /// `path`, if they differ and it is in the project.
+    fn offer_settings_of(&mut self, path: &Path) {
+        let Some(media) = self.project.media.iter().find(|media| media.path == path && is_video(media)) else {
+            return;
+        };
+        let Some(video) = &media.video else { return };
+        let settings = self.project.settings.matching(video);
+        if settings != self.project.settings {
+            self.settings_offer = Some(SettingsOffer { video: media.name.clone(), settings });
+        }
+    }
+
+    /// Answer the offer to adapt the project to its first video.
+    pub fn answer_settings_offer(&mut self, accept: bool) {
+        if let Some(offer) = self.settings_offer.take().filter(|_| accept) {
+            self.apply(Edit::SetProjectSettings { settings: offer.settings });
         }
     }
 
@@ -682,13 +762,19 @@ impl Editor {
     }
 }
 
+/// Whether a media is a video, and not a sound or a still image.
+fn is_video(media: &MediaSource) -> bool {
+    media.video.is_some() && media.duration > Time::ZERO
+}
+
 /// Whether two states of a project hold the same content. Tracks are
 /// copy-on-write, so this compares a few pointers rather than every event.
 pub fn same_content(a: &Project, b: &Project) -> bool {
     crate::audio::same_tracks(a, b)
         && a.markers == b.markers
         && a.regions == b.regions
-        && a.media.len() == b.media.len()
+        && a.settings == b.settings
+        && a.media.iter().map(|media| &media.path).eq(b.media.iter().map(|media| &media.path))
 }
 
 /// Tracks of `kind` that are heard/seen once mute and solo are applied,
@@ -714,6 +800,9 @@ fn label_fr(label: &str) -> &str {
         "Duplicate Track" => "Dupliquer la piste",
         "Rename Track" => "Renommer la piste",
         "Track Color" => "Couleur de la piste",
+        "Track Pan" => "Panoramique de la piste",
+        "Relink Media" => "Relocaliser un média",
+        "Project Properties" => "Propriétés du projet",
         "Reverse" => "Inverser",
         "Reset Rate" => "Vitesse 1.0x",
         "Preserve Pitch" => "Conserver la hauteur",
@@ -761,6 +850,8 @@ fn label_fr(label: &str) -> &str {
 /// French description of an edit error for the status bar.
 fn describe(error: &EditError) -> String {
     match error {
+        EditError::MediaKindMismatch => "ce fichier n'a ni l'image ni le son du média à remplacer".to_owned(),
+        EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
         EditError::InvalidLength => "longueur invalide".to_owned(),
@@ -769,6 +860,7 @@ fn describe(error: &EditError) -> String {
         EditError::TrackOutOfRange => "pas de piste à cet endroit".to_owned(),
         EditError::TrackKindMismatch => "piste de type différent".to_owned(),
         EditError::EventNotFound(_)
+        | EditError::MediaNotFound(_)
         | EditError::TrackNotFound(_)
         | EditError::MarkerNotFound(_)
         | EditError::RegionNotFound(_) => "élément introuvable".to_owned(),
@@ -779,7 +871,7 @@ fn describe(error: &EditError) -> String {
 mod tests {
     use std::time::Duration;
 
-    use vegars_core::EventSpec;
+    use vegars_core::{EventSpec, VideoStreamInfo};
 
     use super::*;
 
@@ -803,6 +895,89 @@ mod tests {
         };
         let id = editor.project.add_event(track, spec).unwrap();
         (editor, id)
+    }
+
+    fn video_info(width: u32, height: u32, frame_rate: FrameRate) -> MediaInfo {
+        let video = Some(VideoStreamInfo { width, height, frame_rate });
+        MediaInfo { duration: secs(10.0), video, audio: Vec::new(), main_audio: None }
+    }
+
+    /// Import `path` as if the library had recognised it as `info`.
+    fn import_as(editor: &mut Editor, path: &str, info: &MediaInfo) {
+        editor.pending_imports.push((PathBuf::from(path), Some(Placement { at: Time::ZERO, track_index: None })));
+        editor.media_probed(Path::new(path), info);
+    }
+
+    #[test]
+    fn a_restored_backup_is_unsaved_work_on_its_project() {
+        let dir = std::env::temp_dir().join(format!("vegars-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (film, backup) = (dir.join("film.vrs"), dir.join("film.vrs.bak"));
+        let mut editor = Editor::default();
+        assert!(editor.save_project(film.clone()));
+        editor.generate_test_clips();
+        persist::save(&editor.project, &backup).unwrap();
+
+        let mut editor = Editor::default();
+        assert!(!editor.restore_backup(&dir.join("absent.vrs.bak"), None, Instant::now()));
+        assert!(!editor.is_dirty() && editor.project_path.is_none());
+
+        assert!(editor.restore_backup(&backup, Some(film.clone()), Instant::now()));
+        assert_eq!(editor.project.all_events().count(), 8);
+        assert_eq!(editor.project_path, Some(film.clone()));
+        assert!(editor.is_dirty());
+        assert!(editor.save_project(film.clone()));
+        assert!(!editor.is_dirty());
+        assert_eq!(persist::load(&film).unwrap().all_events().count(), 8);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_video_offers_to_adapt_the_project() {
+        let mut editor = Editor::default();
+        let before = editor.project.settings;
+        // Neither a photo nor a sound says what the project should be.
+        let photo = MediaInfo { duration: Time::ZERO, ..video_info(4000, 3000, FrameRate::FPS_25) };
+        import_as(&mut editor, "photo.png", &photo);
+        import_as(&mut editor, "voix.wav", &MediaInfo { video: None, ..photo });
+        assert_eq!(editor.settings_offer, None);
+
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        let offer = editor.settings_offer.clone().unwrap();
+        assert_eq!(offer.video, "obs.mkv");
+        // Nothing changes until the user agrees, and it can be undone.
+        assert_eq!(editor.project.settings, before);
+        editor.answer_settings_offer(true);
+        let adapted = editor.project.settings;
+        assert_eq!((adapted.width, adapted.height, adapted.frame_rate), (2560, 1440, FrameRate::FPS_60));
+        assert_eq!(editor.settings_offer, None);
+        editor.undo();
+        assert_eq!(editor.project.settings, before);
+
+        // Only the first video counts.
+        import_as(&mut editor, "autre.mp4", &video_info(1280, 720, FrameRate::FPS_30));
+        assert_eq!(editor.settings_offer, None);
+    }
+
+    #[test]
+    fn the_offer_is_only_made_when_useful_and_wanted() {
+        let mut editor = Editor::default();
+        import_as(&mut editor, "pareil.mp4", &video_info(1920, 1080, FrameRate::FPS_25));
+        assert_eq!(editor.settings_offer, None);
+
+        let mut editor = Editor { adapt_to_first_video: false, ..Editor::default() };
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        assert_eq!(editor.settings_offer, None);
+
+        let mut editor = Editor::default();
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        editor.answer_settings_offer(false);
+        assert_eq!((editor.project.settings.width, &editor.settings_offer), (1920, &None));
+        // An offer does not outlive its project.
+        let mut editor = Editor::default();
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        editor.new_project(Instant::now());
+        assert_eq!(editor.settings_offer, None);
     }
 
     #[test]
@@ -878,6 +1053,12 @@ mod tests {
         assert!(!editor.is_dirty());
 
         editor.apply(Edit::SetFadeIn { id, length: secs(1.0) });
+        assert!(editor.is_dirty());
+        editor.undo();
+        assert!(!editor.is_dirty());
+
+        let settings = ProjectSettings { width: 1280, height: 720, ..editor.project.settings };
+        editor.apply(Edit::SetProjectSettings { settings });
         assert!(editor.is_dirty());
         editor.undo();
         assert!(!editor.is_dirty());
