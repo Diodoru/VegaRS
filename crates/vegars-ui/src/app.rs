@@ -15,6 +15,7 @@ use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
+use crate::project_dialog::{self, ProjectDialog};
 use crate::render_dialog::RenderDialog;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::theme;
@@ -41,6 +42,8 @@ pub struct VegarsApp {
     confirm_close: bool,
     /// The user decided: the window may close without asking again.
     allow_close: bool,
+    /// The "Propriétés du projet" window.
+    properties: ProjectDialog,
 }
 
 impl VegarsApp {
@@ -72,6 +75,7 @@ impl VegarsApp {
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
         }
+        editor.adapt_to_first_video = !config.keep_project_settings;
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
@@ -84,6 +88,7 @@ impl VegarsApp {
             autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
             confirm_close: false,
             allow_close: false,
+            properties: ProjectDialog::default(),
         }
     }
 
@@ -94,6 +99,7 @@ impl VegarsApp {
         self.config.media_view = self.panels.media.view;
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
+        self.config.keep_project_settings = !self.editor.adapt_to_first_video;
     }
 
     /// Write the configuration when it changed; checked every few seconds.
@@ -207,6 +213,11 @@ impl VegarsApp {
                         *file_action = Some(action);
                         ui.close();
                     }
+                }
+                ui.separator();
+                if ui.add(egui::Button::new("Propriétés...").shortcut_text("Alt+Entrée")).clicked() {
+                    self.properties.show_window(editor);
+                    ui.close();
                 }
                 ui.separator();
                 if ui.button("Rendre en tant que...").clicked() {
@@ -415,6 +426,9 @@ impl eframe::App for VegarsApp {
         let ctx = ui.ctx().clone();
         self.editor.poll_media();
         self.editor.tick(now);
+        if project_dialog::shortcut_pressed(&ctx) {
+            self.properties.show_window(&self.editor);
+        }
         for action in shortcuts::handle(&ctx, &mut self.editor, now) {
             self.file_action(action, now);
         }
@@ -428,6 +442,7 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        self.properties.ui(&ctx, &mut self.editor);
         self.guard_close(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);

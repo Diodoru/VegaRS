@@ -8,11 +8,11 @@ use std::time::Instant;
 
 use vegars_core::persist;
 use vegars_core::{
-    event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, Project, Time, Track,
-    TrackId, TrackKind,
+    event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, MediaSource, Project,
+    ProjectSettings, Time, Track, TrackId, TrackKind,
 };
 
-use vegars_media::{LibraryEvent, MediaLibrary, Peaks};
+use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks};
 
 use crate::demo;
 use crate::import::{self, Placement};
@@ -24,6 +24,16 @@ use crate::transport::{Clock, Direction, PlaybackClock};
 
 /// Snapping distance, in screen pixels.
 pub const SNAP_PIXELS: f32 = 9.0;
+
+/// The first video of the project does not have the properties of the
+/// project: an offer to adapt them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SettingsOffer {
+    /// Name of the video.
+    pub video: String,
+    /// The properties the project would take.
+    pub settings: ProjectSettings,
+}
 
 pub struct Editor {
     pub project: Project,
@@ -45,6 +55,10 @@ pub struct Editor {
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Offer to adapt the project to its first video when they differ.
+    pub adapt_to_first_video: bool,
+    /// The offer waiting for an answer.
+    pub settings_offer: Option<SettingsOffer>,
     /// Magnetic snapping (`F8`).
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
@@ -82,6 +96,8 @@ impl Editor {
             thumbnails: Thumbnails::default(),
             project_path: None,
             pending_imports: Vec::new(),
+            adapt_to_first_video: true,
+            settings_offer: None,
             snapping: true,
             loop_playback: false,
             focus_fx: false,
@@ -106,6 +122,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
+        self.settings_offer = None;
         self.saved = self.project.clone();
         self.status = "Nouveau projet".to_owned();
     }
@@ -155,6 +172,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();
+        self.settings_offer = None;
         self.project_path = Some(path.to_owned());
         for media in &self.project.media {
             self.library.import(media.path.clone());
@@ -393,39 +411,64 @@ impl Editor {
     pub fn poll_media(&mut self) {
         for event in self.library.poll() {
             match event {
-                LibraryEvent::Probed(asset) => {
-                    import::refresh_media(&mut self.project, &asset.path, &asset.info);
-                    let (mine, others) = std::mem::take(&mut self.pending_imports)
-                        .into_iter()
-                        .partition(|(path, _)| *path == asset.path);
-                    self.pending_imports = others;
-                    let requests: Vec<(PathBuf, Option<Placement>)> = mine;
-                    for (path, placement) in requests {
-                        let info = asset.info.clone();
-                        match placement {
-                            Some(placement) => {
-                                self.apply_with("Insérer un média", move |project| {
-                                    import::place_media(project, &path, &info, placement).map(|_| ())
-                                });
-                            }
-                            None if self.project.media.iter().any(|media| media.path == path) => {
-                                self.status = "Ce média est déjà dans le projet".to_owned();
-                            }
-                            None => {
-                                self.apply_with("Importer un média", move |project| {
-                                    import::register_media(project, &path, &info);
-                                    Ok(())
-                                });
-                            }
-                        }
-                    }
-                }
+                LibraryEvent::Probed(asset) => self.media_probed(&asset.path, &asset.info),
                 LibraryEvent::AudioReady(_) => {}
                 LibraryEvent::Failed { path, error } => {
                     self.pending_imports.retain(|(pending, _)| *pending != path);
                     self.status = format!("Import impossible : {error}");
                 }
             }
+        }
+    }
+
+    /// A file was recognised: do what it was imported for.
+    fn media_probed(&mut self, path: &Path, info: &MediaInfo) {
+        import::refresh_media(&mut self.project, path, info);
+        let had_video = self.project.media.iter().any(|media| is_video(media));
+        let (mine, others): (Vec<_>, Vec<_>) =
+            std::mem::take(&mut self.pending_imports).into_iter().partition(|(pending, _)| pending == path);
+        self.pending_imports = others;
+        for (path, placement) in mine {
+            let info = info.clone();
+            match placement {
+                Some(placement) => {
+                    self.apply_with("Insérer un média", move |project| {
+                        import::place_media(project, &path, &info, placement).map(|_| ())
+                    });
+                }
+                None if self.project.media.iter().any(|media| media.path == path) => {
+                    self.status = "Ce média est déjà dans le projet".to_owned();
+                }
+                None => {
+                    self.apply_with("Importer un média", move |project| {
+                        import::register_media(project, &path, &info);
+                        Ok(())
+                    });
+                }
+            }
+        }
+        if self.adapt_to_first_video && !had_video {
+            self.offer_settings_of(path);
+        }
+    }
+
+    /// Offer to give the project the frame size and rate of the video at
+    /// `path`, if they differ and it is in the project.
+    fn offer_settings_of(&mut self, path: &Path) {
+        let Some(media) = self.project.media.iter().find(|media| media.path == path && is_video(media)) else {
+            return;
+        };
+        let Some(video) = &media.video else { return };
+        let settings = self.project.settings.matching(video);
+        if settings != self.project.settings {
+            self.settings_offer = Some(SettingsOffer { video: media.name.clone(), settings });
+        }
+    }
+
+    /// Answer the offer to adapt the project to its first video.
+    pub fn answer_settings_offer(&mut self, accept: bool) {
+        if let Some(offer) = self.settings_offer.take().filter(|_| accept) {
+            self.apply(Edit::SetProjectSettings { settings: offer.settings });
         }
     }
 
@@ -672,6 +715,11 @@ impl Editor {
     }
 }
 
+/// Whether a media is a video, and not a sound or a still image.
+fn is_video(media: &MediaSource) -> bool {
+    media.video.is_some() && media.duration > Time::ZERO
+}
+
 /// Whether two states of a project hold the same content. Tracks are
 /// copy-on-write, so this compares a few pointers rather than every event.
 pub fn same_content(a: &Project, b: &Project) -> bool {
@@ -767,7 +815,7 @@ fn describe(error: &EditError) -> String {
 mod tests {
     use std::time::Duration;
 
-    use vegars_core::{EventSpec, ProjectSettings};
+    use vegars_core::{EventSpec, VideoStreamInfo};
 
     use super::*;
 
@@ -791,6 +839,65 @@ mod tests {
         };
         let id = editor.project.add_event(track, spec).unwrap();
         (editor, id)
+    }
+
+    fn video_info(width: u32, height: u32, frame_rate: FrameRate) -> MediaInfo {
+        let video = Some(VideoStreamInfo { width, height, frame_rate });
+        MediaInfo { duration: secs(10.0), video, audio: Vec::new(), main_audio: None }
+    }
+
+    /// Import `path` as if the library had recognised it as `info`.
+    fn import_as(editor: &mut Editor, path: &str, info: &MediaInfo) {
+        editor.pending_imports.push((PathBuf::from(path), Some(Placement { at: Time::ZERO, track_index: None })));
+        editor.media_probed(Path::new(path), info);
+    }
+
+    #[test]
+    fn the_first_video_offers_to_adapt_the_project() {
+        let mut editor = Editor::default();
+        let before = editor.project.settings;
+        // Neither a photo nor a sound says what the project should be.
+        let photo = MediaInfo { duration: Time::ZERO, ..video_info(4000, 3000, FrameRate::FPS_25) };
+        import_as(&mut editor, "photo.png", &photo);
+        import_as(&mut editor, "voix.wav", &MediaInfo { video: None, ..photo });
+        assert_eq!(editor.settings_offer, None);
+
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        let offer = editor.settings_offer.clone().unwrap();
+        assert_eq!(offer.video, "obs.mkv");
+        // Nothing changes until the user agrees, and it can be undone.
+        assert_eq!(editor.project.settings, before);
+        editor.answer_settings_offer(true);
+        let adapted = editor.project.settings;
+        assert_eq!((adapted.width, adapted.height, adapted.frame_rate), (2560, 1440, FrameRate::FPS_60));
+        assert_eq!(editor.settings_offer, None);
+        editor.undo();
+        assert_eq!(editor.project.settings, before);
+
+        // Only the first video counts.
+        import_as(&mut editor, "autre.mp4", &video_info(1280, 720, FrameRate::FPS_30));
+        assert_eq!(editor.settings_offer, None);
+    }
+
+    #[test]
+    fn the_offer_is_only_made_when_useful_and_wanted() {
+        let mut editor = Editor::default();
+        import_as(&mut editor, "pareil.mp4", &video_info(1920, 1080, FrameRate::FPS_25));
+        assert_eq!(editor.settings_offer, None);
+
+        let mut editor = Editor { adapt_to_first_video: false, ..Editor::default() };
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        assert_eq!(editor.settings_offer, None);
+
+        let mut editor = Editor::default();
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        editor.answer_settings_offer(false);
+        assert_eq!((editor.project.settings.width, &editor.settings_offer), (1920, &None));
+        // An offer does not outlive its project.
+        let mut editor = Editor::default();
+        import_as(&mut editor, "obs.mkv", &video_info(2560, 1440, FrameRate::FPS_60));
+        editor.new_project(Instant::now());
+        assert_eq!(editor.settings_offer, None);
     }
 
     #[test]
