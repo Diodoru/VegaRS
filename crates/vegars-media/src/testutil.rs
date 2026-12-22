@@ -129,6 +129,16 @@ pub fn make_color_video(name: &str, color: &str) -> Option<PathBuf> {
     )
 }
 
+/// Four seconds of moving 1280x720 video at 30000/1001 frames per second, with
+/// a few frames missing in the middle and a first timestamp that is not zero.
+pub fn make_uneven_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc2=size=1280x720:rate=30000/1001:duration=4";
+    let holes = "select='not(between(n,50,54))',setpts=PTS+0.7/TB";
+    let arguments = ["-f", "lavfi", "-i", source, "-vf", holes, "-fps_mode", "passthrough"];
+    let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16"];
+    run_ffmpeg(name, &[arguments.as_slice(), &coding].concat())
+}
+
 /// One second of H.264 video in 4:4:4, which GPUs do not decode.
 pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=1";
