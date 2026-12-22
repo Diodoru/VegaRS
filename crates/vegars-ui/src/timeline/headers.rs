@@ -4,6 +4,7 @@
 use egui::{pos2, Align, Button, Color32, Rect, RichText, Sense, Slider, Stroke, Ui, UiBuilder};
 use vegars_core::{Edit, Track, TrackId, TrackKind};
 
+use super::audio_fx;
 use super::layout::Layout;
 use super::pan;
 use super::track_envelope;
@@ -41,6 +42,8 @@ pub struct HeaderState {
     level_drag: Option<(TrackId, f32)>,
     /// Inline rename in progress.
     renaming: Option<Rename>,
+    /// The track whose audio effects are shown.
+    fx_track: Option<TrackId>,
 }
 
 impl HeaderState {
@@ -96,6 +99,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, state: &mut Heade
         background.context_menu(|ui| header_menu(ui, editor, track, state));
     }
     resize_grips(ui, editor, layout);
+    audio_fx::window(ui.ctx(), editor, &mut state.fx_track);
 }
 
 /// Right-click menu of a track header.
@@ -173,6 +177,13 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
         ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
             if icon_button(ui, Icon::Close, egui::vec2(18.0, 16.0)).on_hover_text("Supprimer la piste").clicked() {
                 editor.remove_track(track.id);
+            }
+            if track.kind == TrackKind::Audio {
+                let active = track.audio_fx.is_active();
+                let button = Button::new(RichText::new("FX").small()).small().selected(active);
+                if ui.add(button).on_hover_text("Effets audio de la piste").clicked() {
+                    state.fx_track = (state.fx_track != Some(track.id)).then_some(track.id);
+                }
             }
             ui.with_layout(egui::Layout::left_to_right(Align::Center), |ui| name_field(ui, editor, track, state));
         });
