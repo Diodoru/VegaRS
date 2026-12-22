@@ -16,6 +16,8 @@ pub enum FileAction {
     Open,
     Save,
     SaveAs,
+    ImportSubtitles,
+    ExportSubtitles,
     /// "Rendre en tant que...": export the project to a video file.
     Render,
 }

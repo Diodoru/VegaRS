@@ -19,6 +19,7 @@ pub mod media;
 pub mod ops;
 pub mod persist;
 pub mod project;
+pub mod subtitles;
 pub mod time;
 pub mod track;
 pub mod transform;

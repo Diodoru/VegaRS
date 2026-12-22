@@ -135,6 +135,11 @@ pub enum Edit {
         id: EventId,
         content: EventContent,
     },
+    /// Give titles the look of the title `look`; each keeps its text.
+    SetTitleLook {
+        ids: Vec<EventId>,
+        look: EventContent,
+    },
     SetEventFx {
         ids: Vec<EventId>,
         fx: VideoFx,
@@ -345,7 +350,7 @@ impl Edit {
             Edit::InsertEvent { .. } => "Insert Event",
             Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
             Edit::InsertGenerated { .. } => "Insert Generated Media",
-            Edit::SetEventContent { .. } => "Generated Media Properties",
+            Edit::SetEventContent { .. } | Edit::SetTitleLook { .. } => "Generated Media Properties",
             Edit::SetEventFx { .. } => "Event FX",
             Edit::SetEventTransform { .. } => "Pan/Crop",
             Edit::SetTransformKey { .. } => "Pan/Crop Keyframe",
@@ -433,6 +438,7 @@ impl Edit {
                 ops::insert_generated(project, *track, name, *start, *length, content.clone())?;
             }
             Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
+            Edit::SetTitleLook { ids, look } => ops::set_title_look(project, ids, look)?,
             Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
             Edit::SetEventTransform { ids, transform } => ops::set_event_transform(project, ids, *transform)?,
             Edit::SetTransformKey { id, key } => ops::set_transform_key(project, *id, *key)?,

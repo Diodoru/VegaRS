@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
-use egui::{Grid, RichText, Slider, Ui};
+use egui::{Grid, RichText, Slider, TextEdit, Ui};
 use std::time::Instant;
 
 use vegars_core::{
@@ -438,7 +438,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             );
         }
 
-        generated_properties(ui, editor, first.id, &first.content);
+        generated_properties(ui, editor, &ids, &first.content);
         if first.content != EventContent::Adjustment {
             pan_crop(ui, editor, &ids, &first, now);
         }
@@ -527,7 +527,11 @@ fn font_picker(ui: &mut Ui, font: &mut Option<PathBuf>) {
 }
 
 /// Colour and text properties of generated media.
-fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: &EventContent) {
+///
+/// They are those of the first event of `ids`. The look of a title, but not its
+/// text, also goes to the other titles selected.
+fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], content: &EventContent) {
+    let id = ids[0];
     let mut edited = content.clone();
     let mut finished = false;
     let key = match &mut edited {
@@ -544,7 +548,7 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: 
             ui.separator();
             Grid::new("title_properties").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Texte");
-                finished |= ui.text_edit_singleline(text).lost_focus();
+                finished |= ui.add(TextEdit::multiline(text).desired_rows(2)).lost_focus();
                 ui.end_row();
                 ui.label("Police");
                 font_picker(ui, &mut style.font);
@@ -587,11 +591,26 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, id: EventId, content: 
                 finished |= ui.add(Slider::new(&mut style.shadow_offset[1], -0.5..=0.5).max_decimals(2)).drag_stopped();
                 ui.end_row();
             });
+            let everywhere = "Appliquer cette apparence à tous les titres de la piste";
+            if ui.button(everywhere).on_hover_text("Chacun garde son texte").clicked() {
+                let track = editor.project.find_event(id).map(|(track, _)| track);
+                let ids = track.map_or_else(Vec::new, |track| track.events.iter().map(|event| event.id).collect());
+                editor.apply(Edit::SetTitleLook { ids, look: content.clone() });
+                return;
+            }
             "title"
         }
     };
     if edited != *content {
-        editor.apply_live(Edit::SetEventContent { id, content: edited }, gesture_key(key, id));
+        // Typing changes one title; anything else, all of those selected.
+        let same_text = matches!((&edited, content),
+            (EventContent::Text { text, .. }, EventContent::Text { text: before, .. }) if text == before);
+        let edit = if same_text {
+            Edit::SetTitleLook { ids: ids.to_vec(), look: edited }
+        } else {
+            Edit::SetEventContent { id, content: edited }
+        };
+        editor.apply_live(edit, gesture_key(key, id));
     }
     if finished {
         editor.end_live();
