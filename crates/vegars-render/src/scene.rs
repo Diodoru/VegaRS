@@ -157,7 +157,12 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
 /// An event as a layer at `time`, `gain` being that of its fades and crossfades.
 fn layer(project: &Project, event: &Event, time: Time, gain: f32) -> Option<Layer> {
     let content = layer_content(project, event, time)?;
-    Some(Layer { content, gain: gain * event.level_at(time), fx: event.fx, transform: event.transform_at(time) })
+    Some(Layer {
+        content,
+        gain: gain * event.level_at(time),
+        fx: event.fx_at(time),
+        transform: event.transform_at(time),
+    })
 }
 
 /// The transition under way on `track`, if any. Without a picture on both
@@ -191,9 +196,14 @@ pub fn build_scene(project: &Project, time: Time) -> Scene {
                 continue;
             }
             if event.content == EventContent::Adjustment {
-                flattened.adjustments.push(Adjustment { fx: event.fx, amount: (gain * level).min(1.0) });
+                flattened.adjustments.push(Adjustment { fx: event.fx_at(time), amount: (gain * level).min(1.0) });
             } else if let Some(content) = layer_content(project, event, time) {
-                flattened.layers.push(Layer { content, gain, fx: event.fx, transform: event.transform_at(time) });
+                flattened.layers.push(Layer {
+                    content,
+                    gain,
+                    fx: event.fx_at(time),
+                    transform: event.transform_at(time),
+                });
             }
         }
         let shown = !flattened.layers.is_empty() || flattened.transition.is_some();

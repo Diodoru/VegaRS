@@ -30,7 +30,8 @@ pub use envelope::{
     remove_track_envelope_point, reset_level, set_envelope_point, set_event_gain, set_track_envelope_point,
 };
 pub use generated::{
-    insert_generated, remove_transform_key, set_event_content, set_event_fx, set_event_transform, set_transform_key,
+    insert_generated, remove_fx_key, remove_transform_key, set_event_content, set_event_fx, set_event_transform,
+    set_fx_key, set_transform_key,
 };
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
