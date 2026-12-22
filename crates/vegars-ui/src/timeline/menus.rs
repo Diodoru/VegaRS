@@ -8,6 +8,7 @@ use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
 use super::markers::{self, Mark};
 use crate::editor::Editor;
 use crate::shortcuts::{self, Action};
+use crate::trimmer::TrimRequest;
 
 /// What was under the pointer when the context menu was opened.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -134,6 +135,10 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     });
     if let Some(media) = editor.selected_media() {
         ui.separator();
+        if entry(ui, "Ouvrir dans le Trimmer", "") {
+            let event = editor.selection().first().and_then(|id| editor.project.event(*id));
+            editor.trim_request = event.and_then(|event| TrimRequest::of_event(editor, event));
+        }
         if entry(ui, "Relocaliser le média...", "") {
             editor.relinks.requested = Some(media);
         }

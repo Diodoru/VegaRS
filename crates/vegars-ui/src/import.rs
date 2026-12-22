@@ -23,6 +23,27 @@ pub struct Placement {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MediaDrag(pub PathBuf);
 
+/// A part of a media file, to place on the timeline. Also the drag-and-drop
+/// payload of what is dragged from the Trimmer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub path: PathBuf,
+    /// Positions in the file.
+    pub start: Time,
+    pub end: Time,
+    /// Whether to place its picture and its sound.
+    pub picture: bool,
+    pub sound: bool,
+}
+
+impl Part {
+    /// The whole of a file.
+    pub fn whole(path: &Path, info: &MediaInfo) -> Self {
+        let end = if info.duration > Time::ZERO { info.duration } else { STILL_LENGTH };
+        Self { path: path.to_owned(), start: Time::ZERO, end, picture: true, sound: true }
+    }
+}
+
 /// Make the widget behind `response` a drag source for the file at `path`.
 /// It must sense both clicks and drags: a second widget over it, for the
 /// drags alone, would keep the clicks from reaching it.
@@ -116,31 +137,43 @@ fn audio_tracks(project: &mut Project, streams: &[AudioStreamInfo], preferred: O
     chosen
 }
 
-/// Place a media file on the timeline: a video event if it has a picture,
-/// and an audio event for each of its audio streams, all grouped. Returns
-/// the created events.
+/// Place a whole media file on the timeline (see [`place_part`]).
 pub fn place_media(
     project: &mut Project,
     path: &Path,
     info: &MediaInfo,
     placement: Placement,
 ) -> EditResult<Vec<EventId>> {
+    place_part(project, &Part::whole(path, info), info, placement)
+}
+
+/// Place a part of a media file on the timeline: a video event if it has a
+/// picture, and an audio event for each of its audio streams, all grouped.
+/// Returns the created events.
+pub fn place_part(
+    project: &mut Project,
+    part: &Part,
+    info: &MediaInfo,
+    placement: Placement,
+) -> EditResult<Vec<EventId>> {
+    let path = part.path.as_path();
     let media = register_media(project, path, info);
+    let streams = if part.sound { info.audio.as_slice() } else { &[] };
     let name = path.file_stem().map_or_else(|| "Média".to_owned(), |stem| stem.to_string_lossy().into_owned());
-    let length = if info.duration > Time::ZERO { info.duration } else { STILL_LENGTH };
+    let length = part.end - part.start;
     let start = placement.at.max(Time::ZERO);
-    let spec = |name: String| EventSpec { name, media: Some(media), start, length, source_offset: Time::ZERO };
+    let spec = |name: String| EventSpec { name, media: Some(media), start, length, source_offset: part.start };
 
     // Adding tracks changes their positions: remember the track itself.
     let preferred = placement.track_index.and_then(|index| project.tracks.get(index)).map(|track| track.id);
     let mut events = Vec::new();
-    if info.video.is_some() {
+    if part.picture && info.video.is_some() {
         events.push((target_track(project, TrackKind::Video, preferred), spec(name.clone())));
     }
     let pictures = events.len();
-    for (position, track) in audio_tracks(project, &info.audio, preferred).into_iter().enumerate() {
-        let stream = &info.audio[position];
-        let several = info.audio.len() > 1;
+    for (position, track) in audio_tracks(project, streams, preferred).into_iter().enumerate() {
+        let stream = &streams[position];
+        let several = streams.len() > 1;
         events.push((
             track,
             spec(if several { format!("{name} – {}", stream_name(stream, position)) } else { name.clone() }),
@@ -148,7 +181,7 @@ pub fn place_media(
     }
 
     let created = ops::insert_events(project, events)?;
-    for (id, stream) in created[pictures..].iter().zip(&info.audio) {
+    for (id, stream) in created[pictures..].iter().zip(streams) {
         project.event_mut(*id)?.audio_stream = Some(stream.index);
     }
     if created.len() > 1 {

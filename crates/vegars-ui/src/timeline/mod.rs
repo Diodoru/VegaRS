@@ -28,7 +28,7 @@ use self::layout::Layout;
 use self::markers::{Mark, Rename};
 use self::menus::ContextTarget;
 use crate::editor::Editor;
-use crate::import::{MediaDrag, Placement};
+use crate::import::{MediaDrag, Part, Placement};
 use crate::panels::transitions::TransitionDrag;
 use crate::theme;
 
@@ -127,18 +127,24 @@ impl TimelinePanel {
             }
         }
 
-        // Media dragged from the explorer or the project media.
+        // Media dragged from the explorer or the project media, and parts of
+        // media dragged from the Trimmer.
         self.drop_line = None;
-        let hovering = response.dnd_hover_payload::<MediaDrag>().is_some();
+        let hovering =
+            response.dnd_hover_payload::<MediaDrag>().is_some() || response.dnd_hover_payload::<Part>().is_some();
         let dropped = released::<MediaDrag>(&response);
-        if hovering || dropped.is_some() {
+        let part = released::<Part>(&response);
+        if hovering || dropped.is_some() || part.is_some() {
             if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
                 let targets = editor.snap_targets(&Default::default(), true);
                 let (time, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
                 self.drop_line = hovering.then_some(time);
+                let placement = Placement { at: time, track_index: layout.track_at(&editor.view, pos.y) };
                 if let Some(drag) = dropped {
-                    let placement = Placement { at: time, track_index: layout.track_at(&editor.view, pos.y) };
                     editor.import_media(drag.0.clone(), Some(placement));
+                }
+                if let Some(part) = part {
+                    editor.insert_part(&part, placement);
                 }
             }
         }

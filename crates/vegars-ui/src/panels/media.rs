@@ -17,6 +17,7 @@ use crate::icons;
 use crate::import::{self, MediaDrag, Placement};
 use crate::theme;
 use crate::thumbs;
+use crate::trimmer::TrimRequest;
 
 /// How the media pool is displayed.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -125,6 +126,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     });
     ui.separator();
 
+    let mut to_trim = None;
     let mut to_timeline: Option<PathBuf> = None;
     let mut to_relink: Option<MediaId> = None;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
@@ -153,6 +155,10 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                 to_timeline = Some(media.path.clone());
             }
             response.context_menu(|ui| {
+                if ui.button("Ouvrir dans le Trimmer").clicked() {
+                    to_trim = Some(TrimRequest::whole(media.path.clone()));
+                    ui.close();
+                }
                 if ui.button("Relocaliser le média...").clicked() {
                     to_relink = Some(media.id);
                     ui.close();
@@ -185,6 +191,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     });
     if to_relink.is_some() {
         editor.relinks.requested = to_relink;
+    }
+    if to_trim.is_some() {
+        editor.trim_request = to_trim;
     }
     if let Some(path) = to_timeline {
         let placement = Placement { at: editor.cursor, track_index: None };
