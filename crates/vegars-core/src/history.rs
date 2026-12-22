@@ -16,8 +16,9 @@ use crate::event::{EventContent, EventSpec};
 use crate::fade::FadeCurve;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
+use crate::media::MediaSource;
 use crate::ops;
-use crate::project::Project;
+use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
 use crate::track::TrackKind;
 use crate::transform::{Transform2D, TransformKey};
@@ -69,6 +70,19 @@ pub enum Edit {
     SetTrackLevel {
         track: TrackId,
         level: f32,
+    },
+    /// Stereo pan of a track, from -1.0 (left) to 1.0 (right).
+    SetTrackPan {
+        track: TrackId,
+        pan: f32,
+    },
+    /// Give the media with the id of `source` another file: it becomes `source`.
+    RelinkMedia {
+        source: MediaSource,
+    },
+    /// Frame size, frame rate and sample rate of the project.
+    SetProjectSettings {
+        settings: ProjectSettings,
     },
     InsertEvent {
         track: TrackId,
@@ -254,6 +268,9 @@ impl Edit {
             Edit::SetTrackMute { .. } => "Mute Track",
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
+            Edit::SetTrackPan { .. } => "Track Pan",
+            Edit::RelinkMedia { .. } => "Relink Media",
+            Edit::SetProjectSettings { .. } => "Project Properties",
             Edit::InsertEvent { .. } => "Insert Event",
             Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
             Edit::InsertGenerated { .. } => "Insert Generated Media",
@@ -313,6 +330,11 @@ impl Edit {
             Edit::SetTrackLevel { track, level } => {
                 project.track_mut(*track)?.level = level.max(0.0);
             }
+            Edit::SetTrackPan { track, pan } => {
+                project.track_mut(*track)?.pan = pan.clamp(-1.0, 1.0);
+            }
+            Edit::RelinkMedia { source } => ops::relink_media(project, source.clone())?,
+            Edit::SetProjectSettings { settings } => ops::set_project_settings(project, *settings)?,
             Edit::InsertEvent { track, spec } => {
                 ops::insert_event(project, *track, spec.clone())?;
             }
@@ -781,6 +803,8 @@ mod tests {
             Edit::SetTrackMute { track, mute: true },
             Edit::SetTrackSolo { track, solo: true },
             Edit::SetTrackLevel { track, level: 0.5 },
+            Edit::SetTrackPan { track, pan: -0.5 },
+            Edit::SetProjectSettings { settings: ProjectSettings { width: 1280, height: 720, ..Default::default() } },
             Edit::RenameTrack { track, name: "Main".into() },
             Edit::SetTrackColor { track, color: [9, 9, 9] },
             Edit::DuplicateTrack { track },

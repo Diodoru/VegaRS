@@ -34,6 +34,10 @@ pub struct UserConfig {
     pub layout: Option<String>,
     /// Arrangements saved by the user from the View menu.
     pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
+    /// Never offer to adapt a project to its first video.
+    pub keep_project_settings: bool,
+    /// The project being worked on, to find its backup after a crash.
+    pub last_project: Option<PathBuf>,
 }
 
 /// Environment variable that moves the configuration folder, for a portable
@@ -133,6 +137,8 @@ mod tests {
             export_preset: Some("720p".to_owned()),
             layout: Some("(tabs: [1, 2, 3])".to_owned()),
             saved_layouts: [None, Some("slot 2".to_owned()), None],
+            keep_project_settings: true,
+            last_project: Some(PathBuf::from("D:/films/voyage.vrs")),
         }
     }
 

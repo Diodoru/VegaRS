@@ -298,7 +298,8 @@ pub fn file_row(
     text: &str,
     selected: bool,
 ) -> Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), ROW_HEIGHT), Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         // Off-screen rows cost nothing: no thumbnail is requested for them.
         return response;
@@ -345,7 +346,7 @@ pub struct FileItem<'a> {
 /// centred underneath. Returns the response of the whole cell.
 pub fn grid_cell(ui: &mut Ui, thumbnails: &Thumbnails, item: FileItem<'_>, width: f32, selected: bool) -> Response {
     let FileItem { path, kind, poster, name } = item;
-    let (rect, response) = ui.allocate_exact_size(cell_size(width), Sense::click());
+    let (rect, response) = ui.allocate_exact_size(cell_size(width), Sense::click_and_drag());
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -479,7 +480,7 @@ pub fn show(ui: &mut Ui, state: &mut ExplorerState, thumbnails: &Thumbnails) -> 
                         if response.double_clicked() {
                             action = Some(ExplorerAction::Import(entry.path.clone()));
                         }
-                        import::drag_source(ui, &response, &entry.path);
+                        import::drag_source(&response, &entry.path);
                     }
                     _ => {}
                 }

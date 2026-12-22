@@ -56,11 +56,11 @@ impl StretchKey {
 
 struct Stretched {
     audio: PcmSnapshot,
-    /// Frames the source had when this was computed.
-    source_frames: u64,
+    /// The source as it was when this was computed.
+    source: PcmSnapshot,
 }
 
-type StretchResult = (StretchKey, Vec<i16>, u64);
+type StretchResult = (StretchKey, Vec<i16>, PcmSnapshot);
 
 /// Pitch-preserved versions of the stretched events' audio.
 ///
@@ -87,9 +87,9 @@ impl StretchCache {
     }
 
     fn collect(&mut self, result: StretchResult) {
-        let (key, samples, source_frames) = result;
+        let (key, samples, source) = result;
         self.pending.remove(&key);
-        self.ready.insert(key, Stretched { audio: PcmStore::from_samples(&samples).snapshot(), source_frames });
+        self.ready.insert(key, Stretched { audio: PcmStore::from_samples(&samples).snapshot(), source });
     }
 
     /// Bring the cache in line with `project`: take what the workers
@@ -105,21 +105,27 @@ impl StretchCache {
             .filter(|track| track.kind == TrackKind::Audio)
             .flat_map(|track| track.events.iter().filter_map(StretchKey::of))
             .collect();
-        self.ready.retain(|key, _| wanted.contains(key));
+        // A media can be given another file: what was made from the previous one is wrong.
+        self.ready.retain(|key, stretched| {
+            wanted.contains(key) && sources.get(&key.source).is_none_or(|source| source.continues(&stretched.source))
+        });
         for key in wanted {
             let Some(source) = sources.get(&key.source) else { continue };
             let (from, to) = key.frames();
             // Redo a piece computed while its source was still being decoded.
-            let stale =
-                |stretched: &Stretched| stretched.source_frames < to && source.frames() > stretched.source_frames;
+            let stale = |stretched: &Stretched| {
+                let known = stretched.source.frames();
+                known < to && source.frames() > known
+            };
             if self.pending.contains(&key) || self.ready.get(&key).is_some_and(|stretched| !stale(stretched)) {
                 continue;
             }
             self.pending.insert(key);
-            let (input, source_frames, sender) = (source.read(from, to), source.frames(), self.sender.clone());
+            let (source, sender) = (source.clone(), self.sender.clone());
             thread::spawn(move || {
+                let samples = time_stretch(&source.read(from, to), key.rate());
                 // The cache may be gone by the time this is done.
-                let _ = sender.send((key, time_stretch(&input, key.rate()), source_frames));
+                let _ = sender.send((key, samples, source));
             });
         }
         while wait && !self.pending.is_empty() {
@@ -480,6 +486,30 @@ mod tests {
         cache.prepare(&fixture.project, &fixture.sources, true);
         assert!((pitch(&mix(&fixture, &cache)) - 880.0).abs() < 12.0);
         assert!(cache.ready.is_empty());
+    }
+
+    #[test]
+    fn stretched_audio_is_redone_when_the_media_gets_another_file() {
+        let mut fixture = Fixture::new();
+        let event = fixture.add(constant(16_384, 16_384, 4.0), 0.0, 4.0);
+        fixture.project.event_mut(event).unwrap().rate = 0.5;
+        let source = fixture.project.event(event).unwrap().audio_source().unwrap();
+        let mut cache = StretchCache::default();
+        let level = |fixture: &Fixture, cache: &StretchCache| {
+            let mut out = vec![0.0; 2];
+            mix_block_with(&fixture.project, &fixture.sources, Some(cache), 1.0, 1.0 / RATE, &mut out);
+            out[0]
+        };
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert!((level(&fixture, &cache) - 0.5).abs() < 0.01);
+
+        // The new file is being stretched: its own sound plays meanwhile, not the old one.
+        fixture.sources.insert(source, constant(8192, 8192, 4.0));
+        cache.prepare(&fixture.project, &fixture.sources, false);
+        assert!((level(&fixture, &cache) - 0.25).abs() < 0.01);
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert_eq!(cache.ready.len(), 1);
+        assert!((level(&fixture, &cache) - 0.25).abs() < 0.01);
     }
 
     #[test]

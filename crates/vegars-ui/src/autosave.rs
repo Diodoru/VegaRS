@@ -3,7 +3,9 @@
 //!
 //! The backup sits next to the project file (`film.vrs` → `film.vrs.bak`),
 //! or in the user configuration folder for a project that was never saved.
-//! It is a normal project file: open it with `Fichier > Ouvrir`.
+//! It is a normal project file. It goes away as soon as it is of no use: when
+//! the project is saved or left properly. One that is still there tells that
+//! a session ended badly (see [`crate::recovery`]).
 
 use std::path::{Path, PathBuf};
 use std::thread;
@@ -20,21 +22,31 @@ pub const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
 /// Extension added to the project file name for its backup.
 pub const BACKUP_SUFFIX: &str = "bak";
 
-/// Where the backup of a project goes. `None` if the project was never
-/// saved and there is no folder to fall back to.
-pub fn backup_path(project_path: Option<&Path>, project_name: &str, fallback_dir: Option<&Path>) -> Option<PathBuf> {
-    match project_path {
-        Some(path) => {
-            let mut name = path.as_os_str().to_owned();
-            name.push(".");
-            name.push(BACKUP_SUFFIX);
-            Some(PathBuf::from(name))
-        }
-        None => {
-            let name = format!("{project_name}.{PROJECT_EXTENSION}.{BACKUP_SUFFIX}");
-            Some(fallback_dir?.join("autosave").join(name))
-        }
-    }
+/// The backup of the project saved at `project_path`.
+pub fn backup_of(project_path: &Path) -> PathBuf {
+    let mut name = project_path.as_os_str().to_owned();
+    name.push(".");
+    name.push(BACKUP_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Folder, in the configuration folder, for the backups of the projects that
+/// were never saved.
+pub fn unsaved_dir(config_dir: &Path) -> PathBuf {
+    config_dir.join("autosave")
+}
+
+/// A new file for the backup of a project that was never saved. It never
+/// replaces another one: that could be all that is left of a lost session,
+/// or belong to another VegaRS window.
+fn free_backup_path(project_name: &str, config_dir: &Path) -> PathBuf {
+    let dir = unsaved_dir(config_dir);
+    let named = |name: String| dir.join(format!("{name}.{PROJECT_EXTENSION}.{BACKUP_SUFFIX}"));
+    let numbered = (2..).map(|number| named(format!("{project_name} ({number})")));
+    std::iter::once(named(project_name.to_owned()))
+        .chain(numbered)
+        .find(|path| !path.exists())
+        .unwrap_or_else(|| named(project_name.to_owned()))
 }
 
 pub struct Autosave {
@@ -42,11 +54,47 @@ pub struct Autosave {
     last_check: Instant,
     /// The project as it was last backed up.
     backed_up: Option<Project>,
+    /// The backup of the current project, if there is one of this session.
+    file: Option<PathBuf>,
+    /// The thread writing it.
+    writer: Option<thread::JoinHandle<()>>,
 }
 
 impl Autosave {
     pub fn new(interval: Duration, now: Instant) -> Self {
-        Self { interval, last_check: now, backed_up: None }
+        Self { interval, last_check: now, backed_up: None, file: None, writer: None }
+    }
+
+    /// The current project comes from the backup `file`, which is now its own.
+    pub fn adopt(&mut self, file: PathBuf) {
+        self.discard();
+        self.file = Some(file);
+    }
+
+    /// The current project needs no backup any more: it was saved, or left
+    /// properly. Delete the one of this session.
+    pub fn discard(&mut self) {
+        self.wait();
+        self.backed_up = None;
+        if let Some(file) = self.file.take() {
+            // Already gone, or on a drive that is: nothing more to do.
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    /// The project was saved at `path`: no backup of it is of use any more,
+    /// not even one left by an earlier session.
+    pub fn saved(&mut self, path: &Path) {
+        self.discard();
+        let _ = std::fs::remove_file(backup_of(path));
+    }
+
+    /// Wait for the backup being written, a matter of milliseconds: a file
+    /// deleted before that would come back.
+    fn wait(&mut self) {
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
     }
 
     /// Back the project up if it is time, it has unsaved changes and it
@@ -58,22 +106,28 @@ impl Autosave {
         }
         self.last_check = now;
         if !editor.is_dirty() {
-            // Saved by the user: the next change starts from a clean slate.
-            self.backed_up = None;
+            // Undone back to the saved state: there is nothing to protect.
+            self.discard();
             return None;
         }
         if self.backed_up.as_ref().is_some_and(|backed_up| same_content(backed_up, &editor.project)) {
             return None;
         }
-        let path = backup_path(editor.project_path.as_deref(), &editor.project.name, fallback_dir)?;
+        let path = match (&editor.project_path, &self.file) {
+            (Some(project), _) => backup_of(project),
+            (None, Some(file)) => file.clone(),
+            (None, None) => free_backup_path(&editor.project.name, fallback_dir?),
+        };
         // Serialising is quick (and needs the project); the disk is not ours to wait for.
         let json = persist::to_json(&editor.project).ok()?;
         self.backed_up = Some(editor.project.clone());
+        self.wait();
+        self.file = Some(path.clone());
         let target = path.clone();
-        thread::spawn(move || {
+        self.writer = Some(thread::spawn(move || {
             // A failed backup must never disturb the work in progress.
             let _ = write_atomically(&target, &json);
-        });
+        }));
         Some(path)
     }
 }
@@ -102,11 +156,65 @@ mod tests {
 
     #[test]
     fn backups_sit_next_to_the_project_or_in_the_fallback_folder() {
-        let saved = backup_path(Some(Path::new("D:/films/voyage.vrs")), "voyage", None);
-        assert_eq!(saved, Some(PathBuf::from("D:/films/voyage.vrs.bak")));
-        let unsaved = backup_path(None, "Sans titre", Some(Path::new("C:/config/VegaRS")));
-        assert_eq!(unsaved, Some(Path::new("C:/config/VegaRS").join("autosave").join("Sans titre.vrs.bak")));
-        assert_eq!(backup_path(None, "Sans titre", None), None);
+        assert_eq!(backup_of(Path::new("D:/films/voyage.vrs")), PathBuf::from("D:/films/voyage.vrs.bak"));
+
+        let dir = temp_dir("names");
+        let first = free_backup_path("Sans titre", &dir);
+        assert_eq!(first, dir.join("autosave").join("Sans titre.vrs.bak"));
+        // What another session left is never overwritten.
+        write_atomically(&first, "precious").unwrap();
+        assert_eq!(free_backup_path("Sans titre", &dir), dir.join("autosave").join("Sans titre (2).vrs.bak"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_goes_away_when_the_project_is_saved_left_or_back_to_its_saved_state() {
+        let dir = temp_dir("cleanup");
+        let start = Instant::now();
+        let mut editor = Editor::default();
+        let mut autosave = Autosave::new(Duration::ZERO, start);
+
+        // Never saved, and never will be.
+        editor.generate_test_clips();
+        let unsaved = autosave.tick(&editor, Some(&dir), start).unwrap();
+        autosave.discard();
+        assert!(!unsaved.exists(), "the backup being written must not come back");
+
+        // Never saved, then saved.
+        let unsaved = autosave.tick(&editor, Some(&dir), start).unwrap();
+        let film = dir.join("film.vrs");
+        write_atomically(&backup_of(&film), "left by an earlier session").unwrap();
+        assert!(editor.save_project(film.clone()));
+        autosave.saved(&film);
+        assert!(!unsaved.exists() && !backup_of(&film).exists());
+        assert!(film.exists());
+
+        // Changed, then undone.
+        editor.add_track(vegars_core::TrackKind::Audio);
+        let backup = autosave.tick(&editor, Some(&dir), start).unwrap();
+        wait_for(&backup);
+        editor.undo();
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), None);
+        assert!(!backup.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_restored_backup_keeps_being_used_by_its_project() {
+        let dir = temp_dir("adopted");
+        let start = Instant::now();
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let file = free_backup_path("Sans titre", &dir);
+        write_atomically(&file, "older").unwrap();
+        let mut autosave = Autosave::new(Duration::ZERO, start);
+
+        autosave.adopt(file.clone());
+        assert!(file.exists());
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), Some(file.clone()));
+        autosave.discard();
+        assert!(!file.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

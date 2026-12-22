@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::sample::{Sample, Type as SampleType};
 use ffmpeg_next::format::Pixel;
+use ffmpeg_next::software::resampling;
 use ffmpeg_next::util::color;
 use ffmpeg_next::{codec, encoder, frame, ChannelLayout, Dictionary, Packet, Rational};
 use vegars_core::FrameRate;
@@ -13,8 +14,22 @@ use crate::color::{rgba_to_yuv420, ColorMatrix};
 use crate::error::MediaError;
 use crate::probe;
 
-/// Sample rate of the exported audio, which is also the rate of the mixer.
+/// Sample rate of the audio given to [`Mp4Encoder::write_audio`]: the rate of
+/// the mixer. The encoder converts it to the rate of the file.
 pub const EXPORT_AUDIO_RATE: u32 = crate::pcm::PCM_RATE;
+
+/// Extra output room, in samples, for what the resampler buffers internally.
+const RESAMPLER_SLACK: usize = 4096;
+
+/// A frame of interleaved stereo floats with room for `capacity` samples.
+fn resampled_frame(capacity: usize) -> frame::Audio {
+    frame::Audio::new(Sample::F32(SampleType::Packed), capacity, ChannelLayout::STEREO)
+}
+
+/// Append the samples of an interleaved stereo frame to `queue`.
+fn push_frames(queue: &mut Vec<f32>, frame: &frame::Audio) {
+    queue.extend(frame.plane::<(f32, f32)>(0).iter().flat_map(|(left, right)| [*left, *right]));
+}
 
 /// What to encode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,6 +42,8 @@ pub struct ExportSettings {
     pub video_bitrate: usize,
     /// Audio bit rate, in bits per second.
     pub audio_bitrate: usize,
+    /// Sample rate of the sound in the file.
+    pub audio_rate: u32,
 }
 
 /// Writes the packets an encoder has ready to the output file.
@@ -62,7 +79,10 @@ pub struct Mp4Encoder {
     audio_bases: (Rational, Rational),
     video_frames: i64,
     audio_samples: i64,
-    /// Audio waiting for a full encoder frame, interleaved stereo.
+    /// Converts the mix to the rate of the file, when they differ.
+    resampler: Option<resampling::Context>,
+    /// Audio waiting for a full encoder frame, interleaved stereo at the
+    /// rate of the file.
     pending_audio: Vec<f32>,
     /// Frames per audio packet, imposed by the AAC encoder.
     audio_frame_size: usize,
@@ -117,9 +137,9 @@ impl Mp4Encoder {
         // Audio: AAC, stereo.
         let aac = encoder::find(codec::Id::AAC)
             .ok_or_else(|| MediaError::Encoder("no AAC encoder in this FFmpeg build".to_owned()))?;
-        let audio_base = Rational::new(1, EXPORT_AUDIO_RATE as i32);
+        let audio_base = Rational::new(1, settings.audio_rate as i32);
         let mut audio = codec::context::Context::new_with_codec(aac).encoder().audio().map_err(&on_error)?;
-        audio.set_rate(EXPORT_AUDIO_RATE as i32);
+        audio.set_rate(settings.audio_rate as i32);
         audio.set_channel_layout(ChannelLayout::STEREO);
         audio.set_format(Sample::F32(SampleType::Planar));
         audio.set_bit_rate(settings.audio_bitrate);
@@ -135,6 +155,12 @@ impl Mp4Encoder {
             stream.index()
         };
         debug_assert_eq!((video_stream, audio_stream), (0, 1));
+        let packed = Sample::F32(SampleType::Packed);
+        let stereo = ChannelLayout::STEREO;
+        let resampler = (settings.audio_rate != EXPORT_AUDIO_RATE)
+            .then(|| resampling::Context::get(packed, stereo, EXPORT_AUDIO_RATE, packed, stereo, settings.audio_rate))
+            .transpose()
+            .map_err(&on_error)?;
 
         output.write_header().map_err(&on_error)?;
         // The muxer may have changed the stream time bases while writing the header.
@@ -153,6 +179,7 @@ impl Mp4Encoder {
             audio_bases,
             video_frames: 0,
             audio_samples: 0,
+            resampler,
             pending_audio: Vec::new(),
             audio_frame_size,
         })
@@ -189,7 +216,33 @@ impl Mp4Encoder {
     /// Encode audio that follows what was already written: interleaved
     /// stereo floats at [`EXPORT_AUDIO_RATE`].
     pub fn write_audio(&mut self, interleaved: &[f32]) -> Result<(), MediaError> {
-        self.pending_audio.extend_from_slice(interleaved);
+        self.convert_audio(interleaved)?;
+        self.encode_full_blocks()
+    }
+
+    /// Queue audio for the encoder, at the rate of the file.
+    fn convert_audio(&mut self, interleaved: &[f32]) -> Result<(), MediaError> {
+        let Some(resampler) = &mut self.resampler else {
+            self.pending_audio.extend_from_slice(interleaved);
+            return Ok(());
+        };
+        let (frames, _) = interleaved.as_chunks::<2>();
+        if frames.is_empty() {
+            return Ok(());
+        }
+        let mut input = frame::Audio::new(Sample::F32(SampleType::Packed), frames.len(), ChannelLayout::STEREO);
+        input.set_rate(EXPORT_AUDIO_RATE);
+        for (target, [left, right]) in input.plane_mut::<(f32, f32)>(0).iter_mut().zip(frames) {
+            *target = (*left, *right);
+        }
+        let ratio = f64::from(self.settings.audio_rate) / f64::from(EXPORT_AUDIO_RATE);
+        let mut output = resampled_frame((frames.len() as f64 * ratio).ceil() as usize + RESAMPLER_SLACK);
+        resampler.run(&input, &mut output).map_err(MediaError::ffmpeg(&self.path))?;
+        push_frames(&mut self.pending_audio, &output);
+        Ok(())
+    }
+
+    fn encode_full_blocks(&mut self) -> Result<(), MediaError> {
         while self.pending_audio.len() >= self.audio_frame_size * 2 {
             let rest = self.pending_audio.split_off(self.audio_frame_size * 2);
             let block = std::mem::replace(&mut self.pending_audio, rest);
@@ -202,7 +255,7 @@ impl Mp4Encoder {
     fn encode_audio_block(&mut self, block: &[f32]) -> Result<(), MediaError> {
         let frames = block.len() / 2;
         let mut samples = frame::Audio::new(Sample::F32(SampleType::Planar), frames, ChannelLayout::STEREO);
-        samples.set_rate(EXPORT_AUDIO_RATE);
+        samples.set_rate(self.settings.audio_rate);
         for channel in 0..2 {
             let plane = samples.plane_mut::<f32>(channel);
             for (target, source) in plane.iter_mut().zip(block.iter().skip(channel).step_by(2)) {
@@ -217,6 +270,17 @@ impl Mp4Encoder {
 
     /// Flush both encoders and finish the file.
     pub fn finish(mut self) -> Result<(), MediaError> {
+        // What the resampler still holds; the bound only guards against a
+        // misbehaving build looping forever.
+        for _ in 0..64 {
+            let Some(resampler) = &mut self.resampler else { break };
+            let mut rest = resampled_frame(RESAMPLER_SLACK);
+            if resampler.flush(&mut rest).is_err() || rest.samples() == 0 {
+                break;
+            }
+            push_frames(&mut self.pending_audio, &rest);
+        }
+        self.encode_full_blocks()?;
         if !self.pending_audio.is_empty() {
             // The encoder takes whole frames: complete the last one with silence.
             let mut block = std::mem::take(&mut self.pending_audio);
@@ -248,6 +312,7 @@ mod tests {
             frame_rate: FrameRate::FPS_25,
             video_bitrate: 2_000_000,
             audio_bitrate: 128_000,
+            audio_rate: 48_000,
         }
     }
 
@@ -299,6 +364,41 @@ mod tests {
         std::fs::remove_file(&path).ok();
         assert!((frames as f64 / 48_000.0 - 2.0).abs() < 0.1, "{frames} audio frames");
         assert!((0.4..0.6).contains(&peak), "peak {peak}");
+    }
+
+    #[test]
+    fn the_sound_is_converted_to_the_sample_rate_of_the_file() {
+        let path = testutil::temp_path("cd-rate.mp4");
+        let settings = ExportSettings { audio_rate: 44_100, ..settings() };
+        let mut encoder = Mp4Encoder::create(&path, &settings).unwrap();
+        let frame: Vec<u8> = [0, 0, 0, 255].repeat(320 * 180);
+        // Two seconds of 440 Hz, left channel only, in blocks of one frame.
+        let tone = |n: usize| (n as f32 / EXPORT_AUDIO_RATE as f32 * 440.0 * std::f32::consts::TAU).sin() * 0.5;
+        for index in 0..50 {
+            encoder.write_video(&frame).unwrap();
+            let block: Vec<f32> = (index * 1920..(index + 1) * 1920).flat_map(|n| [tone(n), 0.0]).collect();
+            encoder.write_audio(&block).unwrap();
+        }
+        encoder.finish().unwrap();
+
+        let audio = probe::probe(&path).unwrap().audio;
+        let mut decoded = Vec::new();
+        decode_audio(&path, |samples| {
+            decoded.extend_from_slice(samples);
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&path).ok();
+
+        assert_eq!(audio[0].sample_rate, 44_100);
+        // Same length and same pitch: converted, not merely relabelled.
+        let seconds = decoded.len() as f64 / 2.0 / 48_000.0;
+        assert!((seconds - 2.0).abs() < 0.1, "{seconds} s");
+        let middle = &decoded.as_chunks::<2>().0[24_000..72_000];
+        let crossings = middle.windows(2).filter(|pair| pair[0][0] < 0 && pair[1][0] >= 0).count();
+        assert!((438..=442).contains(&crossings), "{crossings} Hz");
+        let peak = |channel: usize| middle.iter().map(|frame| i32::from(frame[channel]).abs()).max().unwrap();
+        assert!(peak(0) > 14_000 && peak(1) < 500, "left {}, right {}", peak(0), peak(1));
     }
 
     #[test]

@@ -5,6 +5,7 @@ use egui::{pos2, Align, Button, Color32, Rect, RichText, Sense, Slider, Stroke, 
 use vegars_core::{Edit, Track, TrackId, TrackKind};
 
 use super::layout::Layout;
+use super::pan;
 use crate::editor::Editor;
 use crate::icons::{icon_button, Icon};
 use crate::theme;
@@ -185,6 +186,9 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
             editor.apply(Edit::SetTrackSolo { track: track.id, solo: !track.solo });
         }
         ui.label(RichText::new(level_text(track)).color(theme::TEXT_DIM).small());
+        if track.kind == TrackKind::Audio {
+            ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| pan::show(ui, editor, track));
+        }
     });
 
     let (range, hint) = match track.kind {

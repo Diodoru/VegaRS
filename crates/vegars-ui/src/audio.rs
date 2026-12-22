@@ -12,10 +12,12 @@ use crate::transport::Clock;
 
 pub struct AudioClock {
     engine: AudioEngine,
-    /// What the mixer was last given: the project, and how many of its
-    /// media had decoded audio.
-    sent: Option<(Project, usize)>,
+    /// What the mixer was last given.
+    sent: Option<(Project, AudioStores)>,
 }
+
+/// The decoded audio of the media of a project.
+type AudioStores = HashMap<AudioSource, Arc<PcmStore>>;
 
 impl AudioClock {
     /// Open the default audio output device.
@@ -33,7 +35,7 @@ pub fn same_tracks(a: &Project, b: &Project) -> bool {
 
 /// Decoded audio available for the media of `project`: each stream, and the
 /// main one under its own key for the events that do not name a stream.
-pub fn audio_sources(project: &Project, library: &MediaLibrary) -> HashMap<AudioSource, Arc<PcmStore>> {
+pub fn audio_sources(project: &Project, library: &MediaLibrary) -> AudioStores {
     let mut sources = HashMap::new();
     for media in &project.media {
         let Some(asset) = library.get(&media.path) else { continue };
@@ -44,6 +46,12 @@ pub fn audio_sources(project: &Project, library: &MediaLibrary) -> HashMap<Audio
         }
     }
     sources
+}
+
+/// Whether two sets of decoded audio are the same, file for file: a media
+/// can keep its place in the project and be given another file.
+fn same_stores(a: &AudioStores, b: &AudioStores) -> bool {
+    a.len() == b.len() && a.iter().all(|(source, store)| b.get(source).is_some_and(|other| Arc::ptr_eq(store, other)))
 }
 
 impl Clock for AudioClock {
@@ -77,10 +85,12 @@ impl Clock for AudioClock {
 
     fn sync(&mut self, project: &Project, library: &MediaLibrary) {
         let sources = audio_sources(project, library);
-        let up_to_date =
-            self.sent.as_ref().is_some_and(|(sent, count)| same_tracks(sent, project) && *count == sources.len());
+        let up_to_date = self
+            .sent
+            .as_ref()
+            .is_some_and(|(sent, stores)| same_tracks(sent, project) && same_stores(stores, &sources));
         if !up_to_date {
-            self.sent = Some((project.clone(), sources.len()));
+            self.sent = Some((project.clone(), sources.clone()));
             self.engine.core().set_project(project.clone(), sources);
         }
     }
@@ -116,6 +126,16 @@ mod tests {
         let snapshot = project.clone();
         project.add_track(TrackKind::Audio, "Audio 2");
         assert!(!same_tracks(&snapshot, &project));
+    }
+
+    #[test]
+    fn another_file_for_the_same_media_is_noticed() {
+        let mut project = Project::new("test");
+        let source = AudioSource::main(project.add_media("voix.wav", Time::from_secs(1), None, None));
+        let stores = AudioStores::from([(source, Arc::default())]);
+        assert!(same_stores(&stores, &stores.clone()));
+        assert!(!same_stores(&stores, &AudioStores::from([(source, Arc::default())])));
+        assert!(!same_stores(&stores, &AudioStores::new()));
     }
 
     #[test]

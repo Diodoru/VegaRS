@@ -102,10 +102,7 @@ impl Project {
     ) -> MediaId {
         let path = path.into();
         let id = MediaId(self.alloc_id());
-        let name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let name = MediaSource::name_of(&path);
         let audio = audio.into_iter().collect();
         self.media.push(Arc::new(MediaSource { id, path, name, duration, video, audio }));
         id
