@@ -31,6 +31,7 @@ pub mod shortcuts;
 pub mod shortcuts_dialog;
 pub mod silences;
 pub mod snap;
+pub mod subtitles;
 pub mod theme;
 pub mod thumbs;
 pub mod timeline;

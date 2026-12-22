@@ -127,6 +127,8 @@ pub const COMMANDS: &[Command] = &[
     command("save", "Enregistrer", Action::File(FileAction::Save), &[ctrl(Key::S)]),
     command("save_as", "Enregistrer sous", Action::File(FileAction::SaveAs), &[ctrl_shift(Key::S)]),
     command("render", "Rendre en tant que", Action::File(FileAction::Render), &[]),
+    command("import_subtitles", "Importer des sous-titres", Action::File(FileAction::ImportSubtitles), &[]),
+    command("export_subtitles", "Exporter les sous-titres", Action::File(FileAction::ExportSubtitles), &[]),
     command("undo", "Annuler", Action::Undo, &[ctrl(Key::Z)]),
     command("redo", "Rétablir", Action::Redo, &[ctrl_shift(Key::Z), ctrl(Key::Y)]),
     command("paste_attributes", "Coller les attributs", Action::PasteAttributes, &[ctrl_shift(Key::V)]),

@@ -107,8 +107,13 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     let mut field = vec![FAR; w * h];
     for y in 0..h {
         for x in 0..w {
-            if coverage[(region.top + y) * width + region.left + x] >= 0.5 {
+            // The edge crosses a pixel partly covered: it is that much closer.
+            // Strokes thinner than a pixel have nothing but such pixels.
+            let covered = coverage[(region.top + y) * width + region.left + x];
+            if covered >= 0.5 {
                 field[y * w + x] = 0.0;
+            } else if covered > 0.0 {
+                field[y * w + x] = (1.0 - covered) * (1.0 - covered);
             }
         }
     }
@@ -322,6 +327,26 @@ mod tests {
 
     fn ink_bounds(image: &RgbaImage) -> Option<(u32, u32, u32, u32)> {
         bounds_of(image, |pixel| pixel[3] > 32)
+    }
+
+    #[test]
+    fn thin_strokes_have_an_outline_wherever_they_fall() {
+        // A stroke of about a pixel, on one column of pixels or across two.
+        let ink = |offset: f32| -> f32 {
+            let spec = TextSpec {
+                text: "l".into(),
+                size: 0.1,
+                color: [255; 4],
+                position: [(50.0 + offset) / 100.0, 0.5],
+                style: TextStyle { outline_width: 0.08, ..TextStyle::default() },
+                frame: (100, 100),
+            };
+            rasterize(&spec).pixels.as_chunks::<4>().0.iter().map(|pixel| f32::from(pixel[3]) / 255.0).sum()
+        };
+        let inks: Vec<f32> = (0..10).map(|step| ink(step as f32 / 10.0)).collect();
+        let (least, most) =
+            inks.iter().fold((f32::MAX, 0.0_f32), |(least, most), ink| (least.min(*ink), most.max(*ink)));
+        assert!(least > most * 0.7, "{inks:?}");
     }
 
     #[test]
