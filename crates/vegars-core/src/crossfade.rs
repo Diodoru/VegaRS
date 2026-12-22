@@ -10,7 +10,7 @@ use crate::event::Event;
 use crate::ids::EventId;
 use crate::time::Time;
 use crate::track::Track;
-use crate::transition::Transition;
+use crate::transition::ActiveTransition;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlapKind {
@@ -116,19 +116,6 @@ fn gain_at(track: &Track, id: EventId, time: Time, incoming: Option<EventId>) ->
         }
     }
     Some(gain)
-}
-
-/// Two events in the middle of a transition.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ActiveTransition {
-    pub transition: Transition,
-    pub outgoing: EventId,
-    pub incoming: EventId,
-    /// From 0, only the outgoing event, to 1, only the incoming one. It
-    /// follows the fade-in curve of the incoming event.
-    pub progress: f32,
-    /// Gains of both events, without the crossfade between them.
-    pub gains: [f32; 2],
 }
 
 impl Track {

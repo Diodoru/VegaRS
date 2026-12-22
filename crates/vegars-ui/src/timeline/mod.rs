@@ -1,7 +1,6 @@
 //! The timeline panel: track headers on the left, ruler on top, and the
 //! custom-painted lanes with their events.
 
-pub mod blend;
 pub mod envelope;
 pub mod events;
 pub mod headers;
@@ -10,9 +9,9 @@ pub mod interaction;
 pub mod layout;
 pub mod markers;
 pub mod menus;
+pub mod mixing;
 pub mod pan;
 pub mod ruler;
-pub mod transition;
 pub mod view;
 
 use std::time::Instant;
@@ -145,9 +144,9 @@ impl TimelinePanel {
         let dropped = released::<TransitionDrag>(&response);
         if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
             if let Some(drag) = dropped {
-                transition::drop_at(editor, layout, pos, *drag);
+                mixing::drop_at(editor, layout, pos, *drag);
             } else if hovering {
-                self.drop_zone = transition::target(editor, layout, pos).map(|(_, zone)| zone);
+                self.drop_zone = mixing::target(editor, layout, pos).map(|(_, zone)| zone);
             }
         }
 

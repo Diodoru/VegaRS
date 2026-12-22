@@ -1,8 +1,8 @@
-//! Transitions on the timeline: where one can be dropped, and what a
-//! crossfade that has one looks like.
+//! How pictures mix, on the timeline: where a transition can be dropped, what
+//! a crossfade that has one looks like, and the blend mode of a video track.
 
-use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect};
-use vegars_core::{Edit, EventId, Overlap, OverlapKind, Track, TrackKind};
+use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Ui};
+use vegars_core::{BlendMode, Edit, EventId, Overlap, OverlapKind, Track, TrackKind};
 
 use super::layout::Layout;
 use super::view::TimelineView;
@@ -57,6 +57,36 @@ pub fn paint_name(painter: &Painter, zone: Rect, track: &Track, incoming: EventI
     }
     painter.rect_filled(label, 3.0, theme::ACCENT);
     painter.galley(label.min + egui::vec2(4.0, 2.0), galley, Color32::WHITE);
+}
+
+pub fn blend_name(blend: BlendMode) -> &'static str {
+    match blend {
+        BlendMode::Normal => "Normal",
+        BlendMode::Add => "Addition",
+        BlendMode::Screen => "Écran (Screen)",
+        BlendMode::Multiply => "Produit (Multiply)",
+        BlendMode::Overlay => "Incrustation (Overlay)",
+        BlendMode::Difference => "Différence",
+    }
+}
+
+/// Choice of the blend mode of a video track, in the menu of its header.
+pub fn blend_menu(ui: &mut Ui, editor: &mut Editor, track: &Track) {
+    if track.kind != TrackKind::Video {
+        return;
+    }
+    ui.menu_button("Mode de fusion", |ui| {
+        for blend in BlendMode::ALL {
+            if ui.radio(track.blend == blend, blend_name(blend)).clicked() {
+                if track.blend != blend {
+                    editor.apply(Edit::SetTrackBlend { track: track.id, blend });
+                }
+                ui.close();
+            }
+        }
+    })
+    .response
+    .on_hover_text("Comment l'image de la piste se mélange à celles des pistes du dessous");
 }
 
 #[cfg(test)]

@@ -515,7 +515,7 @@ fn paint_crossfades(painter: &Painter, layout: &Layout, view: &TimelineView, ind
             Stroke::new(1.5, Color32::from_rgb(0xFF, 0xB8, 0x6B)),
         );
         painter.line(curve_points(zone, incoming.fade_in.curve, true), Stroke::new(1.5, Color32::WHITE));
-        super::transition::paint_name(painter, zone, track, overlap.incoming);
+        super::mixing::paint_name(painter, zone, track, overlap.incoming);
     }
 }
 
