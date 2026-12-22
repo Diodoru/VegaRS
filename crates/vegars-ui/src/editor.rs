@@ -908,6 +908,8 @@ fn label_fr(label: &str) -> &str {
         "Insert Generated Media" => "Insérer un média généré",
         "Generated Media Properties" => "Propriétés du média généré",
         "Event FX" => "Effets de l'événement",
+        "Event FX Keyframe" => "Point clé d'effet",
+        "Delete Event FX Keyframe" => "Supprimer le point clé d'effet",
         "Pan/Crop" => "Recadrage (Pan/Crop)",
         "Pan/Crop Keyframe" => "Point clé de recadrage",
         "Delete Pan/Crop Keyframe" => "Supprimer le point clé de recadrage",

@@ -27,6 +27,10 @@ impl FadeCurve {
     pub const ALL: [FadeCurve; 5] =
         [FadeCurve::Linear, FadeCurve::Fast, FadeCurve::Slow, FadeCurve::Smooth, FadeCurve::Sharp];
 
+    /// The curves from one point of an envelope to the next.
+    pub const BETWEEN_POINTS: [FadeCurve; 6] =
+        [FadeCurve::Linear, FadeCurve::Smooth, FadeCurve::Fast, FadeCurve::Slow, FadeCurve::Sharp, FadeCurve::Hold];
+
     /// Whether a part of the curve is another curve of the same kind, so that
     /// it can be cut anywhere without changing its shape.
     pub(crate) fn can_be_cut(self) -> bool {

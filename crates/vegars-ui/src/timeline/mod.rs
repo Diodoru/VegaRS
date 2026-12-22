@@ -2,6 +2,7 @@
 //! custom-painted lanes with their events.
 
 pub mod audio_fx;
+pub mod curves;
 pub mod envelope;
 pub mod events;
 pub mod headers;
@@ -21,6 +22,7 @@ use std::time::Instant;
 
 use egui::{pos2, PointerButton, Rect, Sense, Ui};
 
+use self::curves::{EnvelopeRef, PointRef};
 use self::headers::HeaderState;
 use self::hit::{hit_test_with, Zone};
 use self::interaction::Interaction;
@@ -214,6 +216,9 @@ impl TimelinePanel {
         if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
             return ContextTarget::Mark(hit.mark);
         }
+        if let Some(point) = envelope_point(editor, layout, pos) {
+            return ContextTarget::Point(point);
+        }
         match hit_at(editor, layout, pos) {
             Some(hit) => {
                 if !editor.is_selected(hit.event) {
@@ -362,6 +367,26 @@ fn released<Payload: std::any::Any + Send + Sync>(response: &egui::Response) -> 
 
 fn hit_at(editor: &Editor, layout: &Layout, pos: egui::Pos2) -> Option<hit::Hit> {
     hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes)
+}
+
+/// The point of an envelope under `pos`, or the one the line there leaves.
+fn envelope_point(editor: &Editor, layout: &Layout, pos: egui::Pos2) -> Option<PointRef> {
+    if !editor.show_envelopes {
+        return None;
+    }
+    let time = layout.x_to_time(&editor.view, pos.x);
+    if let Some(hit) = track_envelope::hit(&editor.project, layout, &editor.view, pos) {
+        return EnvelopeRef::Track(hit.track, hit.kind).point(editor, hit.part, time);
+    }
+    let hit = hit_at(editor, layout, pos)?;
+    match hit.zone {
+        Zone::Velocity(part) => EnvelopeRef::Velocity(hit.event).point(editor, part, time),
+        Zone::EnvelopePoint(index) => {
+            EnvelopeRef::Level(hit.event).point(editor, envelope::EnvelopeHit::Point(index), time)
+        }
+        Zone::EnvelopeLine => EnvelopeRef::Level(hit.event).point(editor, envelope::EnvelopeHit::Line, time),
+        _ => None,
+    }
 }
 
 /// Double-click on a level line adds a keyframe; on a keyframe, removes it.
