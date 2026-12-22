@@ -7,7 +7,7 @@ use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
 use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
-use vegars_media::{media_cache, MediaCache, MediaLibrary};
+use vegars_media::{media_cache, MediaCache, MediaLibrary, ProxyLibrary, ProxySize};
 
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio::AudioClock;
@@ -19,6 +19,7 @@ use crate::import::{MediaDrag, Placement};
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::project_dialog::{self, ProjectDialog};
+use crate::proxies::size_name;
 use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
 use crate::relink;
 use crate::render_dialog::RenderDialog;
@@ -61,8 +62,9 @@ impl VegarsApp {
         theme::apply(&creation.egui_ctx);
         let mut editor = Editor::default();
         if let Some(dir) = config::cache_dir() {
-            let cache = MediaCache::new(dir, media_cache::DEFAULT_BUDGET);
-            editor.library = Arc::new(MediaLibrary::with_cache(cache));
+            let cache = Arc::new(MediaCache::new(dir, media_cache::DEFAULT_BUDGET));
+            editor.library = Arc::new(MediaLibrary::with_cache(Arc::clone(&cache)));
+            editor.proxies = Some(ProxyLibrary::new(cache, ProxySize::default()));
         }
         // The audio engine is the master clock. Without an output device,
         // playback falls back to a silent monotonic clock.
@@ -88,6 +90,12 @@ impl VegarsApp {
         let mut render = RenderDialog::default();
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
+        }
+        if let Some(proxies) = &editor.proxies {
+            let ctx = creation.egui_ctx.clone();
+            proxies.set_waker(move || ctx.request_repaint());
+            proxies.set_size(config.proxy_size);
+            editor.use_proxies = config.use_proxies;
         }
         editor.adapt_to_first_video = !config.keep_project_settings;
         let config_dir = config::config_dir();
@@ -122,6 +130,9 @@ impl VegarsApp {
         self.config.media_view = self.panels.media.view;
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
+        if let Some(proxies) = &self.editor.proxies {
+            (self.config.use_proxies, self.config.proxy_size) = (self.editor.use_proxies, proxies.size());
+        }
         self.config.keep_project_settings = !self.editor.adapt_to_first_video;
         if !self.recovery.is_open() {
             self.config.last_project = self.editor.project_path.clone();
@@ -399,6 +410,19 @@ impl VegarsApp {
                 let scope = &mut editor.project.ripple_scope;
                 ui.radio_value(scope, RippleScope::AffectedTracks, "Pistes affectées");
                 ui.radio_value(scope, RippleScope::AllTracks, "Toutes les pistes, marqueurs et régions");
+                if let Some(size) = editor.proxies.as_ref().map(ProxyLibrary::size) {
+                    ui.separator();
+                    let mut used = editor.use_proxies;
+                    if ui.checkbox(&mut used, "Aperçu en proxys").changed() {
+                        editor.toggle_proxies();
+                    }
+                    for choice in ProxySize::ALL {
+                        let text = format!("Taille des proxys : {}", size_name(choice));
+                        if ui.radio(size == choice, text).clicked() {
+                            editor.proxies.iter().for_each(|proxies| proxies.set_size(choice));
+                        }
+                    }
+                }
             });
 
             ui.menu_button("Affichage", |ui| {
@@ -510,6 +534,7 @@ impl eframe::App for VegarsApp {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
         self.editor.poll_media();
+        self.editor.sync_proxies();
         self.editor.tick(now);
         if !self.recovery.is_open() {
             if project_dialog::shortcut_pressed(&ctx) {

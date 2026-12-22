@@ -13,7 +13,7 @@ use vegars_core::{
     ProjectSettings, Time, Track, TrackId, TrackKind,
 };
 
-use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks};
+use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks, ProxyLibrary};
 
 use crate::demo;
 use crate::import::{self, Placement};
@@ -56,6 +56,10 @@ pub struct Editor {
     clock: Box<dyn Clock>,
     /// Imported media: decoded audio and waveform peaks.
     pub library: Arc<MediaLibrary>,
+    /// Small copies of the heavy videos; `None` without a cache folder.
+    pub proxies: Option<ProxyLibrary>,
+    /// Preview the project with them.
+    pub use_proxies: bool,
     /// Thumbnails of videos and images, as textures.
     pub thumbnails: Thumbnails,
     /// File the project was opened from or last saved to.
@@ -115,6 +119,8 @@ impl Editor {
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
             library: Arc::new(MediaLibrary::new()),
+            proxies: None,
+            use_proxies: false,
             thumbnails: Thumbnails::default(),
             project_path: None,
             leave_request: None,

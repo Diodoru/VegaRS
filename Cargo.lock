@@ -3535,6 +3535,7 @@ dependencies = [
  "crossbeam-channel",
  "ffmpeg-next",
  "rtrb",
+ "serde",
  "thiserror 2.0.21",
  "vegars-core",
 ]
