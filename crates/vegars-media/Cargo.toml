@@ -12,4 +12,5 @@ cpal = { workspace = true }
 rtrb = { workspace = true }
 crossbeam-channel = { workspace = true }
 thiserror = { workspace = true }
+tracing = { workspace = true }
 serde = { workspace = true }

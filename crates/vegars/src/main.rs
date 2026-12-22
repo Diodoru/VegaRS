@@ -6,10 +6,15 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match vegars_ui::run() {
-        Ok(()) => ExitCode::SUCCESS,
-        Err(error) => {
-            eprintln!("VegaRS could not start: {error}");
+    match std::panic::catch_unwind(vegars_ui::run) {
+        Ok(Ok(())) => ExitCode::SUCCESS,
+        Ok(Err(error)) => {
+            vegars_ui::show_failure(Some(&error));
+            ExitCode::FAILURE
+        }
+        // The report was written when the panic happened.
+        Err(_) => {
+            vegars_ui::show_failure(None);
             ExitCode::FAILURE
         }
     }

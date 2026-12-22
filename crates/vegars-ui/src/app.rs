@@ -16,6 +16,7 @@ use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
 use crate::import::{MediaDrag, Placement};
+use crate::logs;
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
 use crate::project_dialog::{self, ProjectDialog};
@@ -70,12 +71,19 @@ impl VegarsApp {
         // playback falls back to a silent monotonic clock.
         match AudioClock::new() {
             Ok(clock) => editor.set_clock(Box::new(clock)),
-            Err(error) => editor.status = format!("Lecture sans son : {error}"),
+            Err(error) => {
+                tracing::warn!(%error, "no sound");
+                editor.status = format!("Lecture sans son : {error}");
+            }
         }
         let ctx = creation.egui_ctx.clone();
         editor.library.set_waker(move || ctx.request_repaint());
         let ctx = creation.egui_ctx.clone();
         editor.thumbnails.set_waker(move || ctx.request_repaint());
+        match &creation.wgpu_render_state {
+            Some(state) => tracing::info!(adapter = ?state.adapter.get_info(), "graphics"),
+            None => tracing::error!("no graphics device: no preview and no render"),
+        }
         let preview = creation.wgpu_render_state.as_ref().map(PreviewRenderer::new);
         let panels = Panels { preview, ..Default::default() };
         if let Some(preview) = &panels.preview {
@@ -451,6 +459,20 @@ impl VegarsApp {
                     ui.close();
                 }
             });
+
+            ui.menu_button("Aide", |ui| {
+                let dir = config::log_dir().filter(|dir| dir.is_dir());
+                let button = egui::Button::new("Ouvrir le dossier des journaux");
+                let hint = "Ce que VegaRS a fait, et ses rapports de plantage. Rien n'est envoyé.";
+                if ui.add_enabled(dir.is_some(), button).on_hover_text(hint).clicked() {
+                    if let Some(Err(error)) = dir.as_deref().map(logs::open_folder) {
+                        editor.status = format!("Impossible d'ouvrir le dossier : {error}");
+                    }
+                    ui.close();
+                }
+                ui.separator();
+                ui.label(RichText::new(format!("VegaRS {}", logs::version())).color(theme::TEXT_DIM));
+            });
         });
     }
 
@@ -602,6 +624,7 @@ impl VegarsApp {
 
 /// Open the VegaRS window and run until it is closed.
 pub fn run() -> Result<(), String> {
+    logs::start(config::log_dir());
     let options = eframe::NativeOptions {
         // The preview monitor will sample a wgpu texture directly (phase 4).
         renderer: eframe::Renderer::Wgpu,
@@ -613,4 +636,20 @@ pub fn run() -> Result<(), String> {
     };
     eframe::run_native("VegaRS", options, Box::new(|creation| Ok(Box::new(VegarsApp::new(creation)))))
         .map_err(|error| error.to_string())
+}
+
+/// Tell the user, once the window is gone, that the application stopped by
+/// itself: there is no console to read.
+pub fn show_failure(error: Option<&str>) {
+    let mut text = match error {
+        Some(error) => format!("VegaRS n'a pas pu démarrer : {error}"),
+        None => "VegaRS a rencontré un problème et a dû s'arrêter.\n\n\
+                 Au prochain lancement, il proposera de restaurer votre travail."
+            .to_owned(),
+    };
+    if let Some(report) = logs::last_report() {
+        text.push_str(&format!("\n\nRapport : {}", report.display()));
+    }
+    tracing::error!("{text}");
+    rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VegaRS").set_description(text).show();
 }
