@@ -36,6 +36,8 @@ pub struct EventsDisplay<'a> {
     pub peaks_for: &'a dyn Fn(&Event) -> Option<SharedPeaks>,
     /// Thumbnail of the media of an event at a source position, once extracted.
     pub thumbnail_for: &'a dyn Fn(&Event, Time) -> Option<egui::TextureHandle>,
+    /// Whether the file of the media of an event is missing.
+    pub is_offline: &'a dyn Fn(&Event) -> bool,
 }
 
 pub fn paint_events(
@@ -45,7 +47,7 @@ pub fn paint_events(
     project: &Project,
     display: EventsDisplay<'_>,
 ) {
-    let EventsDisplay { is_selected, hover, envelopes, peaks_for, thumbnail_for } = display;
+    let EventsDisplay { is_selected, hover, envelopes, peaks_for, thumbnail_for, is_offline } = display;
     let clip = layout.tracks;
     let painter = painter.with_clip_rect(clip);
     for (index, track) in project.tracks.iter().enumerate() {
@@ -59,7 +61,7 @@ pub fn paint_events(
             }
             let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
             let peaks = (track.kind == TrackKind::Audio).then(|| peaks_for(event)).flatten();
-            let content = EventContentSources { peaks, thumbnail_for };
+            let content = EventContentSources { peaks, thumbnail_for, offline: is_offline(event) };
             paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered, content);
         }
         paint_crossfades(&painter, layout, view, index, track);
@@ -99,7 +101,7 @@ fn paint_event(
     hovered: Option<Zone>,
     sources: EventContentSources<'_>,
 ) {
-    let EventContentSources { peaks, thumbnail_for } = sources;
+    let EventContentSources { peaks, thumbnail_for, offline } = sources;
     let base = match event.content {
         EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
         EventContent::Adjustment => theme::ADJUSTMENT,
@@ -122,6 +124,16 @@ fn paint_event(
                 text,
                 FontId::proportional((content.height() * 0.45).clamp(9.0, 22.0)),
                 Color32::from_rgb(*r, *g, *b),
+            );
+        }
+        // Neither a picture nor a waveform, which would look like the real ones.
+        (EventContent::Media, _) if offline => {
+            painter.with_clip_rect(content.intersect(visible)).text(
+                pos2(content.left().max(visible.left()) + 6.0, content.center().y),
+                Align2::LEFT_CENTER,
+                "Média hors ligne",
+                FontId::proportional(11.0),
+                theme::METER_HIGH,
             );
         }
         (EventContent::Media, TrackKind::Video) => {
@@ -259,6 +271,8 @@ fn paint_envelope(
 struct EventContentSources<'a> {
     peaks: Option<SharedPeaks>,
     thumbnail_for: &'a dyn Fn(&Event, Time) -> Option<egui::TextureHandle>,
+    /// The file of the media is missing.
+    offline: bool,
 }
 
 /// Durations (seconds of source) a filmstrip thumbnail can stand for.
