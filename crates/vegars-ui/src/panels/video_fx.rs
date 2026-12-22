@@ -6,7 +6,6 @@
 //! placeholder preview already applies the colour grade; the GPU shaders will
 //! read the same parameters.
 
-use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
@@ -21,6 +20,7 @@ use vegars_render::FontEntry;
 
 use crate::editor::Editor;
 use crate::panels::keys::{self, KeyAction, Keys};
+use crate::panels::looks::{self, gesture_key, Grading};
 use crate::theme;
 
 /// One slider of the grading panel.
@@ -318,13 +318,6 @@ pub fn selected_video_events(editor: &Editor) -> Vec<EventId> {
         .collect()
 }
 
-/// Key identifying one continuous gesture on one control, for undo merging.
-fn gesture_key(control: &str, id: EventId) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (control, id).hash(&mut hasher);
-    hasher.finish()
-}
-
 pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     let ids = selected_video_events(editor);
     audio_properties(ui, editor);
@@ -364,7 +357,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             pan_crop(ui, editor, &ids, &first, now);
         }
 
-        grading(ui, editor, &ids, &first, now);
+        if let Some(current) = Grading::new(editor, ids, now) {
+            grading(ui, editor, &current, now);
+        }
     });
 }
 
@@ -381,19 +376,16 @@ fn apply_key_edit(ui: &Ui, editor: &mut Editor, edit: Option<Edit>, gesture: u64
 
 /// Effects of the selected events, fixed or animated by keyframes. Keyframes
 /// belong to the first selected event and are edited at the main cursor.
-fn grading(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now: Instant) {
+fn grading(ui: &mut Ui, editor: &mut Editor, grading: &Grading, now: Instant) {
+    let Grading { ids, event, current, keys, .. } = grading;
     let id = event.id;
-    let current = event.fx_at(editor.playhead(now).clamp(event.start, event.end()));
-    let keys: Vec<(Time, Interpolation)> = event.fx_keys.iter().map(|key| (key.time, key.interpolation)).collect();
-    let cursor = Keys::at_cursor(editor, event, &keys, now);
-    let key = |fx| FxKey { time: cursor.time, fx, interpolation: cursor.interpolation };
 
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("Étalonnage").strong());
         let changed = !event.fx.is_neutral() || !keys.is_empty();
         if ui.add_enabled(changed, egui::Button::new("Réinitialiser").small()).clicked() {
-            let ids = ids.to_vec();
+            let ids = ids.clone();
             editor.apply_with("Réinitialiser les effets", move |project| {
                 for id in &ids {
                     let event = project.event_mut(*id)?;
@@ -405,8 +397,8 @@ fn grading(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now
         }
     });
     ui.label(RichText::new("Points clés (au curseur de la timeline)").color(theme::TEXT_DIM).small());
-    let edit = match keys::show(ui, editor, event, "fx", &keys, now) {
-        Some(KeyAction::Add) => Some(Edit::SetFxKey { id, key: key(current) }),
+    let edit = match keys::show(ui, editor, event, "fx", keys, now) {
+        Some(KeyAction::Add) => Some(Edit::SetFxKey { id, key: grading.key(*current) }),
         Some(KeyAction::Remove(index)) => Some(Edit::RemoveFxKey { id, index }),
         Some(KeyAction::Interpolate(index, chosen)) => {
             Some(Edit::SetFxKey { id, key: FxKey { interpolation: chosen, ..event.fx_keys[index] } })
@@ -417,7 +409,7 @@ fn grading(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now
     Grid::new("event_fx_controls").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         for control in &CONTROLS {
             ui.label(control.label);
-            let shown = (control.get)(&current);
+            let shown = (control.get)(current);
             let mut value = shown;
             let slider = Slider::new(&mut value, control.range.0..=control.range.1)
                 .suffix(control.suffix)
@@ -429,16 +421,9 @@ fn grading(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now
             }
             // The slider rounds what it shows, which is not a change.
             if (value - shown).abs() > 0.00501 {
-                let mut fx = current;
+                let mut fx = *current;
                 (control.set)(&mut fx, value);
-                // An animated event is edited through its keyframes: changing a
-                // value sets one at the cursor.
-                let edit = if keys.is_empty() {
-                    Edit::SetEventFx { ids: ids.to_vec(), fx }
-                } else {
-                    Edit::SetFxKey { id, key: key(fx) }
-                };
-                editor.apply_live(edit, gesture_key(control.label, id));
+                grading.change(editor, fx, control.label);
             }
             if response.drag_stopped() || response.lost_focus() {
                 editor.end_live();
@@ -446,6 +431,10 @@ fn grading(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now
             ui.end_row();
         }
     });
+    looks::wheels(ui, editor, grading);
+    looks::lut(ui, editor, grading);
+    looks::chroma_key(ui, editor, grading);
+    looks::mask(ui, editor, grading);
 }
 
 /// Alignments offered for titles, with their French names.

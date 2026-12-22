@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
-use vegars_core::{MediaId, Project, Time};
+use vegars_core::{Event, MediaId, Project, Time};
 use vegars_media::{FrameCache, ProxyLibrary, VideoFrame};
 use vegars_render::{build_scene, Compositor, FrameSource};
 
@@ -92,8 +92,35 @@ impl PreviewRenderer {
     }
 
     /// Try the media that could not be opened again.
-    pub fn retry_failed(&self) {
+    pub fn retry_failed(&mut self) {
         self.frames.retry_failed();
+        self.compositor.retry_failed();
+    }
+
+    /// The colour of the media of `event` at a position of its picture, from
+    /// `[0, 0]` to `[1, 1]`, before any effect. It is that of a few pixels, for
+    /// the noise not to matter. `None` out of the picture.
+    pub fn color_at(
+        &self,
+        project: &Project,
+        proxies: Option<&ProxyLibrary>,
+        event: &Event,
+        time: Time,
+        [u, v]: [f32; 2],
+    ) -> Option<[f32; 3]> {
+        const AROUND: i64 = 3;
+        if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
+            return None;
+        }
+        let file = preview_file(&project.media(event.media?)?.path, proxies, &self.frames);
+        let frame = self.frames.frame(&file, event.source_time_at(time), false)?;
+        let (x, y) = ((u * frame.width as f32) as i64, (v * frame.height as f32) as i64);
+        let mut sum = [0.0; 3];
+        for (dx, dy) in (-AROUND..=AROUND).flat_map(|dy| (-AROUND..=AROUND).map(move |dx| (dx, dy))) {
+            let pixel = frame.rgba_at((x + dx).max(0) as u32, (y + dy).max(0) as u32);
+            sum.iter_mut().zip(pixel).for_each(|(sum, channel)| *sum += channel);
+        }
+        Some(sum.map(|channel| channel / ((2 * AROUND + 1) * (2 * AROUND + 1)) as f32))
     }
 
     /// Composite `project` at `time` for a monitor of `available` physical
