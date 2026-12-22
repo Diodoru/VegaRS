@@ -664,6 +664,7 @@ impl eframe::App for VegarsApp {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::TIMELINE_BG))
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
+        self.panels.scopes.update(self.panels.preview.as_mut());
 
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
         self.properties.ui(&ctx, &mut self.editor);

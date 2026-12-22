@@ -4,7 +4,7 @@
 //! +--------------------------+--------------------------+-----+
 //! | Explorer | Project Media |                          |  M  |
 //! | Transitions | Video FX   |     Preview monitor      |  a  |
-//! | Trimmer                  |                          |     |
+//! | Trimmer | Scopes         |                          |     |
 //! |                          |     transport, timecode  |  s  |
 //! +--------------------------+--------------------------+--t--+
 //! |                       Timeline                            |
@@ -21,7 +21,8 @@ use crate::import::Placement;
 use crate::panels::explorer::{ExplorerAction, ExplorerState};
 use crate::panels::media::MediaPanelState;
 use crate::panels::meter::MeterState;
-use crate::panels::{explorer, media, meter, preview, transitions, trimmer, video_fx};
+use crate::panels::scopes::ScopesState;
+use crate::panels::{explorer, media, meter, preview, scopes, transitions, trimmer, video_fx};
 use crate::preview_gpu::PreviewRenderer;
 use crate::theme;
 use crate::timeline::TimelinePanel;
@@ -35,6 +36,7 @@ pub enum Tab {
     VideoFx,
     Trimmer,
     Preview,
+    Scopes,
     MasterBus,
     Timeline,
 }
@@ -48,6 +50,7 @@ impl Tab {
             Tab::VideoFx => "Effets / Pan-Crop",
             Tab::Trimmer => "Trimmer",
             Tab::Preview => "Aperçu vidéo",
+            Tab::Scopes => "Oscilloscopes",
             Tab::MasterBus => "Master",
             Tab::Timeline => "Timeline",
         }
@@ -61,8 +64,14 @@ impl Tab {
 
 /// The default arrangement of the tabs.
 pub fn default_layout() -> DockState<Tab> {
-    let mut state =
-        DockState::new(vec![Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx, Tab::Trimmer]);
+    let mut state = DockState::new(vec![
+        Tab::Explorer,
+        Tab::ProjectMedia,
+        Tab::Transitions,
+        Tab::VideoFx,
+        Tab::Trimmer,
+        Tab::Scopes,
+    ]);
     let surface = state.main_surface_mut();
     let [top, _timeline] = surface.split_below(NodeIndex::root(), 0.46, vec![Tab::Timeline]);
     let [_tabs, preview] = surface.split_right(top, 0.36, vec![Tab::Preview]);
@@ -71,13 +80,14 @@ pub fn default_layout() -> DockState<Tab> {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 8] = [
+    pub const ALL: [Tab; 9] = [
         Tab::Explorer,
         Tab::ProjectMedia,
         Tab::Transitions,
         Tab::VideoFx,
         Tab::Trimmer,
         Tab::Preview,
+        Tab::Scopes,
         Tab::MasterBus,
         Tab::Timeline,
     ];
@@ -121,6 +131,7 @@ pub struct Panels {
     pub preview: Option<PreviewRenderer>,
     pub meter: MeterState,
     pub trimmer: Trimmer,
+    pub scopes: ScopesState,
 }
 
 struct Viewer<'a> {
@@ -160,6 +171,7 @@ impl TabViewer for Viewer<'_> {
                 trimmer::show(ui, &mut self.panels.trimmer, self.panels.preview.as_ref(), self.editor, self.now);
             }
             Tab::Preview => preview::show(ui, self.editor, self.now, self.panels.preview.as_mut()),
+            Tab::Scopes => scopes::show(ui, &mut self.panels.scopes, self.panels.preview.as_ref()),
             Tab::MasterBus => meter::show(ui, &mut self.panels.meter, self.editor, self.now),
             Tab::Timeline => self.panels.timeline.show(ui, self.editor, self.now),
         }
@@ -251,6 +263,7 @@ mod tests {
                 Tab::VideoFx,
                 Tab::Trimmer,
                 Tab::Preview,
+                Tab::Scopes,
                 Tab::MasterBus,
                 Tab::Timeline
             ]
