@@ -6,14 +6,16 @@
 //! in the audio callback.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 
 use vegars_core::{event_gain_at, AudioSource, Event, Project, Time, Track, TrackKind};
 
-use crate::pcm::{PcmSnapshot, PcmStore, PCM_RATE};
-use crate::stretch::time_stretch;
+use crate::gate::Gate;
+use crate::pcm::{PcmSnapshot, PcmWindow, PCM_RATE};
+use crate::stretch::StretchMap;
 
 /// Decoded audio of the media used by a project, stream by stream.
 pub type Sources = HashMap<AudioSource, PcmSnapshot>;
@@ -55,12 +57,15 @@ impl StretchKey {
 }
 
 struct Stretched {
-    audio: PcmSnapshot,
+    map: StretchMap,
     /// The source as it was when this was computed.
     source: PcmSnapshot,
 }
 
-type StretchResult = (StretchKey, Vec<i16>, PcmSnapshot);
+type StretchResult = (StretchKey, StretchMap, PcmSnapshot);
+
+/// Stretched pieces prepared at the same time.
+const STRETCH_WORKERS: usize = 2;
 
 /// Pitch-preserved versions of the stretched events' audio.
 ///
@@ -69,6 +74,7 @@ type StretchResult = (StretchKey, Vec<i16>, PcmSnapshot);
 pub struct StretchCache {
     ready: HashMap<StretchKey, Stretched>,
     pending: HashSet<StretchKey>,
+    gate: Arc<Gate>,
     sender: Sender<StretchResult>,
     receiver: Receiver<StretchResult>,
 }
@@ -76,7 +82,13 @@ pub struct StretchCache {
 impl Default for StretchCache {
     fn default() -> Self {
         let (sender, receiver) = crossbeam_channel::unbounded();
-        Self { ready: HashMap::new(), pending: HashSet::new(), sender, receiver }
+        Self {
+            ready: HashMap::new(),
+            pending: HashSet::new(),
+            gate: Arc::new(Gate::new(STRETCH_WORKERS)),
+            sender,
+            receiver,
+        }
     }
 }
 
@@ -87,9 +99,9 @@ impl StretchCache {
     }
 
     fn collect(&mut self, result: StretchResult) {
-        let (key, samples, source) = result;
+        let (key, map, source) = result;
         self.pending.remove(&key);
-        self.ready.insert(key, Stretched { audio: PcmStore::from_samples(&samples).snapshot(), source });
+        self.ready.insert(key, Stretched { map, source });
     }
 
     /// Bring the cache in line with `project`: take what the workers
@@ -121,11 +133,12 @@ impl StretchCache {
                 continue;
             }
             self.pending.insert(key);
-            let (source, sender) = (source.clone(), self.sender.clone());
+            let (source, sender, gate) = (source.clone(), self.sender.clone(), Arc::clone(&self.gate));
             thread::spawn(move || {
-                let samples = time_stretch(&source.read(from, to), key.rate());
+                let _place = gate.enter();
+                let map = StretchMap::new(&source, from, to, key.rate());
                 // The cache may be gone by the time this is done.
-                let _ = sender.send((key, samples, source));
+                let _ = sender.send((key, map, source));
             });
         }
         while wait && !self.pending.is_empty() {
@@ -136,10 +149,51 @@ impl StretchCache {
         }
     }
 
-    /// The stretched audio for `event` and the source second it starts at.
-    fn get(&self, event: &Event) -> Option<(&PcmSnapshot, f64)> {
+    /// How to stretch the sound of `event`, and the source second that starts at.
+    fn get(&self, event: &Event) -> Option<(&StretchMap, f64)> {
         let key = StretchKey::of(event)?;
-        self.ready.get(&key).map(|stretched| (&stretched.audio, key.seconds.0 as f64))
+        self.ready.get(&key).map(|stretched| (&stretched.map, key.seconds.0 as f64))
+    }
+}
+
+/// The sound of an event over a few milliseconds, ready to be read.
+enum Reader<'a> {
+    /// The source as it is, faster or slower.
+    Resampled(PcmWindow),
+    /// The stretched sound plays at normal speed: one second of it stands for
+    /// `rate` seconds of source, counted from the source second `from`.
+    PitchKept { map: &'a StretchMap, from: f64, rate: f64, window: PcmWindow },
+}
+
+impl<'a> Reader<'a> {
+    /// What is needed to play `source` between two of its positions, in seconds.
+    fn new(source: &PcmSnapshot, stretched: Option<(&'a StretchMap, f64)>, rate: f64, between: [f64; 2]) -> Self {
+        let (low, high) = (between[0].min(between[1]), between[0].max(between[1]));
+        // Interpolation takes one more frame; one on each side absorbs rounding.
+        let frames = |scale: f64, origin: f64| {
+            let at = |seconds: f64| (seconds - origin) * scale * f64::from(PCM_RATE);
+            (at(low).floor() as i64 - 1, at(high).ceil() as i64 + 2)
+        };
+        match stretched {
+            None => {
+                let (first, last) = frames(1.0, 0.0);
+                Self::Resampled(source.window(first, last))
+            }
+            Some((map, from)) => {
+                let (first, last) = frames(1.0 / rate, from);
+                Self::PitchKept { map, from, rate, window: map.window(source, first, last) }
+            }
+        }
+    }
+
+    /// The sound at a position of the source, in seconds.
+    fn sample(&self, seconds: f64) -> [f32; 2] {
+        match self {
+            Self::Resampled(window) => window.sample(seconds * f64::from(PCM_RATE)),
+            Self::PitchKept { map, from, rate, window } => {
+                map.sample(window, (seconds - from) / rate * f64::from(PCM_RATE))
+            }
+        }
     }
 }
 
@@ -264,8 +318,18 @@ fn mix_run(
                 }
                 let (from_seconds, length) = (from.as_secs_f64(), (to - from).as_secs_f64());
                 let covered = if step > 0.0 { frame_at(from)..frame_at(to) } else { frame_at(to)..frame_at(from) };
+                if covered.is_empty() {
+                    continue;
+                }
+                let time_of = |index: usize| start + step * index as f64;
+                let source_at = |time: f64| {
+                    let elapsed = if event.reversed { event_end - time } else { time - event_start };
+                    source_offset + elapsed * event.rate
+                };
+                let between = [covered.start, covered.end].map(|index| source_at(time_of(index)));
+                let reader = Reader::new(source, pitch_kept, event.rate, between);
                 for index in covered {
-                    let time = start + step * index as f64;
+                    let time = time_of(index);
                     let progress = ((time - from_seconds) / length).clamp(0.0, 1.0) as f32;
                     let mut level = level_from + (level_to - level_from) * progress;
                     if open_start {
@@ -274,14 +338,7 @@ fn mix_run(
                     if open_end {
                         level *= ((event_end - time) / DECLICK).clamp(0.0, 1.0) as f32;
                     }
-                    let elapsed = if event.reversed { event_end - time } else { time - event_start };
-                    let source_seconds = source_offset + elapsed * event.rate;
-                    let [left, right] = match pitch_kept {
-                        // The stretched audio plays at normal speed: one second
-                        // of it stands for `rate` seconds of source.
-                        Some((audio, from)) => audio.sample((source_seconds - from) / event.rate * f64::from(PCM_RATE)),
-                        None => source.sample(source_seconds * f64::from(PCM_RATE)),
-                    };
+                    let [left, right] = reader.sample(source_at(time));
                     out[index * 2] += left * level * gains[0];
                     out[index * 2 + 1] += right * level * gains[1];
                 }
@@ -481,6 +538,48 @@ mod tests {
         for time in [8.2, 9.0, 9.7] {
             assert!(near(fixture.left(time, 8)[0], 0.5), "at {time}");
         }
+    }
+
+    #[test]
+    fn audio_on_disk_sounds_the_same_in_every_direction_and_speed() {
+        // Twenty seconds that never repeat, with memory for a second and a half.
+        let samples: Vec<i16> =
+            (0..960_000_u64).flat_map(|n| [(n * n / 7 % 30_011) as i16, (n * 13 % 28_001) as i16 - 14_000]).collect();
+        let path = crate::testutil::temp_path("mixed");
+        let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        let chunks = Arc::new(crate::chunks::ChunkCache::with_budget(5 * crate::pcm::CHUNK_BYTES));
+        let on_disk = PcmStore::on_disk(file, Arc::clone(&chunks));
+        let mut writer = crate::pcm::PcmWriter::new(&on_disk);
+        writer.push(&samples);
+        writer.finish();
+
+        let mut fixture = Fixture::new();
+        fixture.add(PcmStore::from_samples(&samples).snapshot(), 0.0, 8.0);
+        let stretched = fixture.add(PcmStore::from_samples(&samples).snapshot(), 8.0, 4.0);
+        let reversed = fixture.add(PcmStore::from_samples(&samples).snapshot(), 12.0, 8.0);
+        fixture.project.event_mut(stretched).unwrap().rate = 1.7;
+        fixture.project.event_mut(reversed).unwrap().reversed = true;
+        let render = |fixture: &Fixture| {
+            let mut cache = StretchCache::default();
+            cache.prepare(&fixture.project, &fixture.sources, true);
+            let mut all = Vec::new();
+            for (from, speed) in [(0.0, 1.0), (20.0, -1.0), (0.0, 4.0), (20.0, -4.0)] {
+                let mut position: f64 = from;
+                while (0.0..=20.0).contains(&position) {
+                    let mut out = [0.0; 512];
+                    let step = speed / RATE;
+                    mix_block_with(&fixture.project, &fixture.sources, Some(&cache), position, step, &mut out);
+                    all.extend(out);
+                    position += step * 256.0;
+                }
+            }
+            all
+        };
+        let expected = render(&fixture);
+        fixture.sources.values_mut().for_each(|source| *source = on_disk.snapshot());
+        assert!(render(&fixture) == expected);
+        assert!(chunks.bytes() <= 5 * crate::pcm::CHUNK_BYTES);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

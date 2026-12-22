@@ -60,6 +60,21 @@ pub fn config_dir() -> Option<PathBuf> {
     resolve_config_dir(std::env::var_os(CONFIG_DIR_VARIABLE), dirs::config_dir())
 }
 
+/// The folder of the media cache. It can hold gigabytes: never in the
+/// roaming part of a Windows profile, which is copied over the network.
+fn resolve_cache_dir(explicit: Option<std::ffi::OsString>, platform: Option<PathBuf>) -> Option<PathBuf> {
+    match explicit.filter(|value| !value.is_empty()) {
+        Some(explicit) => Some(PathBuf::from(explicit).join("cache")),
+        None => platform.map(|dir| dir.join("VegaRS").join("cache")),
+    }
+}
+
+/// Folder holding what VegaRS can make again: decoded audio and waveforms
+/// (`%LOCALAPPDATA%\VegaRS\cache` on Windows).
+pub fn cache_dir() -> Option<PathBuf> {
+    resolve_cache_dir(std::env::var_os(CONFIG_DIR_VARIABLE), dirs::cache_dir())
+}
+
 /// Location of the configuration file.
 pub fn config_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join("config.json"))
@@ -207,6 +222,15 @@ mod tests {
         // An empty variable is as good as none.
         assert_eq!(resolve_config_dir(Some("".into()), platform), usual);
         assert_eq!(resolve_config_dir(None, None), None);
+    }
+
+    #[test]
+    fn the_cache_stays_on_the_machine_and_moves_with_the_configuration() {
+        let platform = Some(PathBuf::from("C:/Users/moi/AppData/Local"));
+        let usual = Some(PathBuf::from("C:/Users/moi/AppData/Local").join("VegaRS").join("cache"));
+        assert_eq!(resolve_cache_dir(None, platform.clone()), usual);
+        assert_eq!(resolve_cache_dir(Some("".into()), platform.clone()), usual);
+        assert_eq!(resolve_cache_dir(Some("E:/portable".into()), platform), Some(PathBuf::from("E:/portable/cache")));
     }
 
     #[test]
