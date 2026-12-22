@@ -11,6 +11,7 @@ pub mod markers;
 pub mod menus;
 pub mod pan;
 pub mod ruler;
+pub mod track_envelope;
 pub mod view;
 
 use std::time::Instant;
@@ -38,6 +39,8 @@ pub struct TimelinePanel {
     context: Option<ContextTarget>,
     /// The marker or region being renamed.
     renaming: Option<Rename>,
+    /// The part of a track envelope under the pointer.
+    hovered_envelope: Option<track_envelope::Hit>,
     /// Where a media file being dragged over the timeline would land.
     drop_line: Option<vegars_core::Time>,
 }
@@ -147,7 +150,11 @@ impl TimelinePanel {
             });
         }
 
-        let hover = if self.interaction.is_dragging() {
+        self.hovered_envelope = response
+            .hover_pos()
+            .filter(|_| editor.show_envelopes && !self.interaction.is_dragging())
+            .and_then(|pos| track_envelope::hit(&editor.project, layout, &editor.view, pos));
+        let hover = if self.interaction.is_dragging() || self.hovered_envelope.is_some() {
             None
         } else {
             response.hover_pos().and_then(|pos| hit_at(editor, layout, pos))
@@ -160,6 +167,11 @@ impl TimelinePanel {
             ui.ctx().set_cursor_icon(markers::cursor_for(part, true));
         } else if let Some(hit) = hovered_mark {
             ui.ctx().set_cursor_icon(markers::cursor_for(hit.part, false));
+        } else if let Some(hit) = self.hovered_envelope {
+            ui.ctx().set_cursor_icon(match hit.part {
+                envelope::EnvelopeHit::Point(_) => egui::CursorIcon::Move,
+                envelope::EnvelopeHit::Line => egui::CursorIcon::ResizeVertical,
+            });
         } else if self.interaction.is_slipping() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::AllScroll);
         } else if self.interaction.is_moving_events() {
@@ -254,6 +266,9 @@ impl TimelinePanel {
             is_offline: &|event| event.media.and_then(|id| project.media(id)).is_some_and(|m| editor.is_offline(m)),
         };
         events::paint_events(painter, layout, view, project, display);
+        if editor.show_envelopes {
+            track_envelope::paint(painter, layout, view, project, self.hovered_envelope);
+        }
         if let Some(marquee) = self.interaction.marquee.filter(|rect| rect.is_positive()) {
             painter.rect_filled(marquee, 0.0, theme::ACCENT.gamma_multiply(0.18));
             painter.rect_stroke(marquee, 0.0, egui::Stroke::new(1.0, theme::ACCENT), egui::StrokeKind::Inside);
@@ -279,18 +294,22 @@ impl TimelinePanel {
     /// Level next to the pointer while hovering or dragging an envelope.
     fn paint_level_readout(&self, ui: &Ui, editor: &Editor, layout: &Layout, hover: Option<hit::Hit>) {
         let Some(pos) = ui.input(|input| input.pointer.latest_pos()) else { return };
-        let hovered = hover.and_then(|hit| {
+        let time = layout.x_to_time(&editor.view, pos.x);
+        let on_track = self.hovered_envelope.and_then(|hit| {
+            track_envelope::value_at(&editor.project, hit, time)
+                .map(|value| track_envelope::value_text(hit.kind, value))
+        });
+        let on_event = hover.and_then(|hit| {
             let track = editor.project.tracks.get(hit.track_index)?;
             let event = track.event(hit.event)?;
             let level = match hit.zone {
                 Zone::EnvelopePoint(index) => event.envelope.get(index)?.value,
-                Zone::EnvelopeLine => event.level_at(layout.x_to_time(&editor.view, pos.x)),
+                Zone::EnvelopeLine => event.level_at(time),
                 _ => return None,
             };
-            Some((level, track.kind))
+            Some(headers::format_level(track.kind, level))
         });
-        let Some((level, kind)) = self.interaction.level_readout.or(hovered) else { return };
-        let text = headers::format_level(kind, level);
+        let Some(text) = self.interaction.level_readout.clone().or(on_track).or(on_event) else { return };
         let font = egui::FontId::monospace(11.0);
         let galley = ui.painter().layout_no_wrap(text, font, egui::Color32::WHITE);
         let rect = Rect::from_min_size(pos + egui::vec2(12.0, -22.0), galley.size()).expand(3.0);
@@ -305,6 +324,11 @@ fn hit_at(editor: &Editor, layout: &Layout, pos: egui::Pos2) -> Option<hit::Hit>
 
 /// Double-click on a level line adds a keyframe; on a keyframe, removes it.
 fn double_click(editor: &mut Editor, layout: &Layout, pos: egui::Pos2) {
+    let envelope = track_envelope::hit(&editor.project, layout, &editor.view, pos);
+    if let Some(hit) = envelope.filter(|_| editor.show_envelopes) {
+        track_envelope::double_click(editor, hit, layout.x_to_time(&editor.view, pos.x));
+        return;
+    }
     let Some(hit) = hit_at(editor, layout, pos) else { return };
     match hit.zone {
         Zone::EnvelopePoint(index) => {

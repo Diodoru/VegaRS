@@ -8,12 +8,14 @@
 use std::collections::HashSet;
 
 use egui::{Modifiers, Pos2};
-use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
+use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time};
 
-use super::envelope;
+use super::envelope::{self, EnvelopeHit};
+use super::headers::format_level;
 use super::hit::{hit_test_with, Hit, Zone};
 use super::layout::Layout;
 use super::markers::{self, MarkHit, Part};
+use super::track_envelope;
 use crate::editor::Editor;
 use crate::snap;
 
@@ -65,6 +67,12 @@ enum Drag {
         track_index: usize,
         index: usize,
     },
+    /// Dragging the envelope of a track, or one of its points.
+    TrackEnvelope {
+        hit: track_envelope::Hit,
+        /// Value under the pointer when the drag started.
+        grab_value: f32,
+    },
     /// Dragging a marker, a region or one of its edges.
     Mark {
         hit: MarkHit,
@@ -87,7 +95,7 @@ pub struct Interaction {
     /// Selection rectangle being dragged, in screen coordinates.
     pub marquee: Option<egui::Rect>,
     /// Level being set by the drag, to display next to the pointer.
-    pub level_readout: Option<(f32, TrackKind)>,
+    pub level_readout: Option<String>,
 }
 
 impl Interaction {
@@ -135,6 +143,12 @@ impl Interaction {
             let targets = editor.snap_targets(&HashSet::new(), true);
             let (anchor, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
             self.drag = Some(Drag::TimeSelect { anchor });
+            return;
+        }
+        let envelope = track_envelope::hit(&editor.project, layout, &editor.view, pos);
+        if let Some(hit) = envelope.filter(|_| editor.show_envelopes && !modifiers.shift) {
+            let grab_value = track_envelope::value_under(editor, layout, hit.track, hit.kind, pos.y).unwrap_or(0.0);
+            self.drag = Some(Drag::TrackEnvelope { hit, grab_value });
             return;
         }
         let hit = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes);
@@ -197,7 +211,7 @@ impl Interaction {
                 let level = envelope::y_to_level(area, pos.y, max_level);
                 let kind = editor.project.tracks[track_index].kind;
                 if event.envelope.is_empty() {
-                    self.level_readout = Some((level, kind));
+                    self.level_readout = Some(format_level(kind, level));
                     Edit::SetEventGain { ids: vec![id], gain: level }
                 } else {
                     Edit::OffsetEnvelope { id, delta: level - grab_level }
@@ -208,8 +222,32 @@ impl Interaction {
                 let Some(curve) = event.envelope.get(index).map(|point| point.curve) else { return };
                 let time = editor.quantize(pointer_time).clamp(event.start, event.end()) - event.start;
                 let value = envelope::y_to_level(area, pos.y, max_level);
-                self.level_readout = Some((value, editor.project.tracks[track_index].kind));
+                self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, value));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
+            }
+            Drag::TrackEnvelope { hit, grab_value } => {
+                let track_envelope::Hit { track, kind, part } = hit;
+                let Some(value) = track_envelope::value_under(editor, layout, track, kind, pos.y) else { return };
+                let envelope = editor.project.track(track).and_then(|track| track.envelope(kind));
+                let points = envelope.map_or(&[][..], |envelope| envelope.points());
+                match part {
+                    EnvelopeHit::Point(index) => {
+                        let Some(curve) = points.get(index).map(|point| point.curve) else { return };
+                        let time = editor.quantize(pointer_time).max(Time::ZERO);
+                        self.level_readout = Some(track_envelope::value_text(kind, value));
+                        let point = EnvelopePoint { time, value, curve };
+                        Edit::SetTrackEnvelopePoint { track, kind, index: Some(index), point }
+                    }
+                    EnvelopeHit::Line => {
+                        let delta = value - grab_value;
+                        if let [only] = points {
+                            let (low, high) = kind.range();
+                            let value = (only.value + delta).clamp(low, high);
+                            self.level_readout = Some(track_envelope::value_text(kind, value));
+                        }
+                        Edit::OffsetTrackEnvelope { track, kind, delta }
+                    }
+                }
             }
             Drag::Slip { ids, grab_time } => {
                 let rate = editor.project.settings.frame_rate;
@@ -461,6 +499,45 @@ mod tests {
     }
 
     #[test]
+    fn a_track_envelope_is_dragged_by_its_line_or_its_points() {
+        use vegars_core::EnvelopeKind;
+        let (mut editor, layout) = fixture();
+        let track = editor.project.tracks[2].id;
+        add(&mut editor, 2, 0.0, 60.0);
+        let kind = EnvelopeKind::Volume;
+        editor.apply(Edit::AddTrackEnvelope { track, kind });
+        let points = |project: &Project| project.track(track).unwrap().envelope(kind).unwrap().points().to_vec();
+        // The middle of the lane is the neutral volume.
+        let middle = layout.lane(&editor.view, 2).height() / 2.0;
+        let mut interaction = Interaction::default();
+
+        begin(&mut interaction, &mut editor, &layout, (20.0, 2, middle), NONE);
+        update(&mut interaction, &mut editor, &layout, (20.0, 2, 0.0), NONE);
+        assert_eq!(points(interaction.project(&editor))[0].value, 2.0);
+        assert_eq!(points(&editor.project)[0].value, 1.0);
+        interaction.cancel();
+
+        let edit = Edit::SetTrackEnvelopePoint {
+            track,
+            kind,
+            index: None,
+            point: EnvelopePoint { time: secs(20.0), value: 1.0, curve: Default::default() },
+        };
+        editor.apply(edit);
+        begin(&mut interaction, &mut editor, &layout, (20.0, 2, middle), NONE);
+        update(&mut interaction, &mut editor, &layout, (30.0, 2, 500.0), NONE);
+        interaction.finish(&mut editor);
+        let moved = points(&editor.project);
+        assert_eq!((moved.len(), moved[1].time, moved[1].value), (2, secs(30.0), 0.0));
+
+        // Hidden, it leaves the events alone.
+        editor.show_envelopes = false;
+        begin(&mut interaction, &mut editor, &layout, (0.5, 2, middle), NONE);
+        update(&mut interaction, &mut editor, &layout, (5.5, 2, middle), NONE);
+        assert_eq!(points(interaction.project(&editor)), moved);
+    }
+
+    #[test]
     fn a_moved_event_snaps_to_its_neighbour_and_can_overlap_into_a_crossfade() {
         let (mut editor, layout) = fixture();
         let first = add(&mut editor, 0, 0.0, 10.0);
@@ -661,7 +738,7 @@ mod tests {
         // Lane of 76 px: the plot area spans y = 19 (100 %) to y = 71 (0 %).
         begin(&mut interaction, &mut editor, &layout, (15.0, 0, 19.0), NONE);
         update(&mut interaction, &mut editor, &layout, (15.0, 0, 45.0), NONE);
-        assert_eq!(interaction.level_readout, Some((0.5, TrackKind::Video)));
+        assert_eq!(interaction.level_readout.as_deref(), Some("50 %"));
         interaction.finish(&mut editor);
 
         assert_eq!(editor.project.event(id).unwrap().gain, 0.5);

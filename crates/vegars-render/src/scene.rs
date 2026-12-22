@@ -321,4 +321,20 @@ mod tests {
         }
         assert_ne!(placeholder_rgb(10), placeholder_rgb(200));
     }
+
+    #[test]
+    fn the_opacity_envelope_of_a_track_applies_on_top_of_its_level() {
+        use vegars_core::{EnvelopeKind, EnvelopePoint};
+        let mut project = Project::new("opacity");
+        let track = project.add_track(TrackKind::Video, "V1");
+        let blue = EventContent::SolidColor { color: [0, 0, 255, 255] };
+        vegars_core::ops::insert_generated(&mut project, track, "bleu", Time::ZERO, Time::from_secs(10), blue).unwrap();
+        project.track_mut(track).unwrap().level = 0.5;
+        vegars_core::ops::add_track_envelope(&mut project, track, EnvelopeKind::Opacity).unwrap();
+        let point = EnvelopePoint { time: Time::from_secs(10), value: 0.0, curve: Default::default() };
+        let kind = EnvelopeKind::Opacity;
+        vegars_core::ops::set_track_envelope_point(&mut project, track, kind, None, point).unwrap();
+        assert_eq!(build_scene(&project, Time::ZERO).tracks[0].level, 0.5);
+        assert_eq!(build_scene(&project, Time::from_secs(5)).tracks[0].level, 0.25);
+    }
 }
