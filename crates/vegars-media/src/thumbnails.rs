@@ -131,6 +131,14 @@ impl ThumbnailCache {
         matches!(self.shared.lock().ready.get(&ThumbnailKey::new(path, time)), Some(None))
     }
 
+    /// Try the failed extractions again the next time they are asked for.
+    pub fn retry_failed(&self) {
+        let mut state = self.shared.lock();
+        let State { ready, recency, .. } = &mut *state;
+        ready.retain(|_, image| image.is_some());
+        recency.retain(|key| ready.contains_key(key));
+    }
+
     /// Number of requests waiting, including the one in progress.
     pub fn pending(&self) -> usize {
         let state = self.shared.lock();
@@ -273,10 +281,14 @@ mod tests {
         let sound = testutil::temp_path("thumb.wav");
         testutil::write_wav(&sound, 48_000, 2, &testutil::sine(48_000, 2, 0.1, 440.0));
         assert!(wait(&cache, &sound, Time::ZERO).is_none());
-        std::fs::remove_file(&sound).ok();
         // The failure is remembered: nothing is queued again.
         assert!(cache.get(&sound, Time::ZERO).is_none());
         assert_eq!(cache.pending(), 0);
+        // Until told that the files may have changed.
+        cache.retry_failed();
+        assert!(!cache.has_failed(&sound, Time::ZERO));
+        assert!(wait(&cache, &sound, Time::ZERO).is_none());
+        std::fs::remove_file(&sound).ok();
     }
 
     #[test]
