@@ -36,6 +36,9 @@ pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Decoders a single media can have.
 const LANES: usize = 4;
+/// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
+/// On a graphics card, each holds up to 300 MB of its memory for a 4K video.
+const OPEN_DECODERS: usize = 6;
 /// Files [`FramePool`] keeps open.
 const OPEN_READERS: usize = 8;
 
@@ -140,10 +143,20 @@ struct Shared {
 
 struct Worker {
     lane: Lane,
+    /// Last picture this media was asked for.
+    used: u64,
     request: Arc<(Mutex<Request>, Condvar)>,
     /// `Some` once the file is opened; `Err` if it has no readable video.
     info: Arc<Mutex<Option<Result<StreamInfo, ()>>>>,
     thread: Option<thread::JoinHandle<()>>,
+}
+
+impl Worker {
+    /// Ask the decoding thread to end.
+    fn stop(&self) {
+        lock(&self.request.0).shutdown = true;
+        self.request.1.notify_all();
+    }
 }
 
 pub struct FrameCache {
@@ -202,9 +215,34 @@ impl FrameCache {
     }
 
     /// Start asking for the frames of another picture. Those asked for until
-    /// the next call are needed together.
+    /// the next call are needed together. Decoders that have not been used for
+    /// a while are closed.
     pub fn next_picture(&self) {
-        self.picture.fetch_add(1, Ordering::Relaxed);
+        let picture = self.picture.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut workers = lock(&self.workers);
+        // Files that cannot be opened have no decoder: they only remember it.
+        let is_open = |worker: &Worker| !matches!(*lock(&worker.info), Some(Err(())));
+        let open = |workers: &HashMap<PathBuf, Vec<Worker>>| {
+            workers.values().flatten().filter(|worker| is_open(worker)).count()
+        };
+        while open(&workers) > OPEN_DECODERS {
+            let candidates = workers.iter().flat_map(|(path, all)| all.iter().map(move |worker| (path, worker)));
+            // Never one of the picture just drawn: it will be needed again.
+            let idle = candidates.filter(|(_, worker)| is_open(worker) && worker.used + 1 < picture);
+            let Some((path, used)) =
+                idle.map(|(path, worker)| (path.clone(), worker.used)).min_by_key(|(_, used)| *used)
+            else {
+                break;
+            };
+            let Some(all) = workers.get_mut(&path) else { break };
+            if let Some(index) = all.iter().position(|worker| worker.used == used && is_open(worker)) {
+                // It stops by itself: waiting for it would hold up the interface.
+                all.remove(index).stop();
+            }
+            if all.is_empty() {
+                workers.remove(&path);
+            }
+        }
     }
 
     /// Bytes of decoded frames currently held.
@@ -218,12 +256,13 @@ impl FrameCache {
     /// enough is ready: ask again when woken.
     pub fn frame(&self, path: &Path, source: Time, reverse: bool) -> Option<Arc<VideoFrame>> {
         let mut workers = lock(&self.workers);
+        let picture = self.picture.load(Ordering::Relaxed);
         let workers = workers.entry(path.to_owned()).or_insert_with(|| vec![self.spawn(path)]);
+        workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
         let target =
             if info.still { 0 } else { (source.as_secs_f64().max(0.0) * info.frame_rate + 1e-6).floor() as i64 };
         {
-            let picture = self.picture.load(Ordering::Relaxed);
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
                 workers.push(self.spawn(path));
@@ -231,6 +270,7 @@ impl FrameCache {
             });
             let worker = &mut workers[index];
             worker.lane = Lane { target, picture };
+            worker.used = picture;
             let (request, wake) = &*worker.request;
             let mut request = lock(request);
             if request.target != target || request.reverse != reverse || request.generation == 0 {
@@ -258,17 +298,15 @@ impl FrameCache {
             .spawn(move || decode_loop(&path, &shared, &worker_request, &worker_info))
             .ok();
         // Not used for any picture yet.
-        Worker { lane: Lane { target: 0, picture: u64::MAX }, request, info, thread }
+        let used = self.picture.load(Ordering::Relaxed);
+        Worker { lane: Lane { target: 0, picture: u64::MAX }, used, request, info, thread }
     }
 }
 
 impl Drop for FrameCache {
     fn drop(&mut self) {
         let mut workers = lock(&self.workers);
-        for worker in workers.values().flatten() {
-            lock(&worker.request.0).shutdown = true;
-            worker.request.1.notify_all();
-        }
+        workers.values().flatten().for_each(Worker::stop);
         for worker in workers.values_mut().flatten() {
             if let Some(thread) = worker.thread.take() {
                 let _ = thread.join();
@@ -581,6 +619,58 @@ mod tests {
         let path = Path::new("Z:/vegars/missing.mp4");
         assert!(pool.frame(path, Time::ZERO).is_none() && pool.frame(path, Time::ZERO).is_none());
         assert!(pool.failed.contains(path));
+    }
+
+    #[test]
+    fn decoders_left_unused_are_closed_and_open_again_on_demand() {
+        let Some(original) = testutil::make_color_video("many.mp4", "red") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let copies: Vec<PathBuf> = (0..OPEN_DECODERS + 4)
+            .map(|index| {
+                let copy = testutil::temp_path(&format!("many-{index}.mp4"));
+                std::fs::copy(&original, &copy).unwrap();
+                copy
+            })
+            .collect();
+        let missing = Path::new("Z:/vegars/missing.mp4");
+        let cache = FrameCache::default();
+        let show = |path: &Path| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            loop {
+                cache.next_picture();
+                if let Some(frame) = cache.frame(path, secs(0.1), false) {
+                    return frame.index;
+                }
+                assert!(Instant::now() < deadline, "no frame of {}", path.display());
+                thread::sleep(Duration::from_millis(1));
+            }
+        };
+        cache.frame(missing, Time::ZERO, false);
+        wait_until(|| cache.has_failed(missing));
+        for path in &copies {
+            show(path);
+        }
+        cache.next_picture();
+        let open = || lock(&cache.workers).len() - 1;
+        assert!(open() <= OPEN_DECODERS, "{} decoders", open());
+        assert!(lock(&cache.workers).contains_key(copies.last().unwrap()));
+        assert!(!lock(&cache.workers).contains_key(&copies[0]));
+        // What is known of the files that cannot be read is not lost.
+        assert!(cache.has_failed(missing));
+        // The first one comes back.
+        assert_eq!(show(&copies[0]), 2);
+
+        // All of them on screen at once: none is closed.
+        cache.next_picture();
+        copies.iter().for_each(|path| drop(cache.frame(path, secs(0.1), false)));
+        cache.next_picture();
+        assert_eq!(open(), copies.len());
+        drop(cache);
+        for path in copies.iter().chain([&original]) {
+            std::fs::remove_file(path).ok();
+        }
     }
 
     #[test]
