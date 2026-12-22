@@ -103,6 +103,12 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
         .filter(|id| editor.project.event(*id).is_some_and(|event| event.content == EventContent::Media))
         .collect();
     if !pictures.is_empty() {
+        let hint = "L'image sous le curseur reste affichée jusqu'à la fin de l'événement.\nLe son continue.";
+        let button = Button::new("Figer l'image au curseur").shortcut_text(editor.keymap.text(Action::FreezeFrame));
+        if ui.add(button).on_hover_text(hint).clicked() {
+            editor.freeze_frame(now);
+            ui.close();
+        }
         let mut animated =
             pictures.iter().all(|id| editor.project.event(*id).is_some_and(|event| !event.velocity.is_empty()));
         let hint = "Fait varier la vitesse de l'image, de -100 % à 300 % ; 0 % fige l'image.\n\

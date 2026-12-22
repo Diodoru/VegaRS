@@ -9,6 +9,33 @@ use crate::time::Time;
 use crate::track::TrackKind;
 use crate::velocity::{MAX_VELOCITY, MIN_VELOCITY};
 
+/// Freeze the picture shown at `at` until the end of each video event `at`
+/// falls inside. Nothing moves: the sound goes on, and so does what follows.
+pub fn freeze_frame(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
+    let under = |id: &EventId| project.event(*id).is_some_and(|event| event.contains(at));
+    let ids: Vec<EventId> = ids.iter().copied().filter(under).collect();
+    for_each_picture(project, &ids, |event| {
+        let local = at - event.start;
+        let speed = event.velocity_at(at);
+        event.velocity.retain(|point| point.time < local);
+        let point = |time, value| EnvelopePoint { time, value, curve: Default::default() };
+        if local == Time::ZERO {
+            event.velocity.push(point(local, 0.0));
+            return;
+        }
+        // The speed falls to zero in a tick, too short to change the picture.
+        // It is the tick after `at` or before it, so that rounding can only
+        // lead further in the frame being frozen, and never to the one before.
+        let tick = Time::from_ticks(1);
+        let stop = if event.is_backwards_at(at) { local } else { local + tick };
+        if event.velocity.is_empty() {
+            event.velocity.push(point(Time::ZERO, speed));
+        }
+        event.velocity.push(point(stop - tick, speed));
+        event.velocity.push(point(stop, 0.0));
+    })
+}
+
 /// Whether an event on a track of `kind` can have a velocity envelope.
 pub fn takes_velocity(kind: TrackKind, event: &Event) -> bool {
     kind == TrackKind::Video && event.content == EventContent::Media
@@ -149,6 +176,48 @@ mod tests {
         let event = project.event(id).unwrap();
         assert!(!event.is_backwards_at(secs(11.0)) && event.is_backwards_at(secs(17.0)));
         assert_eq!(event.velocity_at(secs(14.5)), 0.0);
+    }
+
+    #[test]
+    fn a_frozen_event_holds_the_picture_under_the_cursor() {
+        let exact = |project: &Project, id, time| project.event(id).unwrap().source_time_at(secs(time)).ticks();
+        for (reversed, animated) in [(false, false), (false, true), (true, false), (true, true)] {
+            // Before the event slows down, while it does, and as it goes backwards.
+            for at in [10.0, 11.0, 13.0, 17.0] {
+                let (mut project, id) = fixture(reversed);
+                if !animated {
+                    clear_velocity(&mut project, &[id]).unwrap();
+                }
+                let before = project.clone();
+                freeze_frame(&mut project, &[id], secs(at)).unwrap();
+                assert_eq!(span(&project, id), (10.0, 20.0));
+                for time in instants(10.0, at) {
+                    let moved = exact(&project, id, time) - exact(&before, id, time);
+                    assert!(moved.abs() <= 2, "at {time}: {moved}");
+                }
+                for time in instants(at, 20.0) {
+                    // Never the frame before, even by a hair.
+                    let moved = exact(&project, id, time) - exact(&before, id, at);
+                    assert!((0..=2).contains(&moved), "reversed {reversed}, frozen at {at}, at {time}: {moved}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_pictures_under_the_cursor_are_frozen() {
+        let (mut project, id) = fixture(false);
+        clear_velocity(&mut project, &[id]).unwrap();
+        let sounds = project.add_track(TrackKind::Audio, "Audio 1");
+        let sound = add(&mut project, sounds, 10.0, 10.0);
+        let before = project.clone();
+        for at in [9.0, 20.0] {
+            assert!(matches!(freeze_frame(&mut project, &[id, sound], secs(at)), Err(EditError::NothingToDo(_))));
+        }
+        assert_eq!(project, before);
+        freeze_frame(&mut project, &[id, sound], secs(12.0)).unwrap();
+        assert!(project.event(sound).unwrap().velocity.is_empty());
+        assert_eq!(project.event(id).unwrap().velocity.len(), 3);
     }
 
     #[test]
