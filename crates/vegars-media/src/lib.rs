@@ -1,12 +1,14 @@
 //! `vegars-media`: everything that touches real media.
 //!
 //! - [`probe`]: duration and stream properties of a file (FFmpeg);
-//! - [`decode`] and [`pcm`]: audio decoded to memory for random access;
+//! - [`decode`] and [`pcm`]: audio decoded for random access, on disk and
+//!   through the bounded memory of [`chunks`];
 //! - [`peaks`]: multi-resolution waveform peaks;
 //! - [`library`]: background import of media files;
 //! - [`mixer`] and [`engine`]: real-time audio mix and output (cpal), whose
 //!   sample counter is the master clock of playback.
 
+pub mod chunks;
 pub mod color;
 pub mod decode;
 pub mod encode;
@@ -14,8 +16,10 @@ pub mod encoders;
 pub mod engine;
 pub mod error;
 pub mod frames;
+pub(crate) mod gate;
 pub mod hwaccel;
 pub mod library;
+pub mod media_cache;
 pub mod mixer;
 pub mod pcm;
 pub mod peaks;
@@ -34,6 +38,7 @@ pub use engine::AudioEngine;
 pub use error::MediaError;
 pub use frames::{FrameCache, FramePool};
 pub use library::{AudioAsset, LibraryEvent, MediaAsset, MediaLibrary};
+pub use media_cache::MediaCache;
 pub use pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 pub use peaks::Peaks;
 pub use probe::{probe, MediaInfo};

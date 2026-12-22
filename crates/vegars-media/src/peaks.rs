@@ -69,6 +69,34 @@ impl Peaks {
         self.flush_partial();
     }
 
+    /// The peaks of a finished sound as bytes, to be saved.
+    pub(crate) fn to_bytes(&self) -> Vec<u8> {
+        let mut bytes = self.frames.to_le_bytes().to_vec();
+        for level in &self.levels {
+            bytes.extend((level.len() as u64).to_le_bytes());
+            bytes.extend(level.iter().flatten().flat_map(|value| value.to_le_bytes()));
+        }
+        bytes
+    }
+
+    /// Read back what [`to_bytes`](Self::to_bytes) made; `None` if it is damaged.
+    pub(crate) fn from_bytes(mut bytes: &[u8]) -> Option<Self> {
+        let number = |bytes: &mut &[u8]| {
+            let (value, rest) = bytes.split_first_chunk::<8>()?;
+            *bytes = rest;
+            Some(u64::from_le_bytes(*value))
+        };
+        let mut peaks = Self { frames: number(&mut bytes)?, ..Self::default() };
+        for level in &mut peaks.levels {
+            let length = usize::try_from(number(&mut bytes)?).ok()?.checked_mul(4)?;
+            let (values, rest) = bytes.split_at_checked(length)?;
+            bytes = rest;
+            let value = |pair: [u8; 2]| i16::from_le_bytes(pair);
+            *level = values.as_chunks::<4>().0.iter().map(|[a, b, c, d]| [value([*a, *b]), value([*c, *d])]).collect();
+        }
+        bytes.is_empty().then_some(peaks)
+    }
+
     fn flush_partial(&mut self) {
         let Some(peak) = self.partial.take() else { return };
         self.partial_frames = 0;
@@ -168,6 +196,17 @@ mod tests {
         for (from, to) in [(0.0, 70_000.0), (5.0, 300.0), (10_000.0, 30_000.0), (69_000.0, 70_000.0)] {
             assert_eq!(incremental.range(from, to), whole.range(from, to), "{from}..{to}");
         }
+    }
+
+    #[test]
+    fn saved_peaks_are_read_back_unless_damaged() {
+        let peaks = Peaks::from_samples(&signal(100_000, |n| (n % 9_000) as i16 - 4_000));
+        let bytes = peaks.to_bytes();
+        let read = Peaks::from_bytes(&bytes).unwrap();
+        assert_eq!((read.frames(), &read.levels), (peaks.frames(), &peaks.levels));
+        assert!(Peaks::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+        assert!(Peaks::from_bytes(&[bytes.as_slice(), &[0]].concat()).is_none());
+        assert!(Peaks::from_bytes(&[0xFF; 64]).is_none());
     }
 
     #[test]
