@@ -6,11 +6,13 @@
 //!   colour grading, blur, pan/crop, crossfades, track opacity, adjustment
 //!   events;
 //! - [`readback`]: finished pictures brought back for the video encoder;
+//! - [`lut`]: colour tables;
 //! - [`text`]: titles rasterised into pictures.
 
 pub mod compositor;
 pub mod export;
 pub mod fonts;
+pub mod lut;
 pub mod readback;
 pub mod scene;
 pub mod text;
@@ -18,6 +20,7 @@ pub mod text;
 pub use compositor::{headless_device, Compositor, FrameSource, OUTPUT_FORMAT};
 pub use export::{ExportJob, ExportRequest, Outcome, Preset, PRESETS};
 pub use fonts::{system_fonts, FontEntry};
+pub use lut::Cube;
 pub use readback::Nv12Readback;
 pub use scene::{build_scene, content_seed, placeholder_rgb, Scene};
 pub use wgpu;

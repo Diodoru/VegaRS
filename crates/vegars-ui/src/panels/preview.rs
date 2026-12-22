@@ -11,6 +11,7 @@ use vegars_media::ProxyLibrary;
 
 use crate::editor::Editor;
 use crate::icons::{self, icon_button, icon_toggle, Icon};
+use crate::panels::overlay;
 use crate::preview_gpu::PreviewRenderer;
 use crate::shortcuts::Action;
 use crate::theme;
@@ -28,7 +29,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
     );
     let monitor_area = Rect::from_min_max(available.min, pos2(available.right(), controls.top()));
 
-    paint_monitor(ui, editor, editor.active_proxies(), monitor_area, now, renderer);
+    let mut renderer = renderer;
+    let frame = paint_monitor(ui, editor, editor.active_proxies(), monitor_area, now, renderer.as_deref_mut());
+    if let Some(frame) = frame {
+        overlay::show(ui, editor, frame, now, renderer.as_deref());
+    }
     ui.scope_builder(
         UiBuilder::new().max_rect(controls.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(Align::Center)),
         |ui| transport_controls(ui, editor, now),
@@ -36,7 +41,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
 }
 
 /// The picture of the project of `editor` at its playhead. Videos are read
-/// from their proxy when `proxies` has it.
+/// from their proxy when `proxies` has it. Returns where the picture is.
 pub fn paint_monitor(
     ui: &Ui,
     editor: &Editor,
@@ -44,13 +49,13 @@ pub fn paint_monitor(
     area: Rect,
     now: Instant,
     renderer: Option<&mut PreviewRenderer>,
-) {
+) -> Option<Rect> {
     let painter = ui.painter().with_clip_rect(area);
     painter.rect_filled(area, 0.0, theme::TIMELINE_BG);
     let settings = editor.project.settings;
     let padded = area.shrink(8.0);
     if !padded.is_positive() {
-        return;
+        return None;
     }
     let frame = fit_rect(padded, settings.width as f32 / settings.height.max(1) as f32);
     painter.rect_filled(frame, 0.0, Color32::BLACK);
@@ -89,6 +94,7 @@ pub fn paint_monitor(
         FontId::proportional(10.0),
         theme::TEXT_DIM,
     );
+    Some(frame)
 }
 
 fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {

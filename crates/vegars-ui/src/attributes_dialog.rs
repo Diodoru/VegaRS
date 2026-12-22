@@ -76,7 +76,7 @@ impl AttributesDialog {
 
         let available = available(editor);
         for (chosen, enabled, text) in [
-            (&mut self.chosen.fx, available.fx, "Effets de l'événement (étalonnage, flou)"),
+            (&mut self.chosen.fx, available.fx, "Effets de l'événement (couleurs, LUT, fond vert, masque, flou)"),
             (&mut self.chosen.pan_crop, available.pan_crop, "Recadrage (Pan/Crop) et ses points clés"),
             (&mut self.chosen.level, available.level, "Niveau et enveloppe"),
             (&mut self.chosen.speed, available.speed, "Vitesse, vélocité et hauteur (Pitch)"),

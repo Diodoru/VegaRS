@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventContent};
 use crate::ids::{EventId, GroupId, MediaId, TrackId};
+use crate::lut::Lut;
 use crate::media::MediaSource;
 use crate::ops::ripple;
 use crate::project::Project;
@@ -34,6 +35,8 @@ pub struct Clipboard {
     tracks: Vec<CopiedTrack>,
     /// The media the events use.
     media: Vec<Arc<MediaSource>>,
+    /// The LUTs of the project they come from.
+    luts: Vec<Lut>,
     start: Time,
     end: Time,
     /// The event whose attributes [`paste_attributes`] copies, for each kind
@@ -76,7 +79,7 @@ impl Clipboard {
                 .map(|(_, e)| e.clone())
         };
         let (video_model, audio_model) = (model(TrackKind::Video), model(TrackKind::Audio));
-        Ok(Self { tracks, media, start, end, video_model, audio_model })
+        Ok(Self { tracks, media, luts: project.luts.clone(), start, end, video_model, audio_model })
     }
 
     /// Number of copied events.
@@ -147,6 +150,7 @@ pub fn paste_events(
             event.id = EventId(project.alloc_id());
             event.start = at + (original.start - clipboard.start);
             event.media = original.media.map(|id| media.get(&id).copied().unwrap_or(id));
+            adopt_luts(project, clipboard, &mut event);
             event.group =
                 original.group.map(|group| *groups.entry(group).or_insert_with(|| GroupId(project.alloc_id())));
             pasted.push(event.id);
@@ -207,6 +211,17 @@ fn adopt_media(project: &mut Project, copied: &Arc<MediaSource>) -> MediaId {
     id
 }
 
+/// Have the effects of an event of the clipboard refer to the LUTs of `project`,
+/// which may be another project than theirs.
+fn adopt_luts(project: &mut Project, clipboard: &Clipboard, event: &mut Event) {
+    let effects = std::iter::once(&mut event.fx).chain(event.fx_keys.iter_mut().map(|key| &mut key.fx));
+    for lut in effects.filter_map(|fx| fx.lut.as_mut()) {
+        if let Some(copied) = clipboard.luts.iter().find(|copied| copied.id == lut.id) {
+            lut.id = project.add_lut(copied.path.clone());
+        }
+    }
+}
+
 /// Which attributes [`paste_attributes`] applies.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttributeSet {
@@ -246,8 +261,12 @@ pub fn paste_attributes(
     for id in ids {
         let Some((track, event)) = project.find_event(*id) else { continue };
         let Some(model) = clipboard.model(track.kind) else { continue };
-        let updated = with_attributes(event, model, track.kind, attributes);
-        if updated != *event {
+        let (before, kind) = (event.clone(), track.kind);
+        let mut updated = with_attributes(&before, model, kind, attributes);
+        if attributes.fx {
+            adopt_luts(project, clipboard, &mut updated);
+        }
+        if updated != before {
             *project.event_mut(*id)? = updated;
             changed = true;
         }
@@ -338,6 +357,27 @@ mod tests {
         let key = Transform2D { scale: [2.0, 1.0], ..Default::default() };
         event.transform_keys =
             vec![TransformKey { time: secs(4.0), transform: key, interpolation: Default::default() }];
+    }
+
+    #[test]
+    fn luts_follow_the_events_to_another_project() {
+        let (mut project, track) = project_with_track();
+        let id = add(&mut project, track, 0.0, 5.0);
+        project.add_lut("autre.cube".into());
+        let lut = project.add_lut("film.cube".into());
+        assert_eq!(project.add_lut("film.cube".into()), lut);
+        project.event_mut(id).unwrap().fx.lut = Some(crate::LutUse { id: lut, amount: 0.5 });
+        let clipboard = Clipboard::copy(&project, &[id]).unwrap();
+
+        let (mut other, track) = project_with_track();
+        let target = add(&mut other, track, 20.0, 5.0);
+        let pasted = paste_events(&mut other, &clipboard, secs(0.0), None).unwrap()[0];
+        paste_attributes(&mut other, &[target], &clipboard, AttributeSet::default()).unwrap();
+        assert_eq!(other.luts.len(), 1);
+        for id in [pasted, target] {
+            let used = other.event(id).unwrap().fx.lut.unwrap();
+            assert_eq!((other.lut(used.id).unwrap().path.to_str(), used.amount), (Some("film.cube"), 0.5));
+        }
     }
 
     #[test]

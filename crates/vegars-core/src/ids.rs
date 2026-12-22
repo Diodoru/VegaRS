@@ -40,6 +40,10 @@ define_id!(
     MediaId
 );
 define_id!(
+    /// A colour table (LUT) used by the project.
+    LutId
+);
+define_id!(
     /// A timeline marker.
     MarkerId
 );

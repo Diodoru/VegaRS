@@ -3671,6 +3671,7 @@ dependencies = [
  "ab_glyph",
  "epaint_default_fonts",
  "pollster",
+ "tracing",
  "vegars-core",
  "vegars-media",
  "wgpu",

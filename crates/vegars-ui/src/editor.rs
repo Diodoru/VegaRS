@@ -92,6 +92,8 @@ pub struct Editor {
     pub trim_request: Option<TrimRequest>,
     /// Set when the Event FX / Pan-Crop tab should be brought to the front.
     pub focus_fx: bool,
+    /// The event whose key colour is being picked on the preview.
+    pub picking_color: Option<EventId>,
     /// Show the level envelopes on the events (`V`).
     pub show_envelopes: bool,
     /// The keyboard shortcuts in use.
@@ -146,6 +148,7 @@ impl Editor {
             loop_playback: false,
             trim_request: None,
             focus_fx: false,
+            picking_color: None,
             show_envelopes: true,
             keymap: Keymap::default(),
             choosing_shortcut: false,
