@@ -25,27 +25,35 @@ mod loudness;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Preset {
     pub name: &'static str,
-    /// Frame size; `None` keeps the size of the project.
-    pub size: Option<(u32, u32)>,
+    /// Longest and shortest sides the frame has to fit in, in pixels; `None`
+    /// keeps the size of the project. The shape is always that of the project:
+    /// another one would frame every picture differently from the preview.
+    pub fits: Option<(u32, u32)>,
     /// Frame rate; `None` keeps the frame rate of the project.
     pub frame_rate: Option<FrameRate>,
 }
 
 pub const PRESETS: [Preset; 5] = [
-    Preset { name: "1080p 60 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_60) },
-    Preset { name: "1080p 30 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_30) },
-    Preset { name: "1080p 25 i/s", size: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_25) },
-    Preset { name: "720p", size: Some((1280, 720)), frame_rate: None },
-    Preset { name: "Source (réglages du projet)", size: None, frame_rate: None },
+    Preset { name: "1080p 60 i/s", fits: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_60) },
+    Preset { name: "1080p 30 i/s", fits: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_30) },
+    Preset { name: "1080p 25 i/s", fits: Some((1920, 1080)), frame_rate: Some(FrameRate::FPS_25) },
+    Preset { name: "720p", fits: Some((1280, 720)), frame_rate: None },
+    Preset { name: "Source (réglages du projet)", fits: None, frame_rate: None },
 ];
 
 impl Preset {
     /// Encoder settings of this preset for `project`, with the encoder that
-    /// works everywhere. The video bit rate follows the amount of pixels per second (about 0.1 bit per pixel).
+    /// works everywhere. The video bit rate follows the amount of pixels per
+    /// second (about 0.1 bit per pixel).
     pub fn settings(&self, project: &Project) -> ExportSettings {
-        let (width, height) = self.size.unwrap_or((project.settings.width, project.settings.height));
+        let (width, height) = (project.settings.width, project.settings.height);
+        let scale = self.fits.map_or(1.0, |(long, short)| {
+            let ratio = |wanted: u32, side: u32| f64::from(wanted) / f64::from(side.max(1));
+            ratio(long, width.max(height)).min(ratio(short, width.min(height)))
+        });
         // Encoders need even dimensions.
-        let (width, height) = ((width.max(2) / 2) * 2, (height.max(2) / 2) * 2);
+        let even = |side: u32| ((f64::from(side) * scale / 2.0 + 1e-6) as u32).max(1) * 2;
+        let (width, height) = (even(width), even(height));
         let frame_rate = self.frame_rate.unwrap_or(project.settings.frame_rate);
         let pixels_per_second = f64::from(width) * f64::from(height) * frame_rate.as_f64();
         let video_bitrate = (pixels_per_second * 0.1).clamp(1_000_000.0, 40_000_000.0) as usize;
@@ -361,6 +369,7 @@ mod tests {
         assert_eq!(source.audio_rate, 48_000);
         project.settings.sample_rate = 44_100;
         assert!(PRESETS.iter().all(|preset| preset.settings(&project).audio_rate == 44_100));
+        (project.settings.width, project.settings.height) = (3840, 2160);
         let full_hd = PRESETS[0].settings(&project);
         assert_eq!((full_hd.width, full_hd.height, full_hd.frame_rate), (1920, 1080, FrameRate::FPS_60));
         let bitrate = |preset: &Preset| match preset.settings(&project).rate {
@@ -373,6 +382,25 @@ mod tests {
             let settings = preset.settings(&project);
             assert!(settings.width % 2 == 0 && settings.height % 2 == 0);
             assert!((1_000_000..=40_000_000).contains(&bitrate(&preset)));
+        }
+    }
+
+    #[test]
+    fn presets_keep_the_shape_of_the_project() {
+        let mut project = Project::new("shapes");
+        for ((width, height), full_hd, hd) in [
+            ((1920, 1080), (1920, 1080), (1280, 720)),
+            ((1080, 1920), (1080, 1920), (720, 1280)),
+            ((2160, 2160), (1080, 1080), (720, 720)),
+            ((1440, 1080), (1440, 1080), (960, 720)),
+            ((3840, 1600), (1920, 800), (1280, 532)),
+        ] {
+            (project.settings.width, project.settings.height) = (width, height);
+            let size = |preset: usize| {
+                let settings = PRESETS[preset].settings(&project);
+                (settings.width, settings.height)
+            };
+            assert_eq!((size(0), size(3), size(4)), (full_hd, hd, (width, height)));
         }
     }
 
