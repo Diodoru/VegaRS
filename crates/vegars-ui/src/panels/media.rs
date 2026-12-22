@@ -142,8 +142,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                 }
                 Some(_) => String::new(),
             };
+            let proxy = editor.proxy_hint(&media.path).map(|hint| format!("\n{hint}")).unwrap_or_default();
             let hint = format!(
-                "{}\n{}{state}\nDouble-clic : insérer au curseur",
+                "{}\n{}{state}{proxy}\nDouble-clic : insérer au curseur",
                 media.path.display(),
                 describe(media, &editor.project)
             );
