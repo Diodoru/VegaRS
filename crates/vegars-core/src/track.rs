@@ -6,6 +6,7 @@ use crate::envelope::{Envelope, EnvelopeKind};
 use crate::event::Event;
 use crate::ids::{EventId, TrackId};
 use crate::time::Time;
+use crate::transition::BlendMode;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TrackKind {
@@ -44,6 +45,9 @@ pub struct Track {
     pub level: f32,
     /// Stereo pan for audio tracks (-1.0 = left, 1.0 = right).
     pub pan: f32,
+    /// How a video track is laid over those below.
+    #[serde(default)]
+    pub blend: BlendMode,
     /// Events sorted by start time. Use [`Track::insert_event`] and
     /// [`Track::sort_events`] to preserve the ordering.
     pub events: Vec<Event>,
@@ -72,6 +76,7 @@ impl Track {
             solo: false,
             level: 1.0,
             pan: 0.0,
+            blend: BlendMode::Normal,
             events: Vec::new(),
             envelopes: Vec::new(),
             height: DEFAULT_TRACK_HEIGHT,

@@ -10,6 +10,7 @@ use crate::event::Event;
 use crate::ids::EventId;
 use crate::time::Time;
 use crate::track::Track;
+use crate::transition::Transition;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OverlapKind {
@@ -86,13 +87,20 @@ pub fn compute_overlaps(events: &[Event]) -> Vec<Overlap> {
 /// the track. The result still has to be multiplied by the event and track
 /// levels.
 pub fn event_gain_at(track: &Track, id: EventId, time: Time) -> Option<f32> {
+    gain_at(track, id, time, None)
+}
+
+/// Like [`event_gain_at`], leaving out the crossfade towards `incoming`: a
+/// transition takes care of that one.
+fn gain_at(track: &Track, id: EventId, time: Time, incoming: Option<EventId>) -> Option<f32> {
     let event = track.event(id)?;
     let mut gain = event.fade_gain_at(time);
     if gain == 0.0 {
         return Some(0.0);
     }
     for overlap in compute_overlaps(&track.events) {
-        if !overlap.contains(time) {
+        let replaced = overlap.kind == OverlapKind::Crossfade && Some(overlap.incoming) == incoming;
+        if !overlap.contains(time) || replaced {
             continue;
         }
         let progress = overlap.progress(time);
@@ -110,7 +118,39 @@ pub fn event_gain_at(track: &Track, id: EventId, time: Time) -> Option<f32> {
     Some(gain)
 }
 
+/// Two events in the middle of a transition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ActiveTransition {
+    pub transition: Transition,
+    pub outgoing: EventId,
+    pub incoming: EventId,
+    /// From 0, only the outgoing event, to 1, only the incoming one. It
+    /// follows the fade-in curve of the incoming event.
+    pub progress: f32,
+    /// Gains of both events, without the crossfade between them.
+    pub gains: [f32; 2],
+}
+
 impl Track {
+    /// The transition at work at `time`, if any. With three events on top of
+    /// each other, the last one to start decides.
+    pub fn transition_at(&self, time: Time) -> Option<ActiveTransition> {
+        let crossfades = compute_overlaps(&self.events)
+            .into_iter()
+            .filter(|overlap| overlap.kind == OverlapKind::Crossfade && overlap.contains(time));
+        crossfades.rev().find_map(|overlap| {
+            let incoming = self.event(overlap.incoming)?;
+            let gain = |id| gain_at(self, id, time, Some(overlap.incoming)).unwrap_or(0.0);
+            Some(ActiveTransition {
+                transition: incoming.transition?,
+                outgoing: overlap.outgoing,
+                incoming: overlap.incoming,
+                progress: incoming.fade_in.curve.eval(overlap.progress(time)),
+                gains: [gain(overlap.outgoing), gain(overlap.incoming)],
+            })
+        })
+    }
+
     /// Automatic crossfades and punch-ins between the events of the track.
     pub fn overlaps(&self) -> Vec<Overlap> {
         compute_overlaps(&self.events)
