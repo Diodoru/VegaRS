@@ -13,6 +13,7 @@ use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time, TrackKind}
 use super::envelope;
 use super::hit::{hit_test_with, Hit, Zone};
 use super::layout::Layout;
+use super::markers::{self, MarkHit, Part};
 use crate::editor::Editor;
 use crate::snap;
 
@@ -64,6 +65,14 @@ enum Drag {
         track_index: usize,
         index: usize,
     },
+    /// Dragging a marker, a region or one of its edges.
+    Mark {
+        hit: MarkHit,
+        start: Time,
+        end: Time,
+        /// Time between what was grabbed and the grab point.
+        grab_offset: Time,
+    },
 }
 
 #[derive(Default)]
@@ -94,6 +103,14 @@ impl Interaction {
         matches!(self.drag, Some(Drag::Slip { .. }))
     }
 
+    /// The part of a marker or region being dragged.
+    pub fn dragged_mark(&self) -> Option<Part> {
+        match self.drag {
+            Some(Drag::Mark { hit, .. }) => Some(hit.part),
+            _ => None,
+        }
+    }
+
     /// The project to paint: the drag preview if there is one.
     pub fn project<'a>(&'a self, editor: &'a Editor) -> &'a Project {
         self.preview.as_ref().unwrap_or(&editor.project)
@@ -101,11 +118,19 @@ impl Interaction {
 
     /// Start a drag at `pos`.
     ///
-    /// - in the ruler or the marker bar: time selection;
+    /// - on a marker or a region of the marker bar: move it, or resize the region by its edges;
+    /// - elsewhere in the marker bar and in the ruler: time selection;
     /// - on an empty spot of the lanes, or anywhere with `Shift`: selection rectangle;
     /// - on an event: move, trim, fade or level, depending on the zone.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
+        if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
+            let Some((start, end)) = hit.mark.span(&editor.project) else { return };
+            let grabbed = if hit.part == Part::End { end } else { start };
+            let grab_offset = layout.x_to_time(&editor.view, pos.x) - grabbed;
+            self.drag = Some(Drag::Mark { hit, start, end, grab_offset });
+            return;
+        }
         if !layout.tracks.contains(pos) {
             let targets = editor.snap_targets(&HashSet::new(), true);
             let (anchor, _) = editor.snap_time(layout.x_to_time(&editor.view, pos.x), &targets);
@@ -216,13 +241,7 @@ impl Interaction {
             Drag::Move { ids, moving, origin_start, origin_track, length, grab_offset } => {
                 let desired = (pointer_time - grab_offset).max(Time::ZERO);
                 let targets = editor.snap_targets(&moving, true);
-                let start = match snap::snap_span(desired, length, &targets, editor.snap_threshold()) {
-                    Some((start, target)) => {
-                        self.snap_line = Some(target);
-                        start
-                    }
-                    None => editor.quantize(desired),
-                };
+                let start = self.snap_start(editor, desired, length, &targets);
                 let track_delta =
                     layout.track_at(&editor.view, pos.y).map_or(0, |index| index as i32 - origin_track as i32);
                 let moved =
@@ -234,6 +253,34 @@ impl Interaction {
                 } else {
                     edit
                 }
+            }
+            Drag::Mark { hit, start, end, grab_offset } => {
+                let desired = (pointer_time - grab_offset).max(Time::ZERO);
+                let targets = editor.snap_targets_for_mark(hit.mark);
+                let moved = match hit.part {
+                    Part::Body => {
+                        let new_start = self.snap_start(editor, desired, end - start, &targets);
+                        (new_start, new_start + (end - start))
+                    }
+                    Part::Start | Part::End => {
+                        // An edge stops one frame before the other one.
+                        let frame = editor.project.settings.frame_rate.frame_duration();
+                        let (time, snapped) = editor.snap_time(desired, &targets);
+                        let (new_start, new_end) = match hit.part {
+                            Part::End => (start, time.max(start + frame)),
+                            _ => (time.min(end - frame), end),
+                        };
+                        self.snap_line = snapped.filter(|_| time == new_start || time == new_end);
+                        (new_start, new_end)
+                    }
+                };
+                if moved == (start, end) {
+                    // Back where it was: nothing to undo.
+                    self.pending = None;
+                    self.preview = None;
+                    return;
+                }
+                hit.place_at(moved.0, moved.1)
             }
             Drag::Edge { id, left } => {
                 let targets = editor.snap_targets(&HashSet::from([id]), true);
@@ -268,6 +315,18 @@ impl Interaction {
             // Not applicable right now (for instance a stretch beyond 4x):
             // keep showing the last valid state.
             self.snap_line = None;
+        }
+    }
+
+    /// Where something of `length` dragged to `desired` starts: whichever of
+    /// its ends is the closest to a target sticks to it.
+    fn snap_start(&mut self, editor: &Editor, desired: Time, length: Time, targets: &[Time]) -> Time {
+        match snap::snap_span(desired, length, targets, editor.snap_threshold()) {
+            Some((start, target)) => {
+                self.snap_line = Some(target);
+                start
+            }
+            None => editor.quantize(desired),
         }
     }
 
@@ -503,6 +562,76 @@ mod tests {
 
         assert_eq!(span(&editor.project, id), (10.0, 15.0));
         assert_eq!(editor.project.event(id).unwrap().rate, 2.0);
+    }
+
+    /// Drag from one time to another along the marker bar.
+    fn drag_mark(editor: &mut Editor, layout: &Layout, from: f64, to: f64) -> Option<Time> {
+        let at = |editor: &Editor, seconds: f64| {
+            pos2(layout.time_to_x(&editor.view, secs(seconds)), layout.marker_bar.center().y)
+        };
+        let mut interaction = Interaction::default();
+        interaction.begin(editor, layout, at(editor, from), NONE);
+        assert!(interaction.dragged_mark().is_some());
+        interaction.update(editor, layout, at(editor, to), NONE);
+        let snapped = interaction.snap_line;
+        interaction.finish(editor);
+        snapped
+    }
+
+    #[test]
+    fn markers_are_dragged_with_snapping_in_one_undo_step() {
+        let (mut editor, layout) = fixture();
+        add(&mut editor, 0, 20.0, 10.0);
+        let id = vegars_core::ops::add_marker(&mut editor.project, secs(10.0), "").unwrap();
+        let time = |editor: &Editor| editor.project.markers.iter().find(|m| m.id == id).unwrap().time;
+
+        // Grabbed half a second after its time, and dropped near the event.
+        assert_eq!(drag_mark(&mut editor, &layout, 10.5, 20.9), Some(secs(20.0)));
+        assert_eq!(time(&editor), secs(20.0));
+        assert_eq!(editor.undo_label().as_deref(), Some("Déplacer le marqueur"));
+        editor.undo();
+        assert_eq!((time(&editor), editor.undo_label()), (secs(10.0), None));
+
+        // Without snapping: on the frame grid.
+        editor.snapping = false;
+        assert_eq!(drag_mark(&mut editor, &layout, 10.5, 20.9), None);
+        assert_eq!(time(&editor), secs(20.4));
+        // Dropped where it was: no undo step. Dragged too far left: stops at zero.
+        editor.undo();
+        drag_mark(&mut editor, &layout, 10.5, 10.5);
+        assert_eq!(editor.undo_label(), None);
+        drag_mark(&mut editor, &layout, 10.5, 0.0);
+        assert_eq!(time(&editor), Time::ZERO);
+    }
+
+    #[test]
+    fn regions_are_dragged_whole_or_by_an_edge() {
+        let (mut editor, layout) = fixture();
+        add(&mut editor, 0, 40.0, 10.0);
+        let id = vegars_core::ops::add_region(&mut editor.project, secs(10.0), secs(20.0), "").unwrap();
+        let bounds = |editor: &Editor| {
+            let region = editor.project.regions.iter().find(|r| r.id == id).unwrap();
+            (region.start.as_secs_f64(), region.end.as_secs_f64())
+        };
+
+        // Its end sticks to the start of the event.
+        assert_eq!(drag_mark(&mut editor, &layout, 15.0, 34.7), Some(secs(40.0)));
+        assert_eq!(bounds(&editor), (30.0, 40.0));
+        assert_eq!(editor.undo_label().as_deref(), Some("Déplacer la région"));
+
+        assert_eq!(drag_mark(&mut editor, &layout, 39.8, 49.5), Some(secs(50.0)));
+        assert_eq!(bounds(&editor), (30.0, 50.0));
+        assert_eq!(editor.undo_label().as_deref(), Some("Redimensionner la région"));
+        editor.snapping = false;
+        drag_mark(&mut editor, &layout, 30.0, 35.0);
+        assert_eq!(bounds(&editor), (35.0, 50.0));
+        // An edge never crosses the other one.
+        drag_mark(&mut editor, &layout, 35.0, 60.0);
+        assert_eq!(bounds(&editor), (49.96, 50.0));
+        for _ in 0..4 {
+            editor.undo();
+        }
+        assert_eq!((bounds(&editor), editor.undo_label()), ((10.0, 20.0), None));
     }
 
     #[test]
