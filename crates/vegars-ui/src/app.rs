@@ -1,11 +1,13 @@
 //! The application: menu bar, toolbar, docked workspace and status bar.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
 use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
+use vegars_media::{media_cache, MediaCache, MediaLibrary};
 
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio::AudioClock;
@@ -58,6 +60,10 @@ impl VegarsApp {
     pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
         theme::apply(&creation.egui_ctx);
         let mut editor = Editor::default();
+        if let Some(dir) = config::cache_dir() {
+            let cache = MediaCache::new(dir, media_cache::DEFAULT_BUDGET);
+            editor.library = Arc::new(MediaLibrary::with_cache(cache));
+        }
         // The audio engine is the master clock. Without an output device,
         // playback falls back to a silent monotonic clock.
         match AudioClock::new() {
