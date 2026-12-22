@@ -2,7 +2,7 @@
 //!
 //! Three parties share the work:
 //!
-//! - the **mixer thread** turns the project into samples ([`mix_block_with`]) and
+//! - the **mixer thread** turns the project into samples ([`Mixer`]) and
 //!   pushes them into a lock-free ring buffer. It may lock, allocate and
 //!   read project data freely;
 //! - the **audio callback** ([`Output::fill`]) only pops samples from the
@@ -28,7 +28,7 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use vegars_core::{AudioSource, Project, Time};
 
 use crate::error::MediaError;
-use crate::mixer::{mix_block_with, Sources, StretchCache};
+use crate::mixer::{Mixer, Sources, StretchCache};
 use crate::pcm::PcmStore;
 
 /// Frames mixed at a time: the granularity of level changes and of seeks.
@@ -126,6 +126,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
     let mut stores: HashMap<AudioSource, Arc<PcmStore>> = HashMap::new();
     let mut sources = Sources::new();
     let mut stretched = StretchCache::default();
+    let mut mixer = Mixer::new(rate);
     // Timeline position (seconds) of the next block, and seconds per output frame.
     let mut playing: Option<(f64, f64)> = None;
     let mut block = vec![0.0_f32; BLOCK_FRAMES * 2];
@@ -185,7 +186,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             }
         }
         stretched.prepare(project, &sources, false);
-        mix_block_with(project, &sources, Some(&stretched), *position, *step, &mut block);
+        mixer.mix(project, &sources, Some(&stretched), *position, *step, &mut block);
         if let Ok(mut chunk) = producer.write_chunk(block.len()) {
             let (first, second) = chunk.as_mut_slices();
             let split = first.len();

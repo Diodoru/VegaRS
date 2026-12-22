@@ -52,7 +52,7 @@ pub struct Adjustment {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TrackScene {
-    /// Opacity of the track.
+    /// Opacity of the track, with its envelope.
     pub level: f32,
     /// Applied to the tracks below, before this track's own layers.
     pub adjustments: Vec<Adjustment>,
@@ -143,7 +143,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
 pub fn build_scene(project: &Project, time: Time) -> Scene {
     let mut scene = Scene::default();
     for track in visible_tracks(project).rev() {
-        let level = track.level.clamp(0.0, 1.0);
+        let level = track.level_at(time).clamp(0.0, 1.0);
         let mut flattened = TrackScene { level, ..Default::default() };
         for event in track.events_at(time) {
             let gain = event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time);
