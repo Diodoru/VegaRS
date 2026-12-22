@@ -176,9 +176,15 @@ impl VegarsApp {
                 self.allow_close = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            Leave::New => self.editor.new_project(now),
+            Leave::New => {
+                self.autosave.discard();
+                self.editor.new_project(now);
+            }
             Leave::Open(path) => {
-                self.editor.open_project(&path, now);
+                // A project that cannot be opened leaves the current one in place.
+                if self.editor.open_project(&path, now) {
+                    self.autosave.discard();
+                }
             }
         }
     }
@@ -202,7 +208,10 @@ impl VegarsApp {
                     dialog().set_title("Enregistrer le projet").set_file_name(suggested).save_file()
                 });
                 if let Some(path) = chosen {
-                    self.editor.save_project(path.with_extension(PROJECT_EXTENSION));
+                    let path = path.with_extension(PROJECT_EXTENSION);
+                    if self.editor.save_project(path.clone()) {
+                        self.autosave.saved(&path);
+                    }
                 }
             }
         }
@@ -493,9 +502,13 @@ impl eframe::App for VegarsApp {
 }
 
 impl VegarsApp {
-    /// Last chance to save the preferences, when the window closes.
+    /// When the window closes: save the preferences and tidy up.
     fn save_on_exit(&mut self) {
         self.sync_config(Instant::now(), true);
+        // Changes the user was not asked about keep their backup.
+        if self.allow_close || !self.editor.is_dirty() {
+            self.autosave.discard();
+        }
     }
 }
 
