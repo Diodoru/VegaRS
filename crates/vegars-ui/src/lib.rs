@@ -18,6 +18,7 @@ pub mod panels;
 pub mod placeholder;
 pub mod preview_gpu;
 pub mod project_dialog;
+pub mod recovery;
 pub mod relink;
 pub mod render_dialog;
 pub mod shortcuts;

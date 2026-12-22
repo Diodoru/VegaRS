@@ -62,8 +62,9 @@ pub struct Editor {
     /// Set to leave the project. The application does it at the end of the
     /// frame, after asking what to do with unsaved changes.
     pub leave_request: Option<Leave>,
-    /// The project as it was last saved, opened or created.
-    saved: Project,
+    /// The project as it was last saved, opened or created. `None` if it was
+    /// never saved as it is: it comes from a backup.
+    saved: Option<Project>,
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
@@ -99,7 +100,7 @@ impl Default for Editor {
 impl Editor {
     pub fn with_project(project: Project) -> Self {
         Self {
-            saved: project.clone(),
+            saved: Some(project.clone()),
             project,
             history: History::default(),
             selection: Vec::new(),
@@ -140,7 +141,7 @@ impl Editor {
         self.project_path = None;
         self.relinks = Relinks::default();
         self.settings_offer = None;
-        self.saved = self.project.clone();
+        self.saved = Some(self.project.clone());
         self.status = "Nouveau projet".to_owned();
     }
 
@@ -148,7 +149,7 @@ impl Editor {
     /// created. Tracks are copy-on-write, so this compares a few pointers:
     /// undoing back to the saved state makes the project clean again.
     pub fn is_dirty(&self) -> bool {
-        !same_content(&self.saved, &self.project)
+        !self.saved.as_ref().is_some_and(|saved| same_content(saved, &self.project))
     }
 
     /// Save the project to a `.vrs` file, which becomes the project file.
@@ -161,7 +162,7 @@ impl Editor {
             Ok(()) => {
                 self.status = format!("Projet enregistré : {}", path.display());
                 self.project_path = Some(path);
-                self.saved = self.project.clone();
+                self.saved = Some(self.project.clone());
                 true
             }
             Err(error) => {
@@ -182,7 +183,7 @@ impl Editor {
             }
         };
         self.clock.stop(now);
-        self.saved = project.clone();
+        self.saved = Some(project.clone());
         self.project = project;
         self.history = History::default();
         self.selection.clear();
@@ -196,6 +197,19 @@ impl Editor {
             self.library.import(media.path.clone());
         }
         self.status = format!("Projet ouvert : {}", self.project.name);
+        true
+    }
+
+    /// Open the automatic backup at `file` as the project saved at `project`
+    /// (`None` if it never was). It has unsaved changes: what the backup
+    /// holds is not in the project file yet.
+    pub fn restore_backup(&mut self, file: &Path, project: Option<PathBuf>, now: Instant) -> bool {
+        if !self.open_project(file, now) {
+            return false;
+        }
+        self.project_path = project;
+        self.saved = None;
+        self.status = "Sauvegarde restaurée : enregistrez le projet pour la garder".to_owned();
         true
     }
 
@@ -877,6 +891,30 @@ mod tests {
     fn import_as(editor: &mut Editor, path: &str, info: &MediaInfo) {
         editor.pending_imports.push((PathBuf::from(path), Some(Placement { at: Time::ZERO, track_index: None })));
         editor.media_probed(Path::new(path), info);
+    }
+
+    #[test]
+    fn a_restored_backup_is_unsaved_work_on_its_project() {
+        let dir = std::env::temp_dir().join(format!("vegars-restore-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (film, backup) = (dir.join("film.vrs"), dir.join("film.vrs.bak"));
+        let mut editor = Editor::default();
+        assert!(editor.save_project(film.clone()));
+        editor.generate_test_clips();
+        persist::save(&editor.project, &backup).unwrap();
+
+        let mut editor = Editor::default();
+        assert!(!editor.restore_backup(&dir.join("absent.vrs.bak"), None, Instant::now()));
+        assert!(!editor.is_dirty() && editor.project_path.is_none());
+
+        assert!(editor.restore_backup(&backup, Some(film.clone()), Instant::now()));
+        assert_eq!(editor.project.all_events().count(), 8);
+        assert_eq!(editor.project_path, Some(film.clone()));
+        assert!(editor.is_dirty());
+        assert!(editor.save_project(film.clone()));
+        assert!(!editor.is_dirty());
+        assert_eq!(persist::load(&film).unwrap().all_events().count(), 8);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
