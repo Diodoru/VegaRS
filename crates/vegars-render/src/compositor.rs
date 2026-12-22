@@ -3,7 +3,8 @@
 //! Passes, all into 16-bit float targets holding premultiplied alpha:
 //!
 //! 1. **content** — one layer into the `layer` target: YUV to RGB
-//!    conversion (or picture, or solid colour), colour grading, pan/crop;
+//!    conversion (or picture, or solid colour), chroma key, mask, colour
+//!    grading, pan/crop;
 //! 2. **blur** — two separable Gaussian passes on the layer, when it has blur;
 //! 3. **add** — the layer added to the `track` target, weighted by its gain,
 //!    so that the two sides of a crossfade sum up; the sides of a
@@ -11,7 +12,8 @@
 //! 4. **track** — the track laid over the `accum` target with its opacity, or
 //!    **blend** when it has a blend mode;
 //! 5. **adjust** — for an adjustment event, `accum` graded (and blurred)
-//!    before the track above it is composited;
+//!    before the track above it is composited; **masked** shows the result
+//!    through its mask, if it has one;
 //! 6. **present** — `accum` over black into the 8-bit output texture, which
 //!    the UI displays directly;
 //! 7. **luma**, **chroma** — for exports, `accum` converted to the two planes
@@ -20,7 +22,8 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vegars_core::{BlendMode, MediaId, Time, Transform2D, TransitionKind, VideoFx};
+use vegars_core::keying::chroma;
+use vegars_core::{BlendMode, ChromaKey, Mask, MaskShape, MediaId, Time, Transform2D, TransitionKind, VideoFx};
 use vegars_media::color::range_scale;
 use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
@@ -63,23 +66,55 @@ struct Params {
     grade: [f32; 4],
     misc: [f32; 4],
     extra: [f32; 4],
+    lift: [f32; 4],
+    gamma: [f32; 4],
+    gain: [f32; 4],
+    key: [f32; 4],
+    key_more: [f32; 4],
+    mask: [f32; 4],
+    mask_more: [f32; 4],
 }
 
 impl Params {
     /// A neutral grade: the colour passes through unchanged.
     fn new() -> Self {
-        Self { grade: [1.0, 0.0, 1.0, 0.0], ..Default::default() }
+        Self { grade: [1.0, 0.0, 1.0, 0.0], gamma: [1.0; 4], gain: [1.0; 4], ..Default::default() }
     }
 
     fn with_fx(mut self, fx: &VideoFx) -> Self {
         self.grade = [2.0_f32.powf(fx.exposure), fx.contrast, fx.saturation, fx.temperature];
         self.misc[0] = fx.tint;
+        self.lift[..3].copy_from_slice(&fx.wheels.lift);
+        self.gamma[..3].copy_from_slice(&fx.wheels.gamma.map(|gamma| 1.0 / gamma));
+        self.gain[..3].copy_from_slice(&fx.wheels.gain);
+        self
+    }
+
+    fn with_key(mut self, key: &ChromaKey) -> Self {
+        let [cb, cr] = chroma(key.color);
+        self.key = [cb, cr, key.tolerance, key.softness];
+        self.key_more[..2].copy_from_slice(&[f32::from(u8::from(key.enabled)), key.spill]);
+        self
+    }
+
+    /// `aspect` is that of the picture the mask is on.
+    fn with_mask(mut self, mask: &Mask, aspect: f32) -> Self {
+        let shape = match mask.shape {
+            MaskShape::None => 0.0,
+            MaskShape::Ellipse => 1.0,
+            MaskShape::Rectangle => 2.0,
+        };
+        self.key_more[3] = aspect;
+        self.mask = [mask.center[0], mask.center[1], mask.size[0] * aspect / 2.0, mask.size[1] / 2.0];
+        let inverted = f32::from(u8::from(mask.inverted));
+        self.mask_more = [shape, mask.feather, mask.rotation.to_radians(), inverted];
         self
     }
 
     fn bytes(&self) -> Vec<u8> {
-        let rows = [self.row0, self.row1, self.color, self.yuv, self.range, self.grade, self.misc, self.extra];
-        rows.iter().flatten().flat_map(|value| value.to_ne_bytes()).collect()
+        let common = [self.row0, self.row1, self.color, self.yuv, self.range, self.grade, self.misc, self.extra];
+        let effects = [self.lift, self.gamma, self.gain, self.key, self.key_more, self.mask, self.mask_more];
+        common.iter().chain(&effects).flatten().flat_map(|value| value.to_ne_bytes()).collect()
     }
 }
 
@@ -134,6 +169,7 @@ pub struct Compositor {
     add: wgpu::RenderPipeline,
     over: wgpu::RenderPipeline,
     adjust: wgpu::RenderPipeline,
+    masked: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
     transition: wgpu::RenderPipeline,
     blend: wgpu::RenderPipeline,
@@ -236,6 +272,7 @@ impl Compositor {
         let over =
             pipeline("track", "vs_full", "fs_track", WORK_FORMAT, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let adjust = pipeline("adjust", "vs_full", "fs_adjust", WORK_FORMAT, replace);
+        let masked = pipeline("masked", "vs_full", "fs_masked", WORK_FORMAT, replace);
         let present = pipeline("present", "vs_full", "fs_present", OUTPUT_FORMAT, replace);
         let transition = pipeline("transition", "vs_full", "fs_transition", WORK_FORMAT, additive);
         let blend = pipeline("blend", "vs_full", "fs_blend", WORK_FORMAT, replace);
@@ -268,6 +305,7 @@ impl Compositor {
             add,
             over,
             adjust,
+            masked,
             present,
             transition,
             blend,
@@ -553,6 +591,7 @@ impl Compositor {
         let frame_aspect = size.0 as f32 / size.1 as f32;
         let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { return false };
         let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
+        params = params.with_key(&layer.fx.key).with_mask(&layer.fx.mask, aspect);
         params.row0[..3].copy_from_slice(&[a, b, tx]);
         params.row1[..3].copy_from_slice(&[c, d, ty]);
         let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
@@ -618,6 +657,21 @@ impl Compositor {
         for track in &scene.tracks {
             for adjustment in &track.adjustments {
                 let mut params = Params::new().with_fx(&adjustment.fx);
+                if adjustment.fx.mask.shape != MaskShape::None {
+                    // Graded and blurred whole, then shown through the mask.
+                    params.misc[1] = 1.0;
+                    self.pass(&self.adjust, &targets.spare.view, false, &params, &[&targets.accum.view]);
+                    let radius = blur_radius(&adjustment.fx, 1.0);
+                    if radius > 0.05 {
+                        self.blur_pass(&targets.spare.view, &targets.scratch.view, size, radius);
+                    }
+                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, size.0 as f32 / size.1 as f32);
+                    mix.misc[1] = adjustment.amount;
+                    let both = [&targets.accum.view, &targets.spare.view];
+                    self.pass(&self.masked, &targets.scratch.view, false, &mix, &both);
+                    std::mem::swap(&mut targets.accum, &mut targets.scratch);
+                    continue;
+                }
                 params.misc[1] = adjustment.amount;
                 self.pass(&self.adjust, &targets.spare.view, false, &params, &[&targets.accum.view]);
                 std::mem::swap(&mut targets.accum, &mut targets.spare);

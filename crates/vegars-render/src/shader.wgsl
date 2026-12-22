@@ -24,6 +24,20 @@ struct Params {
     misc: vec4<f32>,
     // blur sigma in steps, track level, blend mode, unused.
     extra: vec4<f32>,
+    // Lift, one over gamma and gain, for red, green and blue.
+    lift: vec4<f32>,
+    gamma: vec4<f32>,
+    gain: vec4<f32>,
+    // Chroma key: chroma of the colour, tolerance, softness.
+    key: vec4<f32>,
+    // Whether there is a chroma key, its spill removal, unused, aspect ratio of
+    // the picture the mask is on.
+    key_more: vec4<f32>,
+    // Mask: centre, half size in units of the height of the picture.
+    mask: vec4<f32>,
+    // Shape (0 none, 1 ellipse, 2 rectangle), feather, rotation in radians,
+    // whether it is inverted.
+    mask_more: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -68,20 +82,65 @@ fn vs_full(@builtin(vertex_index) index: u32) -> VertexOutput {
     return out;
 }
 
-// Exposure, white balance, contrast, saturation: same order as VideoFx::grade.
+// Exposure, white balance, wheels, contrast, saturation: same order as
+// VideoFx::grade.
 fn grade(rgb: vec3<f32>) -> vec3<f32> {
     let balance = vec3<f32>(
         1.0 + 0.3 * params.grade.w,
         1.0 - 0.3 * params.misc.x,
         1.0 - 0.3 * params.grade.w,
     );
-    let contrasted = (rgb * params.grade.x * balance - vec3<f32>(0.5)) * (1.0 + params.grade.y) + vec3<f32>(0.5);
+    let balanced = rgb * params.grade.x * balance;
+    let lifted = (balanced + params.lift.rgb * (vec3<f32>(1.0) - balanced)) * params.gain.rgb;
+    let wheeled = pow(max(lifted, vec3<f32>(0.0)), params.gamma.rgb);
+    let contrasted = (wheeled - vec3<f32>(0.5)) * (1.0 + params.grade.y) + vec3<f32>(0.5);
     let luma = dot(contrasted, vec3<f32>(0.2126, 0.7152, 0.0722));
     let saturated = vec3<f32>(luma) + (contrasted - vec3<f32>(luma)) * params.grade.z;
     return clamp(saturated, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
-// Content of a layer: solid colour, RGBA picture or YUV frame, graded.
+// The colour without the light of the background, and its opacity: same maths
+// as ChromaKey::apply.
+fn chroma_key(rgb: vec3<f32>) -> vec4<f32> {
+    let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let chroma = vec2<f32>((rgb.b - luma) / 1.8556, (rgb.r - luma) / 1.5748);
+    let distance = length(chroma - params.key.xy);
+    let alpha = smoothstep(params.key.z, params.key.z + max(params.key.w, 0.001), distance);
+    let strength = length(params.key.xy);
+    if (strength < 0.001) {
+        return vec4<f32>(rgb, alpha);
+    }
+    let unit = params.key.xy / strength;
+    let along = dot(chroma, unit);
+    let across = abs(chroma.x * unit.y - chroma.y * unit.x);
+    let kept = chroma - unit * max(along - across, 0.0) * params.key_more.y;
+    let r = luma + 1.5748 * kept.y;
+    let b = luma + 1.8556 * kept.x;
+    let g = (luma - 0.2126 * r - 0.0722 * b) / 0.7152;
+    return vec4<f32>(clamp(vec3<f32>(r, g, b), vec3<f32>(0.0), vec3<f32>(1.0)), alpha);
+}
+
+// How much of the picture shows: same maths as Mask::coverage. A hard edge is
+// smoothed over a pixel.
+fn mask_coverage(uv: vec2<f32>) -> f32 {
+    let from_centre = (uv - params.mask.xy) * vec2<f32>(params.key_more.w, 1.0);
+    let s = sin(params.mask_more.z);
+    let c = cos(params.mask_more.z);
+    let p = vec2<f32>(from_centre.x * c + from_centre.y * s, from_centre.y * c - from_centre.x * s);
+    let half = max(params.mask.zw, vec2<f32>(0.0001));
+    var distance = (length(p / half) - 1.0) * min(half.x, half.y);
+    if (params.mask_more.x > 1.5) {
+        let beyond = abs(p) - half;
+        distance = max(beyond.x, beyond.y);
+    }
+    let soft = max(params.mask_more.y, max(fwidth(distance), 0.0001)) * 0.5;
+    let inside = 1.0 - smoothstep(-soft, soft, distance);
+    let shown = mix(inside, 1.0 - inside, params.mask_more.w);
+    return select(shown, 1.0, params.mask_more.x < 0.5);
+}
+
+// Content of a layer: solid colour, RGBA picture or YUV frame, keyed, masked
+// and graded.
 @fragment
 fn fs_content(in: VertexOutput) -> @location(0) vec4<f32> {
     let s0 = textureSample(tex0, samp, in.uv);
@@ -108,7 +167,13 @@ fn fs_content(in: VertexOutput) -> @location(0) vec4<f32> {
         );
         rgba = vec4<f32>(clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
-    return vec4<f32>(grade(rgba.rgb) * rgba.a, rgba.a);
+    let shown = mask_coverage(in.uv);
+    if (params.key_more.x > 0.5) {
+        let keyed = chroma_key(rgba.rgb);
+        rgba = vec4<f32>(keyed.rgb, rgba.a * keyed.a);
+    }
+    let alpha = rgba.a * shown;
+    return vec4<f32>(grade(rgba.rgb) * alpha, alpha);
 }
 
 // One direction of a separable Gaussian blur.
@@ -274,6 +339,15 @@ fn fs_blend(in: VertexOutput) -> @location(0) vec4<f32> {
 fn fs_adjust(in: VertexOutput) -> @location(0) vec4<f32> {
     let below = textureSample(tex0, samp, in.uv).rgb;
     return vec4<f32>(mix(below, grade(below), params.misc.y), 1.0);
+}
+
+// An adjustment event with a mask: from what is below (tex0) to the same
+// graded and blurred (tex1).
+@fragment
+fn fs_masked(in: VertexOutput) -> @location(0) vec4<f32> {
+    let below = textureSample(tex0, samp, in.uv).rgb;
+    let adjusted = textureSample(tex1, samp, in.uv).rgb;
+    return vec4<f32>(mix(below, adjusted, params.misc.y * mask_coverage(in.uv)), 1.0);
 }
 
 // The finished composite over black, opaque.
