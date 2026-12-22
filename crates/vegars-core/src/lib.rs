@@ -22,6 +22,7 @@ pub mod project;
 pub mod time;
 pub mod track;
 pub mod transform;
+pub mod transition;
 
 pub use audio_fx::{AudioFx, Compressor, Ducking, EqBand, Equalizer, Gate};
 pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind};
@@ -40,3 +41,4 @@ pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};
 pub use track::{Track, TrackKind};
 pub use transform::{Interpolation, Transform2D, TransformKey};
+pub use transition::{ActiveTransition, BlendMode, Direction, Transition, TransitionKind};

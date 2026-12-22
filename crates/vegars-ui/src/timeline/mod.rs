@@ -10,6 +10,7 @@ pub mod interaction;
 pub mod layout;
 pub mod markers;
 pub mod menus;
+pub mod mixing;
 pub mod pan;
 pub mod ruler;
 pub mod track_envelope;
@@ -27,6 +28,7 @@ use self::markers::{Mark, Rename};
 use self::menus::ContextTarget;
 use crate::editor::Editor;
 use crate::import::{MediaDrag, Placement};
+use crate::panels::transitions::TransitionDrag;
 use crate::theme;
 
 /// Mouse-wheel zoom speed: zoom factor per scrolled point, as an exponent.
@@ -44,6 +46,8 @@ pub struct TimelinePanel {
     hovered_envelope: Option<track_envelope::Hit>,
     /// Where a media file being dragged over the timeline would land.
     drop_line: Option<vegars_core::Time>,
+    /// The crossfade a transition being dragged would land on.
+    drop_zone: Option<Rect>,
 }
 
 impl TimelinePanel {
@@ -125,7 +129,7 @@ impl TimelinePanel {
         // Media dragged from the explorer or the project media.
         self.drop_line = None;
         let hovering = response.dnd_hover_payload::<MediaDrag>().is_some();
-        let dropped = response.dnd_release_payload::<MediaDrag>();
+        let dropped = released::<MediaDrag>(&response);
         if hovering || dropped.is_some() {
             if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
                 let targets = editor.snap_targets(&Default::default(), true);
@@ -135,6 +139,18 @@ impl TimelinePanel {
                     let placement = Placement { at: time, track_index: layout.track_at(&editor.view, pos.y) };
                     editor.import_media(drag.0.clone(), Some(placement));
                 }
+            }
+        }
+
+        // Transitions dragged from their tab.
+        self.drop_zone = None;
+        let hovering = response.dnd_hover_payload::<TransitionDrag>().is_some();
+        let dropped = released::<TransitionDrag>(&response);
+        if let Some(pos) = ui.input(|input| input.pointer.latest_pos()) {
+            if let Some(drag) = dropped {
+                mixing::drop_at(editor, layout, pos, *drag);
+            } else if hovering {
+                self.drop_zone = mixing::target(editor, layout, pos).map(|(_, zone)| zone);
             }
         }
 
@@ -279,6 +295,10 @@ impl TimelinePanel {
             ruler::paint_time_selection(painter, layout, view, selection, editor.loop_playback);
         }
         ruler::paint_markers(painter, layout, view, project);
+        if let Some(zone) = self.drop_zone {
+            painter.rect_filled(zone, 2.0, theme::ACCENT.gamma_multiply(0.45));
+            painter.rect_stroke(zone, 2.0, egui::Stroke::new(2.0, theme::SNAP), egui::StrokeKind::Outside);
+        }
         if let Some(time) = self.drop_line {
             ruler::paint_snap_line(painter, layout, view, time);
         }
@@ -317,6 +337,12 @@ impl TimelinePanel {
         ui.painter().rect_filled(rect, 3.0, egui::Color32::from_black_alpha(220));
         ui.painter().galley(rect.min + egui::vec2(3.0, 3.0), galley, egui::Color32::WHITE);
     }
+}
+
+/// What was just dropped on `response`, if it is a `Payload`. Asking egui for
+/// the wrong type would lose what is being dropped.
+fn released<Payload: std::any::Any + Send + Sync>(response: &egui::Response) -> Option<std::sync::Arc<Payload>> {
+    egui::DragAndDrop::has_payload_of_type::<Payload>(&response.ctx).then(|| response.dnd_release_payload())?
 }
 
 fn hit_at(editor: &Editor, layout: &Layout, pos: egui::Pos2) -> Option<hit::Hit> {
@@ -465,6 +491,40 @@ mod tests {
         fn label(&self) -> &str {
             &self.editor.project.markers[0].label
         }
+    }
+
+    #[test]
+    fn what_is_dropped_reaches_the_timeline_whatever_its_kind() {
+        use vegars_core::{EventSpec, Transition, TransitionKind};
+        let mut window = Window::new();
+        let track = window.editor.project.tracks[0].id;
+        for start in [0, 8] {
+            let spec = EventSpec {
+                name: "clip".into(),
+                media: None,
+                start: Time::from_secs(start),
+                length: Time::from_secs(10),
+                source_offset: Time::ZERO,
+            };
+            window.editor.project.add_event(track, spec).unwrap();
+        }
+        let crossfade = pos2(layout::HEADER_WIDTH + 90.0, 80.0);
+        let mut drop = |payload: &dyn Fn(&egui::Context)| {
+            window.frame(vec![Event::PointerMoved(pos2(5.0, 595.0))]);
+            window.button(pos2(5.0, 595.0), PointerButton::Primary, true);
+            payload(&window.ctx);
+            window.frame(vec![Event::PointerMoved(crossfade)]);
+            window.button(crossfade, PointerButton::Primary, false);
+            window.frame(vec![]);
+            let incoming = window.editor.project.tracks[0].events[1].transition;
+            (incoming, window.editor.status.clone())
+        };
+        let zoom = Transition { kind: TransitionKind::Zoom, direction: Default::default() };
+        let (transition, _) = drop(&|ctx| egui::DragAndDrop::set_payload(ctx, TransitionDrag(zoom)));
+        assert_eq!(transition, Some(zoom));
+        let file = std::path::PathBuf::from("Z:/vegars/gone/clip.mp4");
+        let (_, status) = drop(&|ctx| egui::DragAndDrop::set_payload(ctx, MediaDrag(file.clone())));
+        assert!(status.contains("clip.mp4"), "{status}");
     }
 
     #[test]
