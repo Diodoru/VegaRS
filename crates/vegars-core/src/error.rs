@@ -28,6 +28,8 @@ pub enum EditError {
     TrackKindMismatch,
     #[error("media {0} not found")]
     MediaNotFound(MediaId),
+    #[error("media {0} is used by an event")]
+    MediaInUse(MediaId),
     #[error("the file has neither the picture nor the sound of the media it would replace")]
     MediaKindMismatch,
     #[error("invalid project properties: {0}")]

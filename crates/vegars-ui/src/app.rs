@@ -12,6 +12,7 @@ use vegars_media::{media_cache, MediaCache, MediaLibrary, ProxyLibrary, ProxySiz
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio::AudioClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
+use crate::cleanup::CleanupDialog;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
@@ -42,6 +43,7 @@ pub struct VegarsApp {
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
+    cleanup: CleanupDialog,
     render: RenderDialog,
     silences: SilencesDialog,
     attributes: AttributesDialog,
@@ -125,6 +127,7 @@ impl VegarsApp {
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
             render,
+            cleanup: CleanupDialog::default(),
             silences: SilencesDialog::default(),
             attributes: AttributesDialog::default(),
             shortcuts: ShortcutsDialog::default(),
@@ -325,6 +328,11 @@ impl VegarsApp {
                 ui.separator();
                 if ui.add(egui::Button::new("Propriétés...").shortcut_text("Alt+Entrée")).clicked() {
                     self.properties.show_window(editor);
+                    ui.close();
+                }
+                let hint = "Retirer du projet les médias inutilisés et les pistes vides";
+                if ui.button("Nettoyer le projet...").on_hover_text(hint).clicked() {
+                    self.cleanup.show_window();
                     ui.close();
                 }
                 ui.separator();
@@ -619,6 +627,7 @@ impl eframe::App for VegarsApp {
         self.guard_leave(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
+        self.cleanup.ui(&ctx, &mut self.editor);
         self.silences.ui(&ctx, &mut self.editor);
         self.attributes.ui(&ctx, &mut self.editor);
         self.shortcuts.ui(&ctx, &mut self.editor);

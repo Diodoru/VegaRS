@@ -9,6 +9,7 @@ pub mod app;
 pub mod attributes_dialog;
 pub mod audio;
 pub mod autosave;
+pub mod cleanup;
 pub mod clipboard;
 pub mod config;
 pub mod demo;

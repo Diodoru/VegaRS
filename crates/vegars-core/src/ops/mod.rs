@@ -32,7 +32,7 @@ pub use generated::{
 };
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
-pub use media::relink_media;
+pub use media::{relink_media, remove_media, unused_media};
 pub use ripple::{delete_events, insert_event, insert_events, merge_spans};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
