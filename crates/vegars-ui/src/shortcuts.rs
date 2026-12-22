@@ -41,6 +41,8 @@ pub enum Action {
     TrimStart,
     /// `Alt+]`: trim their end to the cursor.
     TrimEnd,
+    /// Freeze the picture from the cursor to the end of its event.
+    FreezeFrame,
     Delete,
     Group,
     Ungroup,
@@ -125,6 +127,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::Split => editor.split(now),
         Action::TrimStart => editor.trim_to_cursor(now, true),
         Action::TrimEnd => editor.trim_to_cursor(now, false),
+        Action::FreezeFrame => editor.freeze_frame(now),
         Action::Delete => editor.delete_selection(),
         Action::Group => editor.group_selection(),
         Action::Ungroup => editor.ungroup_selection(),

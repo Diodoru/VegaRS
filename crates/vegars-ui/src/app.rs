@@ -360,6 +360,7 @@ impl VegarsApp {
                 item(ui, "Découper", Action::Split);
                 item(ui, "Rogner le début au curseur", Action::TrimStart);
                 item(ui, "Rogner la fin au curseur", Action::TrimEnd);
+                item(ui, "Figer l'image au curseur", Action::FreezeFrame);
                 item(ui, "Supprimer", Action::Delete);
                 item(ui, "Tout sélectionner", Action::SelectAll);
                 ui.separator();

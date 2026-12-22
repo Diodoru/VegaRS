@@ -35,3 +35,4 @@ pub use ripple::{delete_events, insert_event, insert_events};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
 pub use track::{duplicate_track, rename_track, set_track_audio_fx, set_track_color};
+pub use velocity::freeze_frame;

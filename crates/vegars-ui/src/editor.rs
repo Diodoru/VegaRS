@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use vegars_core::ops::Clipboard;
+use vegars_core::ops::{self, Clipboard};
 use vegars_core::persist;
 use vegars_core::{
     event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, MediaSource, Project,
@@ -336,6 +336,23 @@ impl Editor {
             if let Some(event) = self.selection.first().and_then(|id| self.project.event(*id)) {
                 self.cursor = event.start;
             }
+        }
+    }
+
+    /// Freeze the picture under the cursor until the end of its event: that of
+    /// the selected events, or of every video event under the cursor.
+    pub fn freeze_frame(&mut self, now: Instant) {
+        let at = self.quantize(self.playhead(now));
+        let ids = if self.selection.is_empty() {
+            self.project.events_at(at)
+        } else {
+            self.project.expand_groups(&self.selection)
+        };
+        if self.apply_with("Figer l'image", move |project| ops::freeze_frame(project, &ids, at)) {
+            // What was just done is to be seen, and undone by hand if need be.
+            self.show_envelopes = true;
+        } else {
+            self.status = "Figer l'image : placez le curseur sur un clip vidéo".to_owned();
         }
     }
 
@@ -1216,6 +1233,25 @@ mod tests {
         assert_eq!(editor.project.all_events().count(), 1);
         editor.redo();
         assert_eq!(editor.project.all_events().count(), 2);
+    }
+
+    #[test]
+    fn freezing_acts_on_the_picture_under_the_cursor() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        editor.show_envelopes = false;
+        editor.cursor = secs(2.0);
+        editor.freeze_frame(Instant::now());
+        let frozen = |editor: &Editor| editor.project.all_events().filter(|event| !event.velocity.is_empty()).count();
+        assert_eq!((frozen(&editor), editor.show_envelopes), (1, true));
+        let event = &editor.project.tracks[0].events[0];
+        assert_eq!((event.velocity_at(secs(1.0)), event.velocity_at(secs(3.0))), (1.0, 0.0));
+        editor.undo();
+        assert_eq!(frozen(&editor), 0);
+
+        editor.cursor = secs(500.0);
+        editor.freeze_frame(Instant::now());
+        assert!(editor.status.contains("placez le curseur"), "{}", editor.status);
     }
 
     #[test]
