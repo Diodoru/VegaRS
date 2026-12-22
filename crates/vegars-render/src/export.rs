@@ -17,6 +17,7 @@ use vegars_media::mixer::{Mixer, Sources, StretchCache};
 use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
+use crate::loudness::{normalised_master, normalising_gain};
 use crate::scene::build_scene;
 
 /// A named choice of frame size, frame rate and bit rate.
@@ -83,6 +84,8 @@ pub struct Progress {
     frames_done: AtomicU64,
     frames_total: AtomicU64,
     cancelled: AtomicBool,
+    /// The loudness is being measured: no frame comes out yet.
+    measuring: AtomicBool,
 }
 
 impl Progress {
@@ -102,6 +105,11 @@ impl Progress {
     /// Ask the export to stop; it deletes the unfinished file.
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether the export is still measuring its loudness.
+    pub fn is_measuring(&self) -> bool {
+        self.measuring.load(Ordering::Relaxed)
     }
 
     pub fn is_cancelled(&self) -> bool {
@@ -173,7 +181,16 @@ fn render_to_file(
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
     let audio_rate = f64::from(EXPORT_AUDIO_RATE);
-    let mut mixer = Mixer::new(EXPORT_AUDIO_RATE);
+    let mut project = request.project.clone();
+    let mut gain = 1.0;
+    if let Some(target) = project.master.loudness {
+        project.master = normalised_master(project.master);
+        progress.measuring.store(true, Ordering::Relaxed);
+        let cancelled = || progress.is_cancelled();
+        gain = normalising_gain(&project, &sources, &stretched, request.range, target, &cancelled);
+        progress.measuring.store(false, Ordering::Relaxed);
+    }
+    let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
     let mut audio_written: u64 = 0;
     let mut audio_block = Vec::new();
 
@@ -192,7 +209,7 @@ fn render_to_file(
         audio_block.resize(samples * 2, 0.0);
         let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
         let step = 1.0 / audio_rate;
-        mixer.mix(&request.project, &sources, Some(&stretched), block_start, step, &mut audio_block);
+        mixer.mix(&project, &sources, Some(&stretched), block_start, step, &mut audio_block);
         encoder.write_audio(&audio_block).map_err(|error| error.to_string())?;
         audio_written = audio_due;
 
@@ -382,6 +399,23 @@ mod tests {
         };
         assert!(level(0.3, 1.2) > 0.3, "tone level {}", level(0.3, 1.2));
         assert!(level(1.7, 1.95) < 0.02, "tail level {}", level(1.7, 1.95));
+    }
+
+    #[test]
+    fn an_export_is_brought_to_the_loudness_of_the_project() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("loud.mp4");
+        request.project.master.loudness = Some(-20.0);
+        assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        let mut meter = vegars_media::dsp::loudness::LoudnessMeter::default();
+        vegars_media::decode::decode_audio(&request.path, |block| {
+            meter.push(&block.iter().map(|sample| f32::from(*sample) / 32_768.0).collect::<Vec<_>>());
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&request.path).ok();
+        let loudness = meter.integrated().unwrap();
+        assert!((loudness + 20.0).abs() < 0.5, "{loudness} LUFS");
     }
 
     #[test]

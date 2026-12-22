@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use egui::{pos2, Align2, FontId, Rect, Stroke, Ui};
 
-use vegars_core::{Edit, MasterLimiter};
+use vegars_core::{Edit, MasterBus, MasterLimiter};
 
 use crate::editor::Editor;
 use crate::theme;
@@ -72,8 +72,8 @@ pub struct MeterState {
 /// Kind of gesture, for merging the edits of a drag into one undo step.
 const GESTURE: u64 = 0x4D41_5354_4552_0000;
 
-/// The limiter of the master bus: on or off, and its ceiling.
-fn limiter(ui: &mut Ui, editor: &mut Editor) {
+/// Settings of the master bus: its limiter, and the loudness of exports.
+fn master_settings(ui: &mut Ui, editor: &mut Editor) {
     let before = editor.project.master;
     let mut master = before;
     ui.horizontal_wrapped(|ui| {
@@ -90,7 +90,25 @@ fn limiter(ui: &mut Ui, editor: &mut Editor) {
             editor.end_live();
         }
     });
-    if master.limiter.enabled != before.limiter.enabled {
+    ui.horizontal_wrapped(|ui| {
+        let mut normalise = master.loudness.is_some();
+        ui.checkbox(&mut normalise, "Rendu à").on_hover_text(
+            "Amène le fichier rendu à ce volume sonore, sans dépasser -1 dB en crête réelle.\n\
+             -14 LUFS : YouTube, Spotify. -23 LUFS : télévision européenne.",
+        );
+        let mut target = master.loudness.unwrap_or(MasterBus::STREAMING_LOUDNESS);
+        let (low, high) = MasterBus::LOUDNESSES;
+        let value = egui::DragValue::new(&mut target).range(low..=high).speed(0.05).fixed_decimals(1).suffix(" LUFS");
+        let response = ui.add_enabled(normalise, value);
+        if response.drag_stopped() || response.lost_focus() {
+            editor.end_live();
+        }
+        master.loudness = normalise.then_some(target);
+    });
+    let toggled = |a: &MasterBus, b: &MasterBus| {
+        a.limiter.enabled != b.limiter.enabled || a.loudness.is_some() != b.loudness.is_some()
+    };
+    if toggled(&master, &before) {
         editor.apply(Edit::SetMaster { master });
     } else if master != before {
         editor.apply_live(Edit::SetMaster { master }, GESTURE);
@@ -98,7 +116,7 @@ fn limiter(ui: &mut Ui, editor: &mut Editor) {
 }
 
 pub fn show(ui: &mut Ui, state: &mut MeterState, editor: &mut Editor, now: Instant) {
-    limiter(ui, editor);
+    master_settings(ui, editor);
     let dt = state.last_update.map_or(0.0, |last| now.saturating_duration_since(last).as_secs_f32()).min(0.25);
     state.last_update = Some(now);
     let levels = editor.master_levels(now);
