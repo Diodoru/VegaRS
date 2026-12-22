@@ -20,7 +20,7 @@ A fast, native desktop non-linear video editor (NLE) written in Rust, inspired b
 **Prerequisites**: Rust toolchain, LLVM/Clang (`LIBCLANG_PATH`), and FFmpeg shared development libraries (`FFMPEG_DIR`).
 
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/VegaRS.git
+git clone https://github.com/Diodoru/VegaRS.git
 cd VegaRS
 cargo run -p vegars --release
 ```

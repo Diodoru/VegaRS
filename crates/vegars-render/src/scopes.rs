@@ -107,7 +107,9 @@ impl Scopes {
                 sample_count: 1,
                 dimension: wgpu::TextureDimension::D2,
                 format: FORMAT,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::COPY_SRC,
                 view_formats: &[],
             });
             (uniform, texture.create_view(&Default::default()))
@@ -232,6 +234,67 @@ mod tests {
             let mapped = buffer.slice(..).get_mapped_range().unwrap();
             mapped.as_chunks::<4>().0.iter().map(|bytes| u32::from_ne_bytes(*bytes)).collect()
         }
+    }
+
+    impl Scopes {
+        /// The colour drawn at a place of a scope, from its bottom left corner
+        /// to its top right one.
+        fn drawn(&self, kind: ScopeKind, [x, y]: [f32; 2]) -> [u8; 3] {
+            // Every width is a multiple of what copies are aligned on.
+            let (width, height) = kind.size();
+            let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: u64::from(width * height * 4),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let texture = self.view(kind).texture();
+            let layout =
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(width * 4), rows_per_image: None };
+            let mut encoder = self.device.create_command_encoder(&Default::default());
+            encoder.copy_texture_to_buffer(
+                texture.as_image_copy(),
+                wgpu::TexelCopyBufferInfo { buffer: &buffer, layout },
+                texture.size(),
+            );
+            self.queue.submit([encoder.finish()]);
+            buffer.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            self.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let mapped = buffer.slice(..).get_mapped_range().unwrap();
+            let (column, row) = ((x * width as f32) as usize, ((1.0 - y) * height as f32) as usize);
+            let at = (row * width as usize + column) * 4;
+            [mapped[at], mapped[at + 1], mapped[at + 2]]
+        }
+    }
+
+    #[test]
+    fn every_scope_draws_what_was_counted() {
+        // Red at 200, green at 100, blue at 50.
+        let Some((scopes, view, _)) = picture((96, 64), |_, _| [200, 100, 50]) else { return };
+        scopes.update(&view, &ScopeKind::ALL);
+        let level = |value: f32| (value + 0.5) / 256.0;
+        const BLACK: [u8; 3] = [0; 3];
+
+        // Each third of the parade has a line of its colour, at its level.
+        for (channel, value) in [200.0, 100.0, 50.0].into_iter().enumerate() {
+            let x = (channel as f32 + 0.5) / 3.0;
+            let color = scopes.drawn(ScopeKind::Parade, [x, level(value)]);
+            assert!((0..3).all(|other| (color[other] > 200) == (other == channel)), "{channel}: {color:?}");
+            assert_eq!(scopes.drawn(ScopeKind::Parade, [x, level(value + 20.0)]), BLACK);
+        }
+        // The histogram has a bar for each, up to the top.
+        for (channel, value) in [200.0, 100.0, 50.0].into_iter().enumerate() {
+            let color = scopes.drawn(ScopeKind::Histogram, [level(value), 0.5]);
+            assert!((0..3).all(|other| (color[other] > 150) == (other == channel)), "{channel}: {color:?}");
+            assert_eq!(scopes.drawn(ScopeKind::Histogram, [level(value + 3.0), 0.5]), BLACK);
+        }
+        let luma = 0.2126 * 200.0 + 0.7152 * 100.0 + 0.0722 * 50.0;
+        assert!(scopes.drawn(ScopeKind::Waveform, [0.5, level(luma)])[1] > 200);
+        assert_eq!(scopes.drawn(ScopeKind::Waveform, [0.5, 0.9]), BLACK);
+        let (cb, cr) = ((50.0 - luma) / 1.8556 / 255.0 + 0.5, (200.0 - luma) / 1.5748 / 255.0 + 0.5);
+        let color = scopes.drawn(ScopeKind::Vectorscope, [level(cb * 255.0), level(cr * 255.0)]);
+        assert!(color[0] > 200 && color[0] > color[1] && color[1] > color[2], "{color:?}");
+        assert_eq!(scopes.drawn(ScopeKind::Vectorscope, [0.5, 0.5]), BLACK);
     }
 
     #[test]
