@@ -17,8 +17,9 @@ use vegars_media::mixer::{Mixer, Sources, StretchCache};
 use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
 
 use crate::compositor::{Compositor, FrameSource};
-use crate::loudness::{normalised_master, normalising_gain};
 use crate::scene::build_scene;
+
+mod loudness;
 
 /// A named choice of frame size, frame rate and bit rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,11 +82,11 @@ impl ExportRequest {
 /// Shared between an export and whoever watches it.
 #[derive(Default)]
 pub struct Progress {
+    /// The loudness is being measured: no frame comes out yet.
+    measuring: AtomicBool,
     frames_done: AtomicU64,
     frames_total: AtomicU64,
     cancelled: AtomicBool,
-    /// The loudness is being measured: no frame comes out yet.
-    measuring: AtomicBool,
 }
 
 impl Progress {
@@ -184,10 +185,10 @@ fn render_to_file(
     let mut project = request.project.clone();
     let mut gain = 1.0;
     if let Some(target) = project.master.loudness {
-        project.master = normalised_master(project.master);
+        project.master = loudness::normalised_master(project.master);
         progress.measuring.store(true, Ordering::Relaxed);
         let cancelled = || progress.is_cancelled();
-        gain = normalising_gain(&project, &sources, &stretched, request.range, target, &cancelled);
+        gain = loudness::normalising_gain(&project, &sources, &stretched, request.range, target, &cancelled);
         progress.measuring.store(false, Ordering::Relaxed);
     }
     let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
