@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 
 use crate::panels::explorer::ExplorerView;
 use crate::panels::media::ViewMode;
+use crate::render_dialog::EncodingChoice;
 use serde::{Deserialize, Serialize};
 
 /// Number of panel layouts the user can save and recall.
@@ -29,6 +30,8 @@ pub struct UserConfig {
     pub media_view: ViewMode,
     /// Name of the last export preset used.
     pub export_preset: Option<String>,
+    /// Encoder and bit rate or quality of the last export.
+    pub export_encoding: EncodingChoice,
     /// Arrangement of the panels when the application was last used, as
     /// written by `dock::layout_to_text`.
     pub layout: Option<String>,
@@ -124,6 +127,7 @@ impl ConfigStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render_dialog::RateChoice;
 
     fn temp_file(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vegars-config-{}-{name}", std::process::id())).join("config.json")
@@ -135,6 +139,7 @@ mod tests {
             explorer_view: ExplorerView::Small,
             media_view: ViewMode::List,
             export_preset: Some("720p".to_owned()),
+            export_encoding: EncodingChoice { encoder: Some("h264_nvenc".to_owned()), rate: RateChoice::Quality(23) },
             layout: Some("(tabs: [1, 2, 3])".to_owned()),
             saved_layouts: [None, Some("slot 2".to_owned()), None],
             keep_project_settings: true,

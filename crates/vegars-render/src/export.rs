@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
@@ -38,8 +38,8 @@ pub const PRESETS: [Preset; 5] = [
 ];
 
 impl Preset {
-    /// Encoder settings of this preset for `project`. The video bit rate
-    /// follows the amount of pixels per second (about 0.1 bit per pixel).
+    /// Encoder settings of this preset for `project`, with the encoder that
+    /// works everywhere. The video bit rate follows the amount of pixels per second (about 0.1 bit per pixel).
     pub fn settings(&self, project: &Project) -> ExportSettings {
         let (width, height) = self.size.unwrap_or((project.settings.width, project.settings.height));
         // Encoders need even dimensions.
@@ -51,7 +51,8 @@ impl Preset {
             width,
             height,
             frame_rate,
-            video_bitrate,
+            encoder: vegars_media::encoders::FALLBACK,
+            rate: vegars_media::RateControl::Bitrate(video_bitrate),
             audio_bitrate: 192_000,
             audio_rate: project.settings.sample_rate,
         }
@@ -83,6 +84,8 @@ pub struct Progress {
     frames_done: AtomicU64,
     frames_total: AtomicU64,
     cancelled: AtomicBool,
+    /// The video encoder in use, once the export has started.
+    encoder: OnceLock<vegars_media::VideoEncoder>,
 }
 
 impl Progress {
@@ -97,6 +100,12 @@ impl Progress {
 
     pub fn frames(&self) -> (u64, u64) {
         (self.frames_done.load(Ordering::Relaxed), self.frames_total.load(Ordering::Relaxed))
+    }
+
+    /// The video encoder in use, once known. It is not the one asked for when
+    /// that one does not work.
+    pub fn encoder(&self) -> Option<vegars_media::VideoEncoder> {
+        self.encoder.get().copied()
     }
 
     /// Ask the export to stop; it deletes the unfinished file.
@@ -163,8 +172,10 @@ fn render_to_file(
 ) -> Result<bool, String> {
     let settings = request.settings;
     let mut encoder = Mp4Encoder::create(&request.path, &settings).map_err(|error| error.to_string())?;
-    let mut compositor = Compositor::new(device, queue);
+    let _ = progress.encoder.set(encoder.video_encoder());
+    let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
+    let mut readback = crate::readback::Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
@@ -176,13 +187,23 @@ fn render_to_file(
     let mut audio_written: u64 = 0;
     let mut audio_block = Vec::new();
 
+    // The pictures are encoded a few frames after they are drawn, the time
+    // for them to come back from the GPU.
+    let mut drawn = 0;
     for index in 0..total {
         if progress.is_cancelled() {
             return Ok(false);
         }
-        let time = start + Time::from_frames(index as i64, settings.frame_rate);
-        compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
-        encoder.write_video(&compositor.read_pixels()).map_err(|error| error.to_string())?;
+        while drawn < total && !readback.is_full() {
+            let time = start + Time::from_frames(drawn as i64, settings.frame_rate);
+            compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
+            readback.push(&mut compositor);
+            drawn += 1;
+        }
+        readback
+            .pop(|picture| encoder.write_video(&picture))
+            .ok_or("the graphics device stopped responding")?
+            .map_err(|error| error.to_string())?;
 
         // The audio that goes with the frames written so far. Counting from
         // the start keeps sound and picture together at any frame rate.
@@ -258,7 +279,8 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use vegars_core::{ops, EventContent, EventSpec, TrackKind};
-    use vegars_media::{probe, VideoReader};
+    use vegars_media::encoders::FALLBACK;
+    use vegars_media::{probe, RateControl, VideoReader};
 
     use super::*;
     use crate::testutil::device;
@@ -322,12 +344,16 @@ mod tests {
         assert!(PRESETS.iter().all(|preset| preset.settings(&project).audio_rate == 44_100));
         let full_hd = PRESETS[0].settings(&project);
         assert_eq!((full_hd.width, full_hd.height, full_hd.frame_rate), (1920, 1080, FrameRate::FPS_60));
-        assert!(full_hd.video_bitrate > PRESETS[2].settings(&project).video_bitrate);
+        let bitrate = |preset: &Preset| match preset.settings(&project).rate {
+            RateControl::Bitrate(bits) => bits,
+            RateControl::Quality(_) => 0,
+        };
+        assert!(bitrate(&PRESETS[0]) > bitrate(&PRESETS[2]));
         assert_eq!(PRESETS[3].settings(&project).frame_rate, FrameRate::NTSC_29_97);
         for preset in PRESETS {
             let settings = preset.settings(&project);
             assert!(settings.width % 2 == 0 && settings.height % 2 == 0);
-            assert!((1_000_000..=40_000_000).contains(&settings.video_bitrate));
+            assert!((1_000_000..=40_000_000).contains(&bitrate(&preset)));
         }
     }
 
@@ -352,6 +378,7 @@ mod tests {
         assert_eq!(outcome, Outcome::Finished);
         assert_eq!(progress.frames(), (50, 50));
         assert_eq!(progress.fraction(), 1.0);
+        assert_eq!(progress.encoder(), Some(FALLBACK));
         let info = probe(&request.path).unwrap();
         assert!((info.duration.as_secs_f64() - 2.0).abs() < 0.1, "{:?}", info.duration);
         assert_eq!(
