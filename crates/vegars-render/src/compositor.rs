@@ -6,8 +6,10 @@
 //!    conversion (or picture, or solid colour), colour grading, pan/crop;
 //! 2. **blur** — two separable Gaussian passes on the layer, when it has blur;
 //! 3. **add** — the layer added to the `track` target, weighted by its gain,
-//!    so that the two sides of a crossfade sum up;
-//! 4. **track** — the track laid over the `accum` target with its opacity;
+//!    so that the two sides of a crossfade sum up; the sides of a
+//!    **transition** are first mixed according to its kind;
+//! 4. **track** — the track laid over the `accum` target with its opacity, or
+//!    **blend** when it has a blend mode;
 //! 5. **adjust** — for an adjustment event, `accum` graded (and blurred)
 //!    before the track above it is composited;
 //! 6. **present** — `accum` over black into the 8-bit output texture, which
@@ -18,11 +20,11 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use vegars_core::{MediaId, Time, Transform2D, VideoFx};
+use vegars_core::{BlendMode, MediaId, Time, Transform2D, TransitionKind, VideoFx};
 use vegars_media::color::range_scale;
 use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
-use crate::scene::{Layer, LayerContent, Scene};
+use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
 use crate::text::{rasterize, TextSpec};
 
 /// Format of the intermediate targets.
@@ -89,11 +91,14 @@ struct Target {
 struct Targets {
     size: (u32, u32),
     accum: Target,
-    /// Second composite target, swapped with `accum` by adjustment passes.
+    /// Second composite target, swapped with `accum` by the passes that read
+    /// it: adjustments and blend modes.
     spare: Target,
     track: Target,
     layer: Target,
     scratch: Target,
+    /// Both sides of a transition; created when the first one is drawn.
+    sides: Option<[Target; 2]>,
     output: wgpu::Texture,
     output_view: wgpu::TextureView,
     /// Created the first time a picture is converted for an encoder.
@@ -130,6 +135,8 @@ pub struct Compositor {
     over: wgpu::RenderPipeline,
     adjust: wgpu::RenderPipeline,
     present: wgpu::RenderPipeline,
+    transition: wgpu::RenderPipeline,
+    blend: wgpu::RenderPipeline,
     luma: wgpu::RenderPipeline,
     chroma: wgpu::RenderPipeline,
     /// 1x1 texture bound where a pass has no use for a texture slot.
@@ -230,6 +237,8 @@ impl Compositor {
             pipeline("track", "vs_full", "fs_track", WORK_FORMAT, wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING);
         let adjust = pipeline("adjust", "vs_full", "fs_adjust", WORK_FORMAT, replace);
         let present = pipeline("present", "vs_full", "fs_present", OUTPUT_FORMAT, replace);
+        let transition = pipeline("transition", "vs_full", "fs_transition", WORK_FORMAT, additive);
+        let blend = pipeline("blend", "vs_full", "fs_blend", WORK_FORMAT, replace);
         let luma = pipeline("luma", "vs_full", "fs_luma", LUMA_FORMAT, replace);
         let chroma = pipeline("chroma", "vs_full", "fs_chroma", CHROMA_FORMAT, replace);
 
@@ -260,6 +269,8 @@ impl Compositor {
             over,
             adjust,
             present,
+            transition,
+            blend,
             luma,
             chroma,
             targets: None,
@@ -319,6 +330,7 @@ impl Compositor {
             track: target(),
             layer: target(),
             scratch: target(),
+            sides: None,
             output_view: output.create_view(&Default::default()),
             output,
             yuv: None,
@@ -534,6 +546,63 @@ impl Compositor {
         }
     }
 
+    /// Draw `layer` alone in the `layer` target: its picture, graded, placed
+    /// and blurred. Returns whether there was a picture.
+    fn draw_layer(&mut self, targets: &Targets, layer: &Layer, frames: &mut dyn FrameSource, blur_scale: f32) -> bool {
+        let size = targets.size;
+        let frame_aspect = size.0 as f32 / size.1 as f32;
+        let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { return false };
+        let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
+        params.row0[..3].copy_from_slice(&[a, b, tx]);
+        params.row1[..3].copy_from_slice(&[c, d, ty]);
+        let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
+        self.pass(&self.content, &targets.layer.view, true, &params, &views);
+        let radius = layer.fx.blur * blur_scale;
+        if radius > 0.05 {
+            self.blur_pass(&targets.layer.view, &targets.scratch.view, size, radius);
+        }
+        true
+    }
+
+    /// Add both sides of a transition, mixed, to the `track` target.
+    fn draw_transition(
+        &mut self,
+        targets: &mut Targets,
+        scene: &TransitionScene,
+        frames: &mut dyn FrameSource,
+        blur_scale: f32,
+    ) {
+        let sides = targets.sides.take().unwrap_or_else(|| {
+            let target = || {
+                let texture = self.device.create_texture(&Self::texture_descriptor(targets.size, WORK_FORMAT, false));
+                Target { view: texture.create_view(&Default::default()) }
+            };
+            [target(), target()]
+        });
+        for (side, layer) in sides.iter().zip([&scene.outgoing, &scene.incoming]) {
+            let mut weight = Params::new();
+            if self.draw_layer(targets, layer, frames, blur_scale) {
+                weight.misc[1] = layer.gain;
+            }
+            self.pass(&self.add, &side.view, true, &weight, &[&targets.layer.view]);
+        }
+        let kind = match scene.transition.kind {
+            TransitionKind::DipToBlack => 0.0,
+            TransitionKind::DipToWhite => 1.0,
+            TransitionKind::Wipe => 2.0,
+            TransitionKind::Push => 3.0,
+            TransitionKind::Slide => 4.0,
+            TransitionKind::Zoom => 5.0,
+            TransitionKind::Flash => 6.0,
+            TransitionKind::WhipPan => 7.0,
+        };
+        let [x, y] = scene.transition.direction.vector();
+        let mut params = Params::new();
+        params.misc = [kind, scene.progress, x, y];
+        self.pass(&self.transition, &targets.track.view, false, &params, &[&sides[0].view, &sides[1].view]);
+        targets.sides = Some(sides);
+    }
+
     /// Composite `scene` into the output texture.
     ///
     /// `blur_scale` converts blur radii, expressed in pixels of the project
@@ -542,7 +611,6 @@ impl Compositor {
         let Some(mut targets) = self.targets.take() else { return };
         let size = targets.size;
         frames.next_picture();
-        let frame_aspect = size.0 as f32 / size.1 as f32;
         let blur_radius = |fx: &VideoFx, amount: f32| fx.blur * blur_scale * amount;
 
         // Start from transparent black.
@@ -558,28 +626,37 @@ impl Compositor {
                     self.blur_pass(&targets.accum.view, &targets.scratch.view, size, radius);
                 }
             }
-            if track.layers.is_empty() {
+            if track.layers.is_empty() && track.transition.is_none() {
                 continue;
             }
             self.pass(&self.add, &targets.track.view, true, &Params::new(), &[]);
             for layer in &track.layers {
-                let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { continue };
-                let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
-                params.row0[..3].copy_from_slice(&[a, b, tx]);
-                params.row1[..3].copy_from_slice(&[c, d, ty]);
-                let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
-                self.pass(&self.content, &targets.layer.view, true, &params, &views);
-                let radius = blur_radius(&layer.fx, 1.0);
-                if radius > 0.05 {
-                    self.blur_pass(&targets.layer.view, &targets.scratch.view, size, radius);
+                if !self.draw_layer(&targets, layer, frames, blur_scale) {
+                    continue;
                 }
                 let mut weight = Params::new();
                 weight.misc[1] = layer.gain;
                 self.pass(&self.add, &targets.track.view, false, &weight, &[&targets.layer.view]);
             }
+            if let Some(transition) = &track.transition {
+                self.draw_transition(&mut targets, transition, frames, blur_scale);
+            }
             let mut level = Params::new();
             level.extra[1] = track.level;
-            self.pass(&self.over, &targets.accum.view, false, &level, &[&targets.track.view]);
+            level.extra[2] = match track.blend {
+                BlendMode::Normal => {
+                    self.pass(&self.over, &targets.accum.view, false, &level, &[&targets.track.view]);
+                    continue;
+                }
+                BlendMode::Add => 1.0,
+                BlendMode::Screen => 2.0,
+                BlendMode::Multiply => 3.0,
+                BlendMode::Overlay => 4.0,
+                BlendMode::Difference => 5.0,
+            };
+            let below_and_track = [&targets.accum.view, &targets.track.view];
+            self.pass(&self.blend, &targets.spare.view, false, &level, &below_and_track);
+            std::mem::swap(&mut targets.accum, &mut targets.spare);
         }
         self.pass(&self.present, &targets.output_view, false, &Params::new(), &[&targets.accum.view]);
         self.targets = Some(targets);

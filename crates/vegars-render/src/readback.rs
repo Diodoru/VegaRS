@@ -140,7 +140,7 @@ mod tests {
             transform,
         };
         let turned = Transform2D { scale: [0.5, 0.5], rotation: 30.0, ..Default::default() };
-        let track = |layer| TrackScene { level: 1.0, adjustments: Vec::new(), layers: vec![layer] };
+        let track = |layer| TrackScene { level: 1.0, layers: vec![layer], ..Default::default() };
         Scene { tracks: vec![track(layer(background, Transform2D::default())), track(layer(shape, turned))] }
     }
 
