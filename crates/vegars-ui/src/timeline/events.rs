@@ -71,6 +71,7 @@ pub fn paint_events(
                 if rect.right() >= clip.left() && rect.left() <= clip.right() {
                     let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
                     paint_envelope(&painter, layout, view, track, event, rect, hovered);
+                    super::velocity::paint(&painter, layout, view, event, rect, hovered);
                 }
             }
         }

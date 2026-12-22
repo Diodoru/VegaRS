@@ -10,6 +10,7 @@ use crate::media::AudioSource;
 use crate::time::Time;
 use crate::transform::{self, Transform2D, TransformKey};
 use crate::transition::Transition;
+use crate::velocity;
 
 /// Slowest and fastest playback rates reachable by time-stretching.
 pub const MIN_RATE: f64 = 0.25;
@@ -162,6 +163,11 @@ pub struct Event {
     /// a plain crossfade. Kept while nothing overlaps.
     #[serde(default)]
     pub transition: Option<Transition>,
+    /// Velocity keyframes of a video event, sorted, with times from the event
+    /// start: they multiply its rate. Those outside the event still count. See
+    /// [`crate::velocity`].
+    #[serde(default)]
+    pub velocity: Vec<EnvelopePoint>,
 }
 
 fn yes() -> bool {
@@ -191,6 +197,7 @@ impl Event {
             transform: Transform2D::default(),
             transform_keys: Vec::new(),
             transition: None,
+            velocity: Vec::new(),
         }
     }
 
@@ -213,12 +220,60 @@ impl Event {
     ///
     /// `source_offset` is always the lowest source position the event covers:
     /// a reversed event starts at the far end of its range and walks back to it.
+    /// With velocity keyframes, it is the position shown at the start instead,
+    /// or, for a reversed event, that shown at the end at a constant speed.
     pub fn source_time_at(&self, time: Time) -> Time {
+        if !self.velocity.is_empty() {
+            return (self.source_offset + self.travel(time - self.start)).max(Time::ZERO);
+        }
         let elapsed = if self.reversed { self.end() - time } else { time - self.start };
         self.source_offset + elapsed.scale(self.rate)
     }
 
-    /// Duration of source media covered by the event.
+    /// Source between `source_offset` and what is shown `elapsed` after the
+    /// start of the event, with its velocity keyframes.
+    fn travel(&self, elapsed: Time) -> Time {
+        let forward = Time::from_secs_f64(velocity::travelled(&self.velocity, Time::ZERO, elapsed));
+        let shown = if self.reversed { self.length - forward } else { forward };
+        shown.scale(self.rate)
+    }
+
+    /// Speed of the event at timeline position `time`, before its rate: 1
+    /// without keyframes.
+    pub fn velocity_at(&self, time: Time) -> f32 {
+        envelope::value_at(&self.velocity, time - self.start).unwrap_or(1.0)
+    }
+
+    /// Whether the source goes backwards at timeline position `time`.
+    pub fn is_backwards_at(&self, time: Time) -> bool {
+        self.reversed != (self.velocity_at(time) < 0.0)
+    }
+
+    /// Furthest the event goes in its source, from `source_offset`.
+    pub(crate) fn source_reach(&self) -> Time {
+        if self.velocity.is_empty() {
+            return self.source_span();
+        }
+        // The turning points are where the velocity crosses zero: looking
+        // closely enough is as good as solving each curve.
+        const STEPS: i64 = 256;
+        let at = |step: i64| self.travel(Time::from_ticks(self.length.ticks() * step / STEPS));
+        (0..=STEPS).map(at).max().unwrap_or(Time::ZERO).max(Time::ZERO)
+    }
+
+    /// Move the origin of the source so that the picture stays the same at
+    /// every instant once the first `delta` of the event is gone.
+    pub(crate) fn skip_source(&mut self, delta: Time) {
+        let forward = if self.velocity.is_empty() {
+            delta
+        } else {
+            Time::from_secs_f64(velocity::travelled(&self.velocity, Time::ZERO, delta))
+        };
+        let skipped = if self.reversed { delta - forward } else { forward };
+        self.source_offset += skipped.scale(self.rate);
+    }
+
+    /// Duration of source media covered by the event at a constant speed.
     pub fn source_span(&self) -> Time {
         self.length.scale(self.rate)
     }
@@ -247,6 +302,9 @@ impl Event {
         for key in &mut self.transform_keys {
             key.time -= from;
         }
+        for point in &mut self.velocity {
+            point.time -= from;
+        }
     }
 
     /// Stretch the envelope and the keyframes in time along with the event.
@@ -256,6 +314,9 @@ impl Event {
         }
         for key in &mut self.transform_keys {
             key.time = key.time.scale(factor);
+        }
+        for point in &mut self.velocity {
+            point.time = point.time.scale(factor);
         }
     }
 

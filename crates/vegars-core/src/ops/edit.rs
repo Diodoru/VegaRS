@@ -67,9 +67,7 @@ pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> 
         return Err(EditError::InvalidLength);
     }
     let delta = new_start - event.start;
-    if !event.reversed {
-        event.source_offset += delta.scale(event.rate);
-    }
+    event.skip_source(delta);
     event.slice_envelope(delta, event.length);
     event.length -= delta;
     event.start = new_start;
@@ -255,7 +253,7 @@ pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditR
         let shift = delta.scale(event.rate);
         let wanted = if event.reversed { event.source_offset + shift } else { event.source_offset - shift };
         let latest = match durations.next().flatten() {
-            Some(duration) => (duration - event.source_span()).max(Time::ZERO),
+            Some(duration) => (duration - event.source_reach()).max(Time::ZERO),
             None => Time::MAX,
         };
         event.source_offset = wanted.clamp(Time::ZERO, latest);

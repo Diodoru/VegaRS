@@ -16,8 +16,8 @@ const FORMAT: &str = "vegars-project";
 /// Version 2 lists every audio stream of a media, where version 1 had one at
 /// most. Version 3 came with track automation, audio effects, transitions and
 /// blend modes: an earlier VegaRS would open such a project and lose them
-/// without a word.
-const VERSION: u32 = 3;
+/// without a word. Version 4 has velocity envelopes, for the same reason.
+const VERSION: u32 = 4;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
