@@ -2,6 +2,7 @@
 //! and validates its input; wrap them in [`crate::history`] commands to make
 //! them undoable.
 
+pub mod clipboard;
 pub mod edit;
 pub mod envelope;
 pub mod generated;
@@ -11,6 +12,7 @@ pub mod ripple;
 pub mod split;
 pub mod track;
 
+pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
 pub use edit::{
     move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, set_preserve_pitch,
     slip_events, stretch_event_end, stretch_event_start, trim_end_to, trim_event_end, trim_event_start, trim_start_to,

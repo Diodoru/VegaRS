@@ -7,6 +7,7 @@ use egui_dock::DockState;
 use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
 
+use crate::attributes_dialog::AttributesDialog;
 use crate::audio::AudioClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
@@ -32,6 +33,7 @@ pub struct VegarsApp {
     dock: DockState<Tab>,
     panels: Panels,
     render: RenderDialog,
+    attributes: AttributesDialog,
     /// User preferences, mirrored to `config.json`.
     config: UserConfig,
     config_store: ConfigStore,
@@ -79,6 +81,7 @@ impl VegarsApp {
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
             render,
+            attributes: AttributesDialog::default(),
             config,
             config_store,
             autosave: Autosave::new(AUTOSAVE_INTERVAL, Instant::now()),
@@ -231,6 +234,12 @@ impl VegarsApp {
                 };
                 item(ui, &undo, "Ctrl+Z", Action::Undo);
                 item(ui, &redo, "Ctrl+Maj+Z", Action::Redo);
+                ui.separator();
+                item(ui, "Couper", "Ctrl+X", Action::Cut);
+                item(ui, "Copier", "Ctrl+C", Action::Copy);
+                item(ui, "Coller", "Ctrl+V", Action::Paste);
+                item(ui, "Coller les attributs...", "Ctrl+Maj+V", Action::PasteAttributes);
+                item(ui, "Dupliquer", "Ctrl+D", Action::Duplicate);
                 ui.separator();
                 item(ui, "Découper", "S", Action::Split);
                 item(ui, "Rogner le début au curseur", "Alt+[", Action::TrimStart);
@@ -431,6 +440,7 @@ impl eframe::App for VegarsApp {
         self.guard_close(&ctx, now);
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         self.render.ui(&ctx, &mut self.editor, gpu);
+        self.attributes.ui(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.focus_fx) {
             if let Some(tab) = self.dock.find_tab(&Tab::VideoFx) {
                 // The tab was just found: it exists.
@@ -438,6 +448,9 @@ impl eframe::App for VegarsApp {
             }
         }
         Self::paint_drag_ghost(&ctx);
+        if let Some(text) = self.editor.system_clipboard.take() {
+            ctx.copy_text(text);
+        }
         self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         if self.editor.is_playing() {

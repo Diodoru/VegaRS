@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
+use vegars_core::ops::Clipboard;
 use vegars_core::persist;
 use vegars_core::{
     event_gain_at, Edit, EditError, EditResult, EventContent, EventId, FrameRate, History, Project, Time, Track,
@@ -53,6 +54,12 @@ pub struct Editor {
     pub focus_fx: bool,
     /// Show the level envelopes on the events (`V`).
     pub show_envelopes: bool,
+    /// The copied events (see [`crate::clipboard`]).
+    pub clipboard: Option<Clipboard>,
+    /// Text to put on the clipboard of the system, at the end of the frame.
+    pub system_clipboard: Option<String>,
+    /// Set when the "Coller les attributs" window should open.
+    pub attributes_requested: bool,
     pub view: TimelineView,
     /// Last action, shown in the status bar.
     pub status: String,
@@ -86,6 +93,9 @@ impl Editor {
             loop_playback: false,
             focus_fx: false,
             show_envelopes: true,
+            clipboard: None,
+            system_clipboard: None,
+            attributes_requested: false,
             view: TimelineView::default(),
             status: "Prêt".to_owned(),
         }
@@ -739,6 +749,11 @@ fn label_fr(label: &str) -> &str {
         "Delete Marker" => "Supprimer le marqueur",
         "Insert Region" => "Insérer une région",
         "Delete Region" => "Supprimer la région",
+        "Move Marker" => "Déplacer le marqueur",
+        "Rename Marker" => "Renommer le marqueur",
+        "Move Region" => "Déplacer la région",
+        "Resize Region" => "Redimensionner la région",
+        "Rename Region" => "Renommer la région",
         other => other,
     }
 }

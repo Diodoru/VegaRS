@@ -6,8 +6,10 @@
 //! input into editor calls.
 
 pub mod app;
+pub mod attributes_dialog;
 pub mod audio;
 pub mod autosave;
+pub mod clipboard;
 pub mod config;
 pub mod demo;
 pub mod dock;

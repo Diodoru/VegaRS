@@ -5,6 +5,7 @@ use std::time::Instant;
 use egui::{Button, Ui};
 use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
 
+use super::markers::{self, Mark};
 use crate::editor::Editor;
 use crate::shortcuts::{self, Action};
 
@@ -17,6 +18,8 @@ pub enum ContextTarget {
         track_index: Option<usize>,
         time: Time,
     },
+    /// A marker or a region (see [`super::markers::menu`]).
+    Mark(Mark),
 }
 
 /// Fade curves offered by the event menu, with their French names.
@@ -28,15 +31,18 @@ pub const CURVE_CHOICES: [(FadeCurve, &str); 5] = [
     (FadeCurve::Sharp, "Nette"),
 ];
 
-pub fn show(ui: &mut Ui, editor: &mut Editor, target: ContextTarget, now: Instant) {
+/// Show the menu of `target`. Returns the marker or region to rename, if asked for.
+pub fn show(ui: &mut Ui, editor: &mut Editor, target: ContextTarget, now: Instant) -> Option<Mark> {
     match target {
         ContextTarget::Event(_) => event_menu(ui, editor, now),
         ContextTarget::Lane { track_index, time } => lane_menu(ui, editor, track_index, time),
+        ContextTarget::Mark(mark) => return markers::menu(ui, editor, mark, now).then_some(mark),
     }
+    None
 }
 
 /// A menu entry with its keyboard shortcut on the right.
-fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
+pub(super) fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
     let clicked = ui.add(Button::new(text).shortcut_text(shortcut)).clicked();
     if clicked {
         ui.close();
@@ -47,7 +53,19 @@ fn entry(ui: &mut Ui, text: &str, shortcut: &str) -> bool {
 /// Menu of an event. It acts on the selection, which contains the event
 /// that was right-clicked.
 fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
-    if entry(ui, "Couper au curseur", "S") {
+    for (text, shortcut, action) in [
+        ("Couper", "Ctrl+X", Action::Cut),
+        ("Copier", "Ctrl+C", Action::Copy),
+        ("Coller au curseur", "Ctrl+V", Action::Paste),
+        ("Coller les attributs...", "Ctrl+Maj+V", Action::PasteAttributes),
+        ("Dupliquer", "Ctrl+D", Action::Duplicate),
+    ] {
+        if entry(ui, text, shortcut) {
+            shortcuts::run(editor, action, now);
+        }
+    }
+    ui.separator();
+    if entry(ui, "Découper au curseur", "S") {
         shortcuts::run(editor, Action::Split, now);
     }
     if entry(ui, "Rogner le début au curseur", "Alt+[") {
@@ -96,6 +114,11 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
 
 /// Menu of an empty spot of the timeline.
 fn lane_menu(ui: &mut Ui, editor: &mut Editor, track_index: Option<usize>, time: Time) {
+    if entry(ui, "Coller ici", "") {
+        let onto = track_index.and_then(|index| editor.project.tracks.get(index)).map(|track| track.id);
+        editor.paste(time, onto);
+    }
+    ui.separator();
     if entry(ui, "Insérer un événement de réglage", "") {
         editor.insert_generated(EventContent::Adjustment, track_index, Some(time));
     }
