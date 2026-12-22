@@ -1,6 +1,6 @@
 //! The audio mix: turns a project and its decoded sources into output samples.
 //!
-//! [`mix_block`] is a pure function, so that everything the mixer has to get
+//! [`Mixer`] only depends on its arguments, so that everything it has to get
 //! right (levels, fades, crossfades, mute/solo, time-stretch, reverse) is
 //! unit tested without an audio device. It runs on the mixer thread, never
 //! in the audio callback.
@@ -13,6 +13,7 @@ use crossbeam_channel::{Receiver, Sender};
 
 use vegars_core::{event_gain_at, AudioSource, Event, Project, Time, Track, TrackKind};
 
+use crate::dsp::limiter::Limiter;
 use crate::gate::Gate;
 use crate::pcm::{PcmSnapshot, PcmWindow, PCM_RATE};
 use crate::stretch::StretchMap;
@@ -206,10 +207,10 @@ fn event_level(track: &Track, event: &Event, time: Time) -> f32 {
     event_gain_at(track, event.id, time).unwrap_or(0.0) * event.level_at(time)
 }
 
-/// Left and right gains of a track: its level, balanced by its pan.
-fn track_gains(track: &Track) -> [f32; 2] {
-    let pan = track.pan.clamp(-1.0, 1.0);
-    [track.level * (1.0 - pan).min(1.0), track.level * (1.0 + pan).min(1.0)]
+/// Left and right gains of a track at `time`: its level, balanced by its pan.
+fn track_gains(track: &Track, time: Time) -> [f32; 2] {
+    let (level, pan) = (track.level_at(time), track.pan_at(time));
+    [level * (1.0 - pan).min(1.0), level * (1.0 + pan).min(1.0)]
 }
 
 /// Longest run of frames over which levels are interpolated. Longer blocks
@@ -244,117 +245,188 @@ fn open_edges(track: &Track, event: &Event) -> [bool; 2] {
     ]
 }
 
-/// Mix interleaved stereo frames into `out`.
+/// Mixes a project as it goes.
 ///
-/// The first frame is the mix at timeline position `start` (in seconds) and
-/// each following frame is `step` seconds further: `step` is the playback
-/// speed divided by the output sample rate, negative when playing in reverse.
-/// Returns the peak level of each channel.
-///
-/// Levels are evaluated every [`RUN_FRAMES`] frames, and wherever an event
-/// starts or ends, and interpolated in between: cuts are exact to the sample.
-pub fn mix_block(project: &Project, sources: &Sources, start: f64, step: f64, out: &mut [f32]) -> [f32; 2] {
-    mix_block_with(project, sources, None, start, step, out)
+/// The sound of each track goes through its own bus, then all of them through
+/// the master bus. Their processors remember what they have just heard; when
+/// playback jumps somewhere else, they start afresh.
+pub struct Mixer {
+    sample_rate: f64,
+    /// Where and at which step the sound mixed last goes on.
+    next: Option<(f64, f64)>,
+    /// `None` when the master bus has no limiter.
+    limiter: Option<Limiter>,
+    /// The sound of the track being mixed.
+    bus: Vec<f32>,
 }
 
-/// Like [`mix_block`], playing time-stretched events at their original pitch
-/// when `stretched` holds their audio.
-pub fn mix_block_with(
-    project: &Project,
-    sources: &Sources,
-    stretched: Option<&StretchCache>,
-    start: f64,
-    step: f64,
-    out: &mut [f32],
-) -> [f32; 2] {
-    let mut peaks = [0.0_f32; 2];
-    for (index, run) in out.chunks_mut(RUN_FRAMES * 2).enumerate() {
-        let run_start = start + step * (index * RUN_FRAMES) as f64;
-        let run_peaks = mix_run(project, sources, stretched, run_start, step, run);
-        peaks = [peaks[0].max(run_peaks[0]), peaks[1].max(run_peaks[1])];
+impl Mixer {
+    /// A mixer for a device or a file playing `sample_rate` frames per second.
+    pub fn new(sample_rate: u32) -> Self {
+        Self { sample_rate: f64::from(sample_rate), next: None, limiter: None, bus: Vec::new() }
     }
-    peaks
+
+    /// Mix interleaved stereo frames into `out`.
+    ///
+    /// The first frame is the mix at timeline position `start` (in seconds)
+    /// and each following frame is `step` seconds further: `step` is the
+    /// playback speed divided by the output sample rate, negative when playing
+    /// in reverse. Time-stretched events play at their original pitch when
+    /// `stretched` holds how.
+    ///
+    /// Levels are evaluated every [`RUN_FRAMES`] frames, and wherever an event
+    /// starts or ends, and interpolated in between: cuts are exact to the sample.
+    pub fn mix(
+        &mut self,
+        project: &Project,
+        sources: &Sources,
+        stretched: Option<&StretchCache>,
+        start: f64,
+        step: f64,
+        out: &mut [f32],
+    ) {
+        let frames = out.len() / 2;
+        let limiting = project.master.limiter.enabled;
+        let continues = self.next.is_some_and(|(next, same)| same == step && (next - start).abs() < step.abs() / 2.0);
+        if !continues || limiting != self.limiter.is_some() {
+            self.limiter = limiting.then(|| Limiter::new(self.sample_rate));
+            // The limiter gives back what it received a few milliseconds
+            // earlier: feed it that much in advance, for the sound to be heard
+            // at its place.
+            let mut ahead = vec![0.0; self.latency() * 2];
+            self.process(project, sources, stretched, start, step, &mut ahead);
+        }
+        let ahead = self.latency() as f64 * step;
+        self.process(project, sources, stretched, start + ahead, step, out);
+        self.next = Some((start + step * frames as f64, step));
+    }
+
+    /// Frames mixed ahead of those returned.
+    fn latency(&self) -> usize {
+        self.limiter.as_ref().map_or(0, Limiter::latency)
+    }
+
+    /// Mix from `start` and send the result through the master bus.
+    fn process(
+        &mut self,
+        project: &Project,
+        sources: &Sources,
+        stretched: Option<&StretchCache>,
+        start: f64,
+        step: f64,
+        out: &mut [f32],
+    ) {
+        for (index, run) in out.chunks_mut(RUN_FRAMES * 2).enumerate() {
+            run.fill(0.0);
+            let run_start = start + step * (index * RUN_FRAMES) as f64;
+            self.mix_run(project, sources, stretched, run_start, step, run);
+        }
+        let ceiling = project.master.limiter.ceiling();
+        for frame in out.as_chunks_mut::<2>().0 {
+            if let Some(limiter) = &mut self.limiter {
+                *frame = limiter.push(*frame, ceiling);
+            }
+            // Without a limiter, the sum of several tracks can exceed full
+            // scale: clip rather than wrap.
+            *frame = frame.map(|sample| sample.clamp(-1.0, 1.0));
+        }
+    }
+
+    /// Add up the audible tracks over at most [`RUN_FRAMES`] frames.
+    fn mix_run(
+        &mut self,
+        project: &Project,
+        sources: &Sources,
+        stretched: Option<&StretchCache>,
+        start: f64,
+        step: f64,
+        out: &mut [f32],
+    ) {
+        let frames = out.len() / 2;
+        let end = start + step * frames as f64;
+        let any_solo = project.tracks.iter().any(|track| track.kind == TrackKind::Audio && track.solo);
+        let audible = project
+            .tracks
+            .iter()
+            .filter(|track| track.kind == TrackKind::Audio && !track.mute && (!any_solo || track.solo));
+        for track in audible {
+            self.bus.clear();
+            self.bus.resize(out.len(), 0.0);
+            if !mix_events(track, sources, stretched, start, step, &mut self.bus) {
+                continue;
+            }
+            let from = track_gains(track, Time::from_secs_f64(start));
+            let to = track_gains(track, Time::from_secs_f64(end));
+            for (index, (mixed, sample)) in out.iter_mut().zip(&self.bus).enumerate() {
+                let (progress, channel) = ((index / 2) as f32 / frames as f32, index % 2);
+                *mixed += sample * (from[channel] + (to[channel] - from[channel]) * progress);
+            }
+        }
+    }
 }
 
-/// Mix one run of at most [`RUN_FRAMES`] frames.
-fn mix_run(
-    project: &Project,
+/// Add the events of `track` to `out`, over at most [`RUN_FRAMES`] frames,
+/// before the level of the track. Returns whether there was any.
+fn mix_events(
+    track: &Track,
     sources: &Sources,
     stretched: Option<&StretchCache>,
     start: f64,
     step: f64,
     out: &mut [f32],
-) -> [f32; 2] {
-    out.fill(0.0);
+) -> bool {
     let frames = out.len() / 2;
     let end = start + step * frames as f64;
     let (low, high) = (Time::from_secs_f64(start.min(end)), Time::from_secs_f64(start.max(end)));
     // Index of the first frame at or past `time`, in playing order.
     let frame_at = |time: Time| (((time.as_secs_f64() - start) / step - 1e-6).ceil().max(0.0) as usize).min(frames);
+    let breaks = level_breaks(track, low, high);
+    let mut heard = false;
+    for event in track.events.iter().filter(|event| event.start < high && low < event.end()) {
+        let Some(source) = event.audio_source().and_then(|source| sources.get(&source)) else { continue };
+        let (event_start, event_end) = (event.start.as_secs_f64(), event.end().as_secs_f64());
+        let source_offset = event.source_offset.as_secs_f64();
+        let pitch_kept = stretched.and_then(|cache| cache.get(event));
+        let [open_start, open_end] = open_edges(track, event);
+        heard = true;
 
-    let any_solo = project.tracks.iter().any(|track| track.kind == TrackKind::Audio && track.solo);
-    let audible = project
-        .tracks
-        .iter()
-        .filter(|track| track.kind == TrackKind::Audio && !track.mute && (!any_solo || track.solo));
-
-    for track in audible {
-        let gains = track_gains(track);
-        let breaks = level_breaks(track, low, high);
-        for event in track.events.iter().filter(|event| event.start < high && low < event.end()) {
-            let Some(source) = event.audio_source().and_then(|source| sources.get(&source)) else { continue };
-            let (event_start, event_end) = (event.start.as_secs_f64(), event.end().as_secs_f64());
-            let source_offset = event.source_offset.as_secs_f64();
-            let pitch_kept = stretched.and_then(|cache| cache.get(event));
-            let [open_start, open_end] = open_edges(track, event);
-
-            for span in breaks.windows(2) {
-                let (from, to) = (span[0], span[1]);
-                // An event covers a span entirely or not at all.
-                let (level_from, level_to) =
-                    (event_level(track, event, from), event_level(track, event, to - Time::from_ticks(1)));
-                if level_from == 0.0 && level_to == 0.0 {
-                    continue;
+        for span in breaks.windows(2) {
+            let (from, to) = (span[0], span[1]);
+            // An event covers a span entirely or not at all.
+            let (level_from, level_to) =
+                (event_level(track, event, from), event_level(track, event, to - Time::from_ticks(1)));
+            if level_from == 0.0 && level_to == 0.0 {
+                continue;
+            }
+            let (from_seconds, length) = (from.as_secs_f64(), (to - from).as_secs_f64());
+            let covered = if step > 0.0 { frame_at(from)..frame_at(to) } else { frame_at(to)..frame_at(from) };
+            if covered.is_empty() {
+                continue;
+            }
+            let time_of = |index: usize| start + step * index as f64;
+            let source_at = |time: f64| {
+                let elapsed = if event.reversed { event_end - time } else { time - event_start };
+                source_offset + elapsed * event.rate
+            };
+            let between = [covered.start, covered.end].map(|index| source_at(time_of(index)));
+            let reader = Reader::new(source, pitch_kept, event.rate, between);
+            for index in covered {
+                let time = time_of(index);
+                let progress = ((time - from_seconds) / length).clamp(0.0, 1.0) as f32;
+                let mut level = level_from + (level_to - level_from) * progress;
+                if open_start {
+                    level *= ((time - event_start) / DECLICK).clamp(0.0, 1.0) as f32;
                 }
-                let (from_seconds, length) = (from.as_secs_f64(), (to - from).as_secs_f64());
-                let covered = if step > 0.0 { frame_at(from)..frame_at(to) } else { frame_at(to)..frame_at(from) };
-                if covered.is_empty() {
-                    continue;
+                if open_end {
+                    level *= ((event_end - time) / DECLICK).clamp(0.0, 1.0) as f32;
                 }
-                let time_of = |index: usize| start + step * index as f64;
-                let source_at = |time: f64| {
-                    let elapsed = if event.reversed { event_end - time } else { time - event_start };
-                    source_offset + elapsed * event.rate
-                };
-                let between = [covered.start, covered.end].map(|index| source_at(time_of(index)));
-                let reader = Reader::new(source, pitch_kept, event.rate, between);
-                for index in covered {
-                    let time = time_of(index);
-                    let progress = ((time - from_seconds) / length).clamp(0.0, 1.0) as f32;
-                    let mut level = level_from + (level_to - level_from) * progress;
-                    if open_start {
-                        level *= ((time - event_start) / DECLICK).clamp(0.0, 1.0) as f32;
-                    }
-                    if open_end {
-                        level *= ((event_end - time) / DECLICK).clamp(0.0, 1.0) as f32;
-                    }
-                    let [left, right] = reader.sample(source_at(time));
-                    out[index * 2] += left * level * gains[0];
-                    out[index * 2 + 1] += right * level * gains[1];
-                }
+                let [left, right] = reader.sample(source_at(time));
+                out[index * 2] += left * level;
+                out[index * 2 + 1] += right * level;
             }
         }
     }
-
-    let mut peaks = [0.0_f32; 2];
-    for frame in out.as_chunks_mut::<2>().0 {
-        for (sample, peak) in frame.iter_mut().zip(&mut peaks) {
-            *peak = peak.max(sample.abs());
-            // The sum of several tracks can exceed full scale: clip rather than wrap.
-            *sample = sample.clamp(-1.0, 1.0);
-        }
-    }
-    peaks
+    heard
 }
 
 #[cfg(test)]
@@ -365,6 +437,22 @@ mod tests {
     use crate::pcm::PcmStore;
 
     const RATE: f64 = PCM_RATE as f64;
+
+    /// Mix one block by itself.
+    fn mix_block(project: &Project, sources: &Sources, start: f64, step: f64, out: &mut [f32]) {
+        mix_block_with(project, sources, None, start, step, out);
+    }
+
+    fn mix_block_with(
+        project: &Project,
+        sources: &Sources,
+        stretched: Option<&StretchCache>,
+        start: f64,
+        step: f64,
+        out: &mut [f32],
+    ) {
+        Mixer::new(PCM_RATE).mix(project, sources, stretched, start, step, out);
+    }
 
     /// A source where the left channel holds `left` and the right `right`, for `seconds`.
     fn constant(left: i16, right: i16, seconds: f64) -> PcmSnapshot {
@@ -388,6 +476,8 @@ mod tests {
     impl Fixture {
         fn new() -> Self {
             let mut project = Project::new("mix");
+            // Levels are checked as they are, up to full scale.
+            project.master.limiter.enabled = false;
             let track = project.add_track(TrackKind::Audio, "Audio 1");
             Self { project, sources: Sources::new(), track }
         }
@@ -474,15 +564,6 @@ mod tests {
     }
 
     #[test]
-    fn peaks_are_reported_per_channel() {
-        let mut fixture = Fixture::new();
-        fixture.add(constant(16_384, -8192, 10.0), 0.0, 5.0);
-        let mut out = vec![0.0; 128];
-        let peaks = mix_block(&fixture.project, &fixture.sources, 1.0, 1.0 / RATE, &mut out);
-        assert!(near(peaks[0], 0.5) && near(peaks[1], 0.25));
-    }
-
-    #[test]
     fn track_level_mute_solo_and_pan_apply() {
         let mut fixture = Fixture::new();
         let second = fixture.project.add_track(TrackKind::Audio, "Audio 2");
@@ -507,6 +588,81 @@ mod tests {
         fixture.project.track_mut(first).unwrap().pan = 1.0;
         let frame = fixture.mix(1.0, 1.0, 8);
         assert!(near(frame[0], 0.0) && near(frame[1], 0.25));
+    }
+
+    #[test]
+    fn track_envelopes_move_the_volume_and_the_pan() {
+        use vegars_core::{EnvelopeKind, EnvelopePoint};
+        let mut fixture = Fixture::new();
+        let track = fixture.track;
+        fixture.add(constant(16_384, 16_384, 20.0), 0.0, 10.0);
+        fixture.project.track_mut(track).unwrap().level = 0.5;
+        for (kind, points) in [
+            (EnvelopeKind::Volume, [(2, 1.0), (4, 0.0), (6, 2.0)].as_slice()),
+            (EnvelopeKind::Pan, &[(6, 0.0), (8, -1.0)]),
+        ] {
+            ops::add_track_envelope(&mut fixture.project, track, kind).unwrap();
+            for (time, value) in points {
+                let point = EnvelopePoint { time: Time::from_secs(*time), value: *value, curve: Default::default() };
+                ops::set_track_envelope_point(&mut fixture.project, track, kind, None, point).unwrap();
+            }
+        }
+        for (time, left, right) in [(1.0, 0.25, 0.25), (3.0, 0.125, 0.125), (4.0, 0.0, 0.0), (6.0, 0.5, 0.5)] {
+            let frame = fixture.mix(time, 1.0, 4);
+            assert!(near(frame[0], left) && near(frame[1], right), "at {time}: {frame:?}");
+        }
+        let frame = fixture.mix(7.0, 1.0, 4);
+        assert!(near(frame[0], 0.5) && near(frame[1], 0.25), "{frame:?}");
+        // No step from a block to the next, whatever their size.
+        let mut mixer = Mixer::new(PCM_RATE);
+        let mut last = None;
+        for block in 0..100 {
+            let mut out = vec![0.0; 1600];
+            let start = 2.5 + f64::from(block) * 800.0 / RATE;
+            mixer.mix(&fixture.project, &fixture.sources, None, start, 1.0 / RATE, &mut out);
+            for sample in out.iter().step_by(2) {
+                assert!(last.is_none_or(|last: f32| (last - sample).abs() < 1e-4));
+                last = Some(*sample);
+            }
+        }
+    }
+
+    #[test]
+    fn the_limiter_does_not_shift_the_sound_nor_depend_on_the_blocks() {
+        let mut fixture = Fixture::new();
+        // Loud and quiet parts, twice, so that the limiter works.
+        for (index, start) in [0.0, 1.0, 2.0, 3.0].into_iter().enumerate() {
+            let event = fixture.add(tone(), start, 1.0);
+            fixture.project.event_mut(event).unwrap().gain = if index % 2 == 0 { 2.0 } else { 0.4 };
+        }
+        fixture.project.track_mut(fixture.track).unwrap().level = 2.0;
+        let limited = |fixture: &Fixture, block: usize, from: f64, speed: f64| {
+            let mut project = fixture.project.clone();
+            project.master.limiter = vegars_core::MasterLimiter { enabled: true, ceiling_db: -1.0 };
+            let mut mixer = Mixer::new(PCM_RATE);
+            let mut all = Vec::new();
+            while all.len() < 96_000 * 3 {
+                let mut out = vec![0.0; block * 2];
+                let start = from + speed * (all.len() / 2) as f64 / RATE;
+                mixer.mix(&project, &fixture.sources, None, start, speed / RATE, &mut out);
+                all.extend(out);
+            }
+            all.truncate(96_000 * 3);
+            all
+        };
+        for (from, speed) in [(0.0, 1.0), (4.0, -1.0)] {
+            let whole = limited(&fixture, 144_000, from, speed);
+            assert!(whole.iter().all(|sample| sample.abs() <= 0.8913));
+            // An export at 25 frames per second, and playback.
+            for block in [1920, 256] {
+                let cut = limited(&fixture, block, from, speed);
+                assert!(cut.iter().zip(&whole).all(|(a, b)| (a - b).abs() < 1e-3), "block {block}, speed {speed}");
+            }
+            // In place: a crossing of the original is a crossing of the result.
+            let raw = fixture.mix(from, speed, 144_000);
+            let moved = raw.iter().zip(&whole).filter(|(a, b)| a.abs() > 0.05 && a.signum() != b.signum()).count();
+            assert_eq!(moved, 0, "speed {speed}");
+        }
     }
 
     #[test]
@@ -775,9 +931,11 @@ mod tests {
             let track = fixture.project.add_track(TrackKind::Audio, name);
             fixture.add_on(track, constant(32_767, 32_767, 10.0), 0.0, 5.0);
         }
-        let mut out = vec![0.0; 16];
-        let peaks = mix_block(&fixture.project, &fixture.sources, 1.0, 1.0 / RATE, &mut out);
-        assert!(out.iter().all(|sample| *sample == 1.0));
-        assert!(peaks[0] > 1.0);
+        assert!(fixture.left(1.0, 16).iter().all(|sample| *sample == 1.0));
+        // Or held under the ceiling of the master bus.
+        fixture.project.master.limiter = vegars_core::MasterLimiter { enabled: true, ceiling_db: -6.0206 };
+        let limited = fixture.left(1.0, 48_000);
+        assert!(limited.iter().all(|sample| (0.4..0.502).contains(sample)));
+        assert!(near(limited[47_999], 0.5));
     }
 }
