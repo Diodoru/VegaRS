@@ -10,20 +10,20 @@ use std::thread;
 
 use crossbeam_channel::{Receiver, Sender};
 
-use vegars_core::{event_gain_at, Event, MediaId, Project, Time, Track, TrackKind};
+use vegars_core::{event_gain_at, AudioSource, Event, Project, Time, Track, TrackKind};
 
 use crate::pcm::{PcmSnapshot, PcmStore, PCM_RATE};
 use crate::stretch::time_stretch;
 
-/// Decoded audio of the media used by a project.
-pub type Sources = HashMap<MediaId, PcmSnapshot>;
+/// Decoded audio of the media used by a project, stream by stream.
+pub type Sources = HashMap<AudioSource, PcmSnapshot>;
 
-/// What identifies a stretched piece of audio: a media, a speed, and the
+/// What identifies a stretched piece of audio: a sound, a speed, and the
 /// part of the source an event plays (in whole seconds, so that small trims
 /// reuse what was computed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct StretchKey {
-    media: MediaId,
+    source: AudioSource,
     rate_bits: u64,
     /// First and last second of the source covered.
     seconds: (u64, u64),
@@ -39,7 +39,7 @@ impl StretchKey {
         let start = event.source_offset.as_secs_f64().max(0.0);
         let end = start + event.source_span().as_secs_f64();
         Some(Self {
-            media: event.media?,
+            source: event.audio_source()?,
             rate_bits: event.rate.to_bits(),
             seconds: (start.floor() as u64, end.ceil() as u64),
         })
@@ -107,7 +107,7 @@ impl StretchCache {
             .collect();
         self.ready.retain(|key, _| wanted.contains(key));
         for key in wanted {
-            let Some(source) = sources.get(&key.media) else { continue };
+            let Some(source) = sources.get(&key.source) else { continue };
             let (from, to) = key.frames();
             // Redo a piece computed while its source was still being decoded.
             let stale =
@@ -197,7 +197,7 @@ pub fn mix_block_with(
             if event_end <= low || event_start >= high {
                 continue;
             }
-            let Some(source) = event.media.and_then(|media| sources.get(&media)) else { continue };
+            let Some(source) = event.audio_source().and_then(|source| sources.get(&source)) else { continue };
             let level_start = event_level(track, event, start_time);
             let level_end = event_level(track, event, end_time);
             if level_start == 0.0 && level_end == 0.0 {
@@ -275,7 +275,7 @@ mod tests {
         /// Add an event playing `source` on `track`.
         fn add_on(&mut self, track: TrackId, source: PcmSnapshot, start: f64, length: f64) -> EventId {
             let media = self.project.add_media(format!("{}.wav", self.sources.len()), Time::from_secs(60), None, None);
-            self.sources.insert(media, source);
+            self.sources.insert(AudioSource::main(media), source);
             let spec = EventSpec {
                 name: "clip".into(),
                 media: Some(media),
@@ -315,6 +315,42 @@ mod tests {
         assert!(inside.as_chunks::<2>().0.iter().all(|frame| near(frame[0], 0.5) && near(frame[1], -0.25)));
         assert!(fixture.left(0.2, 64).iter().all(|sample| *sample == 0.0));
         assert!(fixture.left(4.0, 64).iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn events_play_the_stream_they_point_to() {
+        let mut fixture = Fixture::new();
+        let event = fixture.add(constant(16_384, 16_384, 10.0), 0.0, 5.0);
+        let media = fixture.project.event(event).unwrap().media.unwrap();
+        fixture.sources.insert(AudioSource { media, stream: Some(2) }, constant(8192, 8192, 10.0));
+        fixture.sources.insert(AudioSource { media, stream: Some(3) }, tone());
+        assert!(near(fixture.left(1.0, 8)[0], 0.5));
+
+        fixture.project.event_mut(event).unwrap().audio_stream = Some(2);
+        assert!(near(fixture.left(1.0, 8)[0], 0.25));
+        // A stream the file does not have is silent, not replaced by another.
+        fixture.project.event_mut(event).unwrap().audio_stream = Some(7);
+        assert!(near(fixture.left(1.0, 8)[0], 0.0));
+
+        // Two streams of one file, stretched alike, keep their own sound.
+        fixture.project.event_mut(event).unwrap().audio_stream = Some(2);
+        let second = fixture.project.add_track(TrackKind::Audio, "Audio 2");
+        let other = fixture.add_on(second, constant(0, 0, 1.0), 0.0, 5.0);
+        for (id, stream) in [(event, 2), (other, 3)] {
+            let event = fixture.project.event_mut(id).unwrap();
+            (event.media, event.audio_stream, event.rate) = (Some(media), Some(stream), 0.5);
+        }
+        let mut cache = StretchCache::default();
+        cache.prepare(&fixture.project, &fixture.sources, true);
+        assert_eq!(cache.ready.len(), 2);
+        let mut out = vec![0.0; PCM_RATE as usize];
+        fixture.project.track_mut(second).unwrap().mute = true;
+        mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 1.0, 1.0 / RATE, &mut out);
+        assert!(out.iter().all(|sample| (sample - 0.25).abs() < 0.01), "constant sound expected");
+        fixture.project.track_mut(second).unwrap().solo = true;
+        fixture.project.track_mut(second).unwrap().mute = false;
+        mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 1.0, 1.0 / RATE, &mut out);
+        assert!((pitch(&out) - 440.0).abs() < 12.0, "{} Hz", pitch(&out));
     }
 
     #[test]

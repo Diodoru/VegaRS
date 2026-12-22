@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
-use vegars_core::{MediaId, Project, Time};
+use vegars_core::{AudioSource, Project, Time};
 
 use crate::error::MediaError;
 use crate::mixer::{mix_block_with, Sources, StretchCache};
@@ -53,7 +53,7 @@ struct Shared {
 }
 
 enum Command {
-    Project(Box<Project>, HashMap<MediaId, Arc<PcmStore>>),
+    Project(Box<Project>, HashMap<AudioSource, Arc<PcmStore>>),
     Play { epoch: u64, from: f64, speed: f64 },
     Stop { epoch: u64 },
     Shutdown,
@@ -123,7 +123,7 @@ impl Output {
 /// Mixer thread: executes commands and keeps the ring buffer full while playing.
 fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, shared: Arc<Shared>, rate: u32) {
     let mut project: Option<Box<Project>> = None;
-    let mut stores: HashMap<MediaId, Arc<PcmStore>> = HashMap::new();
+    let mut stores: HashMap<AudioSource, Arc<PcmStore>> = HashMap::new();
     let mut sources = Sources::new();
     let mut stretched = StretchCache::default();
     // Timeline position (seconds) of the next block, and seconds per output frame.
@@ -144,7 +144,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             Some(Command::Project(new_project, new_stores)) => {
                 project = Some(new_project);
                 stores = new_stores;
-                sources = stores.iter().map(|(media, store)| (*media, store.snapshot())).collect();
+                sources = stores.iter().map(|(source, store)| (*source, store.snapshot())).collect();
                 // Start stretching right away, playing or not.
                 if let Some(project) = project.as_deref() {
                     stretched.prepare(project, &sources, false);
@@ -179,9 +179,9 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             continue;
         }
         // Sources still being decoded grow: refresh the views that are behind.
-        for (media, store) in &stores {
-            if sources.get(media).is_none_or(|snapshot| snapshot.frames() != store.frames()) {
-                sources.insert(*media, store.snapshot());
+        for (source, store) in &stores {
+            if sources.get(source).is_none_or(|snapshot| snapshot.frames() != store.frames()) {
+                sources.insert(*source, store.snapshot());
             }
         }
         stretched.prepare(project, &sources, false);
@@ -236,7 +236,7 @@ impl Core {
     }
 
     /// Give the mixer the project to play and the decoded audio of its media.
-    pub fn set_project(&self, project: Project, stores: HashMap<MediaId, Arc<PcmStore>>) {
+    pub fn set_project(&self, project: Project, stores: HashMap<AudioSource, Arc<PcmStore>>) {
         self.send(Command::Project(Box::new(project), stores));
     }
 
@@ -359,7 +359,7 @@ mod tests {
     const RATE: u32 = PCM_RATE;
 
     /// A project with one 10 s event whose left channel is 0.5 and right -0.25.
-    fn project() -> (Project, HashMap<MediaId, Arc<PcmStore>>) {
+    fn project() -> (Project, HashMap<AudioSource, Arc<PcmStore>>) {
         let mut project = Project::new("engine");
         let track = project.add_track(TrackKind::Audio, "Audio 1");
         let media = project.add_media("tone.wav", Time::from_secs(10), None, None);
@@ -372,7 +372,7 @@ mod tests {
         };
         project.add_event(track, spec).unwrap();
         let store = PcmStore::from_samples(&[16_384, -8192].repeat(RATE as usize * 10));
-        (project, HashMap::from([(media, Arc::new(store))]))
+        (project, HashMap::from([(AudioSource::main(media), Arc::new(store))]))
     }
 
     /// Call the output like a device would until `frames` frames were played
