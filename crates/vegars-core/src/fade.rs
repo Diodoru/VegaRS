@@ -41,6 +41,20 @@ impl FadeCurve {
     }
 }
 
+impl FadeCurve {
+    /// Area under [`eval`](Self::eval) from 0 to `x` (clamped to `0..=1`).
+    pub fn integral(self, x: f64) -> f64 {
+        let x = x.clamp(0.0, 1.0);
+        match self {
+            FadeCurve::Linear => x * x / 2.0,
+            FadeCurve::Fast => x * x - x * x * x / 3.0,
+            FadeCurve::Slow => x * x * x / 3.0,
+            FadeCurve::Smooth => x * x * x - x * x * x * x / 2.0,
+            FadeCurve::Sharp => x / 2.0 + ((2.0 * x - 1.0).powi(4) - 1.0) / 16.0,
+        }
+    }
+}
+
 /// A fade handle at one end of an event.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fade {
@@ -74,6 +88,18 @@ mod tests {
                 assert!(value + 1e-6 >= previous, "{curve:?} not monotonic at {step}");
                 previous = value;
             }
+        }
+    }
+
+    #[test]
+    fn integrals_are_the_areas_under_the_curves() {
+        for curve in FadeCurve::ALL {
+            let mut area = 0.0;
+            for step in 0..1000 {
+                assert!((curve.integral(f64::from(step) / 1000.0) - area).abs() < 1e-5, "{curve:?} at {step}");
+                area += f64::from(curve.eval((step as f32 + 0.5) / 1000.0)) / 1000.0;
+            }
+            assert!((curve.integral(1.0) - area).abs() < 1e-5, "{curve:?}");
         }
     }
 

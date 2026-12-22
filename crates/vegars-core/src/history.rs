@@ -243,6 +243,27 @@ pub enum Edit {
     ResetRate {
         ids: Vec<EventId>,
     },
+    /// Give video events a velocity envelope.
+    AddVelocity {
+        ids: Vec<EventId>,
+    },
+    ClearVelocity {
+        ids: Vec<EventId>,
+    },
+    /// Add (`index` is `None`) or move a velocity keyframe.
+    SetVelocityPoint {
+        id: EventId,
+        index: Option<usize>,
+        point: EnvelopePoint,
+    },
+    RemoveVelocityPoint {
+        id: EventId,
+        index: usize,
+    },
+    OffsetVelocity {
+        id: EventId,
+        delta: f32,
+    },
     SetPreservePitch {
         ids: Vec<EventId>,
         preserve: bool,
@@ -348,6 +369,10 @@ impl Edit {
             Edit::ResetLevel { .. } => "Reset Level",
             Edit::ReverseEvents { .. } => "Reverse",
             Edit::ResetRate { .. } => "Reset Rate",
+            Edit::AddVelocity { .. } => "Insert Velocity Envelope",
+            Edit::ClearVelocity { .. } => "Delete Velocity Envelope",
+            Edit::SetVelocityPoint { .. } | Edit::OffsetVelocity { .. } => "Velocity",
+            Edit::RemoveVelocityPoint { .. } => "Delete Velocity Point",
             Edit::SetPreservePitch { .. } => "Preserve Pitch",
             Edit::Slip { .. } => "Slip",
             Edit::Group { .. } => "Group",
@@ -439,6 +464,13 @@ impl Edit {
             Edit::ResetLevel { ids } => ops::reset_level(project, ids)?,
             Edit::ReverseEvents { ids } => ops::reverse_events(project, ids)?,
             Edit::ResetRate { ids } => ops::reset_rate(project, ids)?,
+            Edit::AddVelocity { ids } => ops::velocity::add_velocity(project, ids)?,
+            Edit::ClearVelocity { ids } => ops::velocity::clear_velocity(project, ids)?,
+            Edit::SetVelocityPoint { id, index, point } => {
+                ops::velocity::set_velocity_point(project, *id, *index, *point)?;
+            }
+            Edit::RemoveVelocityPoint { id, index } => ops::velocity::remove_velocity_point(project, *id, *index)?,
+            Edit::OffsetVelocity { id, delta } => ops::velocity::offset_velocity(project, *id, *delta)?,
             Edit::SetPreservePitch { ids, preserve } => ops::set_preserve_pitch(project, ids, *preserve)?,
             Edit::Slip { ids, delta } => ops::slip_events(project, ids, *delta)?,
             Edit::Group { ids } => {

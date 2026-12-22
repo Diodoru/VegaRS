@@ -27,12 +27,11 @@ pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<E
     right.id = new_id;
     right.start = at;
     right.length = left.end() - at;
-    // The part that plays the later source material restarts from the cut.
-    let source_at_cut = left.source_time_at(at);
+    // Both parts keep showing what they did: the right one skips what comes
+    // before the cut, and the left one, when it is reversed, what comes after.
+    right.skip_source(at - left.start);
     if left.reversed {
-        left.source_offset = source_at_cut;
-    } else {
-        right.source_offset = source_at_cut;
+        left.source_offset += right.length.scale(left.rate);
     }
     right.fade_in.length = Time::ZERO;
     right.transition = None;

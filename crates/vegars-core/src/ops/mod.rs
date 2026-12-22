@@ -14,6 +14,7 @@ pub mod settings;
 pub mod split;
 pub mod track;
 pub mod transition;
+pub mod velocity;
 
 pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
 pub use edit::{
