@@ -678,6 +678,7 @@ pub fn same_content(a: &Project, b: &Project) -> bool {
     crate::audio::same_tracks(a, b)
         && a.markers == b.markers
         && a.regions == b.regions
+        && a.settings == b.settings
         && a.media.len() == b.media.len()
 }
 
@@ -704,6 +705,7 @@ fn label_fr(label: &str) -> &str {
         "Duplicate Track" => "Dupliquer la piste",
         "Rename Track" => "Renommer la piste",
         "Track Color" => "Couleur de la piste",
+        "Project Properties" => "Propriétés du projet",
         "Reverse" => "Inverser",
         "Reset Rate" => "Vitesse 1.0x",
         "Preserve Pitch" => "Conserver la hauteur",
@@ -746,6 +748,7 @@ fn label_fr(label: &str) -> &str {
 /// French description of an edit error for the status bar.
 fn describe(error: &EditError) -> String {
     match error {
+        EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
         EditError::InvalidLength => "longueur invalide".to_owned(),
@@ -764,7 +767,7 @@ fn describe(error: &EditError) -> String {
 mod tests {
     use std::time::Duration;
 
-    use vegars_core::EventSpec;
+    use vegars_core::{EventSpec, ProjectSettings};
 
     use super::*;
 
@@ -863,6 +866,12 @@ mod tests {
         assert!(!editor.is_dirty());
 
         editor.apply(Edit::SetFadeIn { id, length: secs(1.0) });
+        assert!(editor.is_dirty());
+        editor.undo();
+        assert!(!editor.is_dirty());
+
+        let settings = ProjectSettings { width: 1280, height: 720, ..editor.project.settings };
+        editor.apply(Edit::SetProjectSettings { settings });
         assert!(editor.is_dirty());
         editor.undo();
         assert!(!editor.is_dirty());

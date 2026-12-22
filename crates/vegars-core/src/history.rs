@@ -17,7 +17,7 @@ use crate::fade::FadeCurve;
 use crate::fx::VideoFx;
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
 use crate::ops;
-use crate::project::Project;
+use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
 use crate::track::TrackKind;
 use crate::transform::{Transform2D, TransformKey};
@@ -69,6 +69,10 @@ pub enum Edit {
     SetTrackLevel {
         track: TrackId,
         level: f32,
+    },
+    /// Frame size, frame rate and sample rate of the project.
+    SetProjectSettings {
+        settings: ProjectSettings,
     },
     InsertEvent {
         track: TrackId,
@@ -232,6 +236,7 @@ impl Edit {
             Edit::SetTrackMute { .. } => "Mute Track",
             Edit::SetTrackSolo { .. } => "Solo Track",
             Edit::SetTrackLevel { .. } => "Track Level",
+            Edit::SetProjectSettings { .. } => "Project Properties",
             Edit::InsertEvent { .. } => "Insert Event",
             Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
             Edit::InsertGenerated { .. } => "Insert Generated Media",
@@ -286,6 +291,7 @@ impl Edit {
             Edit::SetTrackLevel { track, level } => {
                 project.track_mut(*track)?.level = level.max(0.0);
             }
+            Edit::SetProjectSettings { settings } => ops::set_project_settings(project, *settings)?,
             Edit::InsertEvent { track, spec } => {
                 ops::insert_event(project, *track, spec.clone())?;
             }
@@ -747,6 +753,7 @@ mod tests {
             Edit::SetTrackMute { track, mute: true },
             Edit::SetTrackSolo { track, solo: true },
             Edit::SetTrackLevel { track, level: 0.5 },
+            Edit::SetProjectSettings { settings: ProjectSettings { width: 1280, height: 720, ..Default::default() } },
             Edit::RenameTrack { track, name: "Main".into() },
             Edit::SetTrackColor { track, color: [9, 9, 9] },
             Edit::DuplicateTrack { track },
