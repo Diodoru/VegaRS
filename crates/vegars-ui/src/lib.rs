@@ -16,6 +16,7 @@ pub mod dock;
 pub mod editor;
 pub mod icons;
 pub mod import;
+pub mod logs;
 pub mod panels;
 pub mod placeholder;
 pub mod preview_gpu;
@@ -31,4 +32,4 @@ pub mod thumbs;
 pub mod timeline;
 pub mod transport;
 
-pub use app::{run, VegarsApp};
+pub use app::{run, show_failure, VegarsApp};

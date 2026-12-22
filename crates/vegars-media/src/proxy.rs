@@ -328,7 +328,10 @@ fn run(shared: &Shared) {
         match shared.proxy_of(&media, frames, size, round) {
             Ok(Some(path)) => shared.set(round, &media, ProxyState::Ready(path)),
             Ok(None) => {}
-            Err(_) => shared.set(round, &media, ProxyState::Failed),
+            Err(error) => {
+                tracing::warn!(media = %media.display(), %error, "no proxy");
+                shared.set(round, &media, ProxyState::Failed);
+            }
         }
     }
 }
