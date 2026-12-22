@@ -541,6 +541,48 @@ mod tests {
     }
 
     #[test]
+    fn audio_on_disk_sounds_the_same_in_every_direction_and_speed() {
+        // Twenty seconds that never repeat, with memory for a second and a half.
+        let samples: Vec<i16> =
+            (0..960_000_u64).flat_map(|n| [(n * n / 7 % 30_011) as i16, (n * 13 % 28_001) as i16 - 14_000]).collect();
+        let path = crate::testutil::temp_path("mixed");
+        let file = std::fs::File::options().read(true).write(true).create_new(true).open(&path).unwrap();
+        let chunks = Arc::new(crate::chunks::ChunkCache::with_budget(5 * crate::pcm::CHUNK_BYTES));
+        let on_disk = PcmStore::on_disk(file, Arc::clone(&chunks));
+        let mut writer = crate::pcm::PcmWriter::new(&on_disk);
+        writer.push(&samples);
+        writer.finish();
+
+        let mut fixture = Fixture::new();
+        fixture.add(PcmStore::from_samples(&samples).snapshot(), 0.0, 8.0);
+        let stretched = fixture.add(PcmStore::from_samples(&samples).snapshot(), 8.0, 4.0);
+        let reversed = fixture.add(PcmStore::from_samples(&samples).snapshot(), 12.0, 8.0);
+        fixture.project.event_mut(stretched).unwrap().rate = 1.7;
+        fixture.project.event_mut(reversed).unwrap().reversed = true;
+        let render = |fixture: &Fixture| {
+            let mut cache = StretchCache::default();
+            cache.prepare(&fixture.project, &fixture.sources, true);
+            let mut all = Vec::new();
+            for (from, speed) in [(0.0, 1.0), (20.0, -1.0), (0.0, 4.0), (20.0, -4.0)] {
+                let mut position: f64 = from;
+                while (0.0..=20.0).contains(&position) {
+                    let mut out = [0.0; 512];
+                    let step = speed / RATE;
+                    mix_block_with(&fixture.project, &fixture.sources, Some(&cache), position, step, &mut out);
+                    all.extend(out);
+                    position += step * 256.0;
+                }
+            }
+            all
+        };
+        let expected = render(&fixture);
+        fixture.sources.values_mut().for_each(|source| *source = on_disk.snapshot());
+        assert!(render(&fixture) == expected);
+        assert!(chunks.bytes() <= 5 * crate::pcm::CHUNK_BYTES);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_cut_is_exact_whatever_the_block_size_and_the_direction() {
         // The same sound split at 1 s and 2.0001 s, off any block boundary.
         let mut fixture = Fixture::new();
