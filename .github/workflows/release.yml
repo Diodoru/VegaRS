@@ -1,0 +1,64 @@
+name: Release
+
+# A tag such as v1.2.0 builds the archive for Windows and prepares a draft
+# release, to be read again and published by hand. Started by hand, from the
+# Actions tab, it only builds the archive: a rehearsal.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # The same as in ci.yml.
+  RUST_VERSION: "1.100.1"
+
+jobs:
+  windows:
+    name: Windows archive
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      # To create the draft release.
+      contents: write
+    env:
+      LIBCLANG_PATH: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install FFmpeg
+        uses: ./.github/actions/ffmpeg
+
+      - name: Install Rust
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal
+          rustup default $env:RUST_VERSION
+
+      # Nothing is cached: what is released is built from scratch.
+      - name: Build the archive
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+        run: ./scripts/package.ps1 -Tag $env:TAG
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-archive
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error
+
+      - name: Prepare the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          $files = Get-ChildItem dist -File | Where-Object Extension -in '.zip', '.sha256'
+          gh release create $env:TAG $files.FullName --repo $env:GITHUB_REPOSITORY --draft --verify-tag --generate-notes --title "VegaRS $env:TAG"
+          if ($LASTEXITCODE -ne 0) { throw "the release could not be created" }
