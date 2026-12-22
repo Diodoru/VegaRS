@@ -47,7 +47,14 @@ impl Preset {
         let frame_rate = self.frame_rate.unwrap_or(project.settings.frame_rate);
         let pixels_per_second = f64::from(width) * f64::from(height) * frame_rate.as_f64();
         let video_bitrate = (pixels_per_second * 0.1).clamp(1_000_000.0, 40_000_000.0) as usize;
-        ExportSettings { width, height, frame_rate, video_bitrate, audio_bitrate: 192_000 }
+        ExportSettings {
+            width,
+            height,
+            frame_rate,
+            video_bitrate,
+            audio_bitrate: 192_000,
+            audio_rate: project.settings.sample_rate,
+        }
     }
 }
 
@@ -314,6 +321,9 @@ mod tests {
 
         let source = PRESETS[4].settings(&project);
         assert_eq!((source.width, source.height, source.frame_rate), (1278, 720, FrameRate::NTSC_29_97));
+        assert_eq!(source.audio_rate, 48_000);
+        project.settings.sample_rate = 44_100;
+        assert!(PRESETS.iter().all(|preset| preset.settings(&project).audio_rate == 44_100));
         let full_hd = PRESETS[0].settings(&project);
         assert_eq!((full_hd.width, full_hd.height, full_hd.frame_rate), (1920, 1080, FrameRate::FPS_60));
         assert!(full_hd.video_bitrate > PRESETS[2].settings(&project).video_bitrate);
