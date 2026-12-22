@@ -13,10 +13,14 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
+use vegars_media::encoders::FALLBACK;
 use vegars_media::mixer::{mix_block_with, Sources, StretchCache};
-use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
+use vegars_media::{
+    ExportSettings, FramePool, Mp4Encoder, PcmStore, RateControl, VideoEncoder, VideoFrame, EXPORT_AUDIO_RATE,
+};
 
 use crate::compositor::{Compositor, FrameSource};
+use crate::readback::Nv12Readback;
 use crate::scene::build_scene;
 
 /// A named choice of frame size, frame rate and bit rate.
@@ -51,8 +55,8 @@ impl Preset {
             width,
             height,
             frame_rate,
-            encoder: vegars_media::encoders::FALLBACK,
-            rate: vegars_media::RateControl::Bitrate(video_bitrate),
+            encoder: FALLBACK,
+            rate: RateControl::Bitrate(video_bitrate),
             audio_bitrate: 192_000,
             audio_rate: project.settings.sample_rate,
         }
@@ -85,7 +89,7 @@ pub struct Progress {
     frames_total: AtomicU64,
     cancelled: AtomicBool,
     /// The video encoder in use, once the export has started.
-    encoder: OnceLock<vegars_media::VideoEncoder>,
+    encoder: OnceLock<VideoEncoder>,
 }
 
 impl Progress {
@@ -104,7 +108,7 @@ impl Progress {
 
     /// The video encoder in use, once known. It is not the one asked for when
     /// that one does not work.
-    pub fn encoder(&self) -> Option<vegars_media::VideoEncoder> {
+    pub fn encoder(&self) -> Option<VideoEncoder> {
         self.encoder.get().copied()
     }
 
@@ -175,7 +179,7 @@ fn render_to_file(
     let _ = progress.encoder.set(encoder.video_encoder());
     let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
-    let mut readback = crate::readback::Nv12Readback::new(device, queue, (settings.width, settings.height));
+    let mut readback = Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
@@ -279,8 +283,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use vegars_core::{ops, EventContent, EventSpec, TrackKind};
-    use vegars_media::encoders::FALLBACK;
-    use vegars_media::{probe, RateControl, VideoReader};
+    use vegars_media::{probe, VideoReader};
 
     use super::*;
     use crate::testutil::device;
