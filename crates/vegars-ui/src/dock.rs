@@ -4,6 +4,7 @@
 //! +--------------------------+--------------------------+-----+
 //! | Explorer | Project Media |                          |  M  |
 //! | Transitions | Video FX   |     Preview monitor      |  a  |
+//! | Trimmer                  |                          |     |
 //! |                          |     transport, timecode  |  s  |
 //! +--------------------------+--------------------------+--t--+
 //! |                       Timeline                            |
@@ -20,10 +21,11 @@ use crate::import::Placement;
 use crate::panels::explorer::{ExplorerAction, ExplorerState};
 use crate::panels::media::MediaPanelState;
 use crate::panels::meter::MeterState;
-use crate::panels::{explorer, media, meter, preview, transitions, video_fx};
+use crate::panels::{explorer, media, meter, preview, transitions, trimmer, video_fx};
 use crate::preview_gpu::PreviewRenderer;
 use crate::theme;
 use crate::timeline::TimelinePanel;
+use crate::trimmer::{TrimRequest, Trimmer};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Tab {
@@ -31,6 +33,7 @@ pub enum Tab {
     ProjectMedia,
     Transitions,
     VideoFx,
+    Trimmer,
     Preview,
     MasterBus,
     Timeline,
@@ -43,6 +46,7 @@ impl Tab {
             Tab::ProjectMedia => "Médias du projet",
             Tab::Transitions => "Transitions",
             Tab::VideoFx => "Effets / Pan-Crop",
+            Tab::Trimmer => "Trimmer",
             Tab::Preview => "Aperçu vidéo",
             Tab::MasterBus => "Master",
             Tab::Timeline => "Timeline",
@@ -51,13 +55,14 @@ impl Tab {
 
     /// Tabs whose content paints edge to edge, without padding.
     fn is_canvas(self) -> bool {
-        matches!(self, Tab::Timeline | Tab::Preview | Tab::MasterBus)
+        matches!(self, Tab::Timeline | Tab::Preview | Tab::MasterBus | Tab::Trimmer)
     }
 }
 
 /// The default arrangement of the tabs.
 pub fn default_layout() -> DockState<Tab> {
-    let mut state = DockState::new(vec![Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx]);
+    let mut state =
+        DockState::new(vec![Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx, Tab::Trimmer]);
     let surface = state.main_surface_mut();
     let [top, _timeline] = surface.split_below(NodeIndex::root(), 0.46, vec![Tab::Timeline]);
     let [_tabs, preview] = surface.split_right(top, 0.36, vec![Tab::Preview]);
@@ -66,8 +71,16 @@ pub fn default_layout() -> DockState<Tab> {
 }
 
 impl Tab {
-    pub const ALL: [Tab; 7] =
-        [Tab::Explorer, Tab::ProjectMedia, Tab::Transitions, Tab::VideoFx, Tab::Preview, Tab::MasterBus, Tab::Timeline];
+    pub const ALL: [Tab; 8] = [
+        Tab::Explorer,
+        Tab::ProjectMedia,
+        Tab::Transitions,
+        Tab::VideoFx,
+        Tab::Trimmer,
+        Tab::Preview,
+        Tab::MasterBus,
+        Tab::Timeline,
+    ];
 }
 
 /// A layout as text, to keep in the user configuration. The format is RON
@@ -107,6 +120,7 @@ pub struct Panels {
     /// GPU renderer of the preview monitor; `None` without a `wgpu` device.
     pub preview: Option<PreviewRenderer>,
     pub meter: MeterState,
+    pub trimmer: Trimmer,
 }
 
 struct Viewer<'a> {
@@ -133,6 +147,7 @@ impl TabViewer for Viewer<'_> {
                     let placement = Placement { at: self.editor.cursor, track_index: None };
                     self.editor.import_media(path, Some(placement));
                 }
+                Some(ExplorerAction::Trim(path)) => self.editor.trim_request = Some(TrimRequest::whole(path)),
                 Some(ExplorerAction::OpenProject(path)) => {
                     self.editor.leave_request = Some(Leave::Open(path));
                 }
@@ -141,6 +156,9 @@ impl TabViewer for Viewer<'_> {
             Tab::ProjectMedia => media::show(ui, self.editor, &mut self.panels.media),
             Tab::Transitions => transitions::show(ui, self.editor),
             Tab::VideoFx => video_fx::show(ui, self.editor, self.now),
+            Tab::Trimmer => {
+                trimmer::show(ui, &mut self.panels.trimmer, self.panels.preview.as_ref(), self.editor, self.now);
+            }
             Tab::Preview => preview::show(ui, self.editor, self.now, self.panels.preview.as_mut()),
             Tab::MasterBus => meter::show(ui, &mut self.panels.meter, self.editor, self.now),
             Tab::Timeline => self.panels.timeline.show(ui, self.editor, self.now),
@@ -231,6 +249,7 @@ mod tests {
                 Tab::ProjectMedia,
                 Tab::Transitions,
                 Tab::VideoFx,
+                Tab::Trimmer,
                 Tab::Preview,
                 Tab::MasterBus,
                 Tab::Timeline

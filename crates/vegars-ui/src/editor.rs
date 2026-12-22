@@ -16,7 +16,7 @@ use vegars_core::{
 use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks, ProxyLibrary};
 
 use crate::demo;
-use crate::import::{self, Placement};
+use crate::import::{self, Part, Placement};
 use crate::placeholder;
 use crate::relink::Relinks;
 use crate::shortcut_keys::Keymap;
@@ -24,6 +24,7 @@ use crate::snap;
 use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
 use crate::transport::{Clock, Direction, PlaybackClock};
+use crate::trimmer::TrimRequest;
 
 /// Snapping distance, in screen pixels.
 pub const SNAP_PIXELS: f32 = 9.0;
@@ -84,6 +85,8 @@ pub struct Editor {
     pub snapping: bool,
     /// Loop playback over the time selection (`Q`).
     pub loop_playback: bool,
+    /// What to open in the Trimmer at the next frame.
+    pub trim_request: Option<TrimRequest>,
     /// Set when the Event FX / Pan-Crop tab should be brought to the front.
     pub focus_fx: bool,
     /// Show the level envelopes on the events (`V`).
@@ -137,6 +140,7 @@ impl Editor {
             settings_offer: None,
             snapping: true,
             loop_playback: false,
+            trim_request: None,
             focus_fx: false,
             show_envelopes: true,
             keymap: Keymap::default(),
@@ -417,6 +421,31 @@ impl Editor {
         self.status = on_off("Aimantation", self.snapping);
     }
 
+    /// `I`: the time selection starts at the cursor (or at the playhead while
+    /// playing). It ends where it did, or at the end of the project.
+    pub fn mark_in(&mut self, now: Instant) {
+        let start = self.quantize(self.playhead(now));
+        let end = self.time_selection.map(|selection| selection.1).filter(|end| *end > start);
+        self.select_time(start, end.unwrap_or_else(|| self.project.duration()));
+    }
+
+    /// `O`: the time selection ends at the cursor. It starts where it did, or
+    /// at the start of the project.
+    pub fn mark_out(&mut self, now: Instant) {
+        let end = self.quantize(self.playhead(now));
+        let start = self.time_selection.map(|selection| selection.0).filter(|start| *start < end);
+        self.select_time(start.unwrap_or(Time::ZERO), end);
+    }
+
+    fn select_time(&mut self, start: Time, end: Time) {
+        if start < end {
+            self.time_selection = Some((start, end));
+            self.status = "Sélection temporelle".to_owned();
+        } else {
+            self.status = "Sélection temporelle : rien à sélectionner de ce côté du curseur".to_owned();
+        }
+    }
+
     /// `Q`.
     pub fn toggle_loop(&mut self) {
         self.loop_playback = !self.loop_playback;
@@ -531,6 +560,20 @@ impl Editor {
         if self.adapt_to_first_video && !had_video {
             self.offer_settings_of(path);
         }
+    }
+
+    /// Place a part of a file the media library knows on the timeline.
+    pub fn insert_part(&mut self, part: &Part, placement: Placement) -> bool {
+        let Some(asset) = self.library.get(&part.path) else { return false };
+        let had_video = self.project.media.iter().any(|media| is_video(media));
+        let (inserted, info) = (part.clone(), asset.info.clone());
+        let done = self.apply_with("Insérer depuis le Trimmer", move |project| {
+            import::place_part(project, &inserted, &info, placement).map(|_| ())
+        });
+        if done && self.adapt_to_first_video && !had_video {
+            self.offer_settings_of(&part.path);
+        }
+        done
     }
 
     /// Offer to give the project the frame size and rate of the video at
