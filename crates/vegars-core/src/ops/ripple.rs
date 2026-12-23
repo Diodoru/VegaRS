@@ -98,13 +98,9 @@ pub(crate) fn close_gaps(project: &mut Project, gaps: &[Gap]) {
     let mut spans: BTreeMap<Option<TrackId>, Vec<(Time, Time)>> = BTreeMap::new();
     for set in sets {
         let tracks: HashSet<TrackId> = set.iter().map(|gap| gap.track).collect();
-        let groups: HashSet<GroupId> = set.iter().filter_map(|gap| gap.group).collect();
         let mut empty = merge_spans(set.iter().map(|gap| (gap.start, gap.end)).collect());
         for event in project.tracks.iter().filter(|track| tracks.contains(&track.id)).flat_map(|track| &track.events) {
-            // The rest of a trimmed clip is no obstacle to it.
-            if event.group.is_none_or(|group| !groups.contains(&group)) {
-                empty = without(empty, event.start, event.end());
-            }
+            empty = without(empty, event.start, event.end());
         }
         match scope {
             RippleScope::AllTracks => spans.entry(None).or_default().extend(empty),
@@ -409,7 +405,7 @@ mod tests {
             let mut end = project.clone();
             trim_end_to(&mut end, &[picture], secs(4.0)).unwrap();
             assert_eq!([title, next].map(|id| span(&end, id)), [(2.0, 4.0), (4.0, 9.0)], "{scope:?}");
-            // The title is over by then: it stays where it is.
+            // The title is over by then, and nothing is cut on its track.
             let mut start = project.clone();
             trim_start_to(&mut start, &[picture], secs(6.0)).unwrap();
             assert_eq!([picture, title, next].map(|id| span(&start, id)), [(0.0, 4.0), (2.0, 5.0), (4.0, 9.0)]);
@@ -433,5 +429,18 @@ mod tests {
             delete_events(&mut deleted, &[clips[0][0], clips[1][0]]).unwrap();
             assert_eq!(clips[2].map(|id| span(&deleted, id)), [(0.0, 5.0); 2], "{scope:?}");
         }
+    }
+
+    #[test]
+    fn trimming_never_puts_a_sound_on_top_of_another() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let picture = add(&mut project, video, 0.0, 10.0);
+        let sounds = [add(&mut project, audio, 0.0, 4.0), add(&mut project, audio, 4.0, 8.0)];
+        group_events(&mut project, &[picture, sounds[0], sounds[1]]).unwrap();
+        let next = add(&mut project, audio, 12.0, 5.0);
+        project.auto_ripple = true;
+        trim_end_to(&mut project, &[picture], secs(2.0)).unwrap();
+        assert_eq!([sounds[0], sounds[1], next].map(|id| span(&project, id)), [(0.0, 2.0), (2.0, 10.0), (10.0, 15.0)]);
     }
 }
