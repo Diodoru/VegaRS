@@ -7,7 +7,7 @@ use crate::error::{EditError, EditResult};
 use crate::event::{Event, MAX_RATE, MIN_RATE};
 use crate::fade::FadeCurve;
 use crate::ids::{EventId, TrackId};
-use crate::ops::ripple;
+use crate::ops::ripple::{self, Gap};
 use crate::project::Project;
 use crate::time::Time;
 
@@ -79,14 +79,14 @@ pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> 
 /// Drag the right edge of an event to `new_end`. With auto-ripple on,
 /// downstream events follow the edge.
 pub fn trim_event_end(project: &mut Project, id: EventId, new_end: Time) -> EditResult<()> {
-    resize_end(project, id, new_end, false)
+    resize_end_with_ripple(project, id, new_end, false)
 }
 
 /// `Ctrl` + drag the right edge: the event keeps the same source material
 /// and plays it faster or slower to fit its new length. The resulting rate
 /// must stay within 0.25x-4x.
 pub fn stretch_event_end(project: &mut Project, id: EventId, new_end: Time) -> EditResult<()> {
-    resize_end(project, id, new_end, true)
+    resize_end_with_ripple(project, id, new_end, true)
 }
 
 /// `Ctrl` + drag the left edge: like [`stretch_event_end`], but the end of
@@ -111,10 +111,19 @@ pub fn stretch_event_start(project: &mut Project, id: EventId, new_start: Time) 
     Ok(())
 }
 
+fn resize_end_with_ripple(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
+    let (track, old_end) =
+        project.find_event(id).map(|(track, event)| (track.id, event.end())).ok_or(EditError::EventNotFound(id))?;
+    resize_end(project, id, new_end, stretch)?;
+    if let Some(targets) = ripple::targets(project, &[track]) {
+        ripple::shift_after(project, &targets, old_end, new_end - old_end, &HashSet::from([id]));
+    }
+    Ok(())
+}
+
 fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
-    let (track_id, event) =
-        project.find_event(id).map(|(track, event)| (track.id, event)).ok_or(EditError::EventNotFound(id))?;
-    let (old_end, old_length) = (event.end(), event.length);
+    let event = project.event(id).ok_or(EditError::EventNotFound(id))?;
+    let old_length = event.length;
     let new_length = new_end - event.start;
     if new_length <= Time::ZERO {
         return Err(EditError::InvalidLength);
@@ -137,10 +146,6 @@ fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) 
     event.length = new_length;
     event.rate = rate;
     event.clamp_fades();
-
-    if let Some(targets) = ripple::targets(project, &[track_id]) {
-        ripple::shift_after(project, &targets, old_end, new_end - old_end, &HashSet::from([id]));
-    }
     Ok(())
 }
 
@@ -202,23 +207,26 @@ fn events_around(project: &Project, ids: &[EventId], at: Time) -> EditResult<Vec
 /// cursor is removed. With auto-ripple on, each trimmed event and what
 /// follows it move back to close the gap.
 pub fn trim_start_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
+    let mut gaps = Vec::new();
     for id in events_around(project, ids, at)? {
-        let (track, old_start) =
-            project.find_event(id).map(|(track, event)| (track.id, event.start)).ok_or(EditError::EventNotFound(id))?;
+        let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
+        gaps.push(Gap { track: track.id, group: event.group, start: event.start, end: at });
         trim_event_start(project, id, at)?;
-        if let Some(targets) = ripple::targets(project, &[track]) {
-            ripple::shift_after(project, &targets, at, old_start - at, &HashSet::new());
-        }
     }
+    ripple::close_gaps(project, &gaps);
     Ok(())
 }
 
 /// Trim the end of the events back to `at` (`Alt+]`): what is after the
 /// cursor is removed. With auto-ripple on, what follows closes the gap.
 pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
+    let mut gaps = Vec::new();
     for id in events_around(project, ids, at)? {
-        trim_event_end(project, id, at)?;
+        let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
+        gaps.push(Gap { track: track.id, group: event.group, start: at, end: event.end() });
+        resize_end(project, id, at, false)?;
     }
+    ripple::close_gaps(project, &gaps);
     Ok(())
 }
 

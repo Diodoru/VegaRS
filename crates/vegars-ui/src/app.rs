@@ -1,7 +1,7 @@
 //! The application: menu bar, toolbar, docked workspace and status bar.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
@@ -31,6 +31,10 @@ use crate::shortcuts_dialog::ShortcutsDialog;
 use crate::silences::SilencesDialog;
 use crate::theme;
 
+/// Longest time between two frames: what is done now and then, such as backing
+/// up the project, is done while drawing.
+const HEARTBEAT: Duration = Duration::from_secs(5);
+
 /// Answer to the "unsaved changes" question.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CloseChoice {
@@ -40,6 +44,8 @@ enum CloseChoice {
 }
 
 pub struct VegarsApp {
+    /// The title of the window.
+    title: String,
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
@@ -123,6 +129,7 @@ impl VegarsApp {
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
+            title: String::new(),
             editor,
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
@@ -701,12 +708,18 @@ impl eframe::App for VegarsApp {
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
         egui::Panel::top("toolbar").show(ui, |ui| self.toolbar(ui));
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui, now));
+        let status = self.editor.status.clone();
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(theme::TIMELINE_BG))
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
         self.panels.scopes.update(self.panels.preview.as_mut());
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        // Only when it changes: each command to the window draws one more frame.
+        let title = format!("VegaRS — {}", self.editor.project.name);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.properties.ui(&ctx, &mut self.editor);
         relink::show(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.relinks.retry_failed) {
@@ -725,7 +738,8 @@ impl eframe::App for VegarsApp {
         self.silences.ui(&ctx, &mut self.editor);
         self.attributes.ui(&ctx, &mut self.editor);
         self.shortcuts.ui(&ctx, &mut self.editor);
-        if std::mem::take(&mut self.editor.focus_fx) {
+        let focused = std::mem::take(&mut self.editor.focus_fx);
+        if focused {
             if let Some(tab) = self.dock.find_tab(&Tab::VideoFx) {
                 // The tab was just found: it exists.
                 self.dock.set_active_tab(tab).ok();
@@ -737,10 +751,14 @@ impl eframe::App for VegarsApp {
         }
         self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
-        if self.editor.is_playing() || self.panels.trimmer.editor.is_playing() {
-            // The playhead and timecode are derived from the clock every frame.
+        let playing = self.editor.is_playing() || self.panels.trimmer.editor.is_playing();
+        // The playhead and timecode are derived from the clock every frame. And
+        // what was said or shown once this frame was drawn takes another one.
+        if playing || focused || self.editor.status != status {
             ctx.request_repaint();
         }
+        // Nothing is drawn while nothing happens, yet backups must go on.
+        ctx.request_repaint_after(HEARTBEAT);
     }
 
     fn on_exit(&mut self) {
