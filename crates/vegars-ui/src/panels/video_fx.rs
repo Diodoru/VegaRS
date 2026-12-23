@@ -233,7 +233,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
                 // An animated event is edited through its keyframes: changing
                 // a value sets one at the cursor.
                 let edit = if keys.is_empty() {
-                    Edit::SetEventTransform { ids: ids.to_vec(), transform }
+                    Edit::ChangeEventTransform { ids: ids.to_vec(), from: current, to: transform }
                 } else {
                     Edit::SetTransformKey { id: first_id, key: key(transform, cursor.interpolation) }
                 };
@@ -569,7 +569,7 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
         let same_text = matches!((&edited, content),
             (EventContent::Text { text, .. }, EventContent::Text { text: before, .. }) if text == before);
         let edit = if same_text {
-            Edit::SetTitleLook { ids: ids.to_vec(), look: edited }
+            Edit::ChangeTitleLook { ids: ids.to_vec(), from: content.clone(), to: edited }
         } else {
             Edit::SetEventContent { id, content: edited }
         };
@@ -708,7 +708,8 @@ mod tests {
 
         for exposure in [0.2, 0.6, 1.0] {
             let fx = VideoFx { exposure, ..Default::default() };
-            editor.apply_live(Edit::SetEventFx { ids: vec![id], fx }, key);
+            let from = Box::default();
+            editor.apply_live(Edit::ChangeEventFx { ids: vec![id], from, to: Box::new(fx) }, key);
         }
         editor.end_live();
         assert_eq!(editor.project.event(id).unwrap().fx.exposure, 1.0);
