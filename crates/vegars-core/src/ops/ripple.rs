@@ -57,12 +57,8 @@ pub(crate) fn shift_after(
             // What stays keeps its automation: that of the rest starts after it.
             let staying = track.events.iter().filter(|event| event.start < from && !exclude.contains(&event.id));
             let held = staying.map(Event::end).max().unwrap_or(Time::ZERO);
-            // Where what moves began: those left out may have moved already.
-            let began = |event: &Event| match exclude.contains(&event.id) {
-                true => Some(event.start - delta).filter(|start| *start >= from),
-                false => Some(event.start).filter(|start| *start >= from),
-            };
-            let first = track.events.iter().filter_map(began).min();
+            // Those left out are moved on their own, along with these.
+            let first = track.events.iter().map(|event| event.start).filter(|start| *start >= from).min();
             for event in track.events.iter_mut().filter(|e| moves(e.start, e.id)) {
                 event.start = (event.start + delta).max(Time::ZERO);
             }
@@ -715,7 +711,7 @@ mod tests {
         add(&mut project, track, 0.0, 10.0);
         let next = add(&mut project, track, 10.0, 10.0);
         let envelope = project.track_mut(track).unwrap().envelope_mut(EnvelopeKind::Volume);
-        for (time, value) in [(9.0, 1.0), (9.5, 0.3), (10.0, 1.0), (15.0, 0.5)] {
+        for (time, value) in [(9.0, 1.0), (9.5, 0.3), (10.0, 1.0), (10.2, 0.8), (15.0, 0.5)] {
             envelope.set_point(EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear });
         }
         let level = |project: &Project, time: f64| {
@@ -726,6 +722,7 @@ mod tests {
         let mut nudged = project.clone();
         move_events(&mut nudged, &[next], secs(-1.0), 0).unwrap();
         assert!(near(level(&nudged, 9.5), 0.3) && near(level(&nudged, 14.0), 0.5));
+        assert!(near(level(&nudged, 9.2), 0.8), "that of what moves goes with it");
         move_events(&mut nudged, &[next], secs(1.0), 0).unwrap();
         assert!(near(level(&nudged, 9.5), 0.3) && near(level(&nudged, 15.0), 0.5));
 
