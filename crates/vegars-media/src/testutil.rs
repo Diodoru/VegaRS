@@ -139,6 +139,48 @@ pub fn make_uneven_video(name: &str) -> Option<PathBuf> {
     run_ffmpeg(name, &[arguments.as_slice(), &coding].concat())
 }
 
+/// A second of video, or a photo, whose four corners differ, to be shown turned
+/// by `degrees` anticlockwise; and what the `ffmpeg` executable shows of it.
+pub fn make_turned_video(degrees: i32) -> Option<(PathBuf, PathBuf)> {
+    let corners = "color=red:size=160x90:rate=25:duration=1[a];color=lime:size=80x45:rate=25[b];\
+                   color=blue:size=80x45:rate=25[c];[a][b]overlay=80:0:shortest=1[d];[d][c]overlay=0:45:shortest=1";
+    let flat = run_ffmpeg("flat.mp4", &["-filter_complex", corners, "-pix_fmt", "yuv420p", "-c:v", "libx264"])?;
+    let input = flat.to_str()?;
+    let turned = run_ffmpeg("turned.mp4", &["-display_rotation", &degrees.to_string(), "-i", input, "-c", "copy"]);
+    let _ = std::fs::remove_file(&flat);
+    let turned = turned?;
+    let shown = run_ffmpeg("shown.png", &["-i", turned.to_str()?, "-frames:v", "1"])?;
+    Some((turned, shown))
+}
+
+/// Give a JPEG file the EXIF orientation `value`, from 1 to 8.
+pub fn set_exif_orientation(path: &Path, value: u8) {
+    let mut bytes = std::fs::read(path).expect("the image was just made");
+    let mut segment = vec![0xFF, 0xE1, 0, 34];
+    segment.extend(b"Exif\0\0MM\0*\0\0\0\x08\0\x01\x01\x12\0\x03\0\0\0\x01\0");
+    segment.extend([value, 0, 0, 0, 0, 0, 0]);
+    bytes.splice(2..2, segment);
+    std::fs::write(path, bytes).expect("temporary directory is writable");
+}
+
+/// Two seconds of red, a hole of three seconds, two seconds of blue. With
+/// `uneven`, frames also come at irregular times.
+pub fn make_held_video(name: &str, uneven: bool) -> Option<PathBuf> {
+    let source =
+        "color=red:size=160x90:rate=30:duration=2[r];color=blue:size=160x90:rate=30:duration=2[b];[r][b]concat";
+    let shake = if uneven { "+0.011*mod(N\\,3)" } else { "" };
+    let times = format!("{source},settb=1/90000,setpts='(N/30+gte(N\\,60)*3{shake})/TB'");
+    let arguments = ["-filter_complex", &times, "-fps_mode", "passthrough", "-enc_time_base", "1:90000"];
+    run_ffmpeg(name, &[arguments.as_slice(), &["-pix_fmt", "yuv420p", "-c:v", "libx264"]].concat())
+}
+
+/// Eight seconds of video with a single key frame, as recorders can write it.
+pub fn make_long_group_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc=size=320x180:rate=25:duration=8";
+    let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "1000", "-keyint_min", "1000", "-sc_threshold", "0"];
+    run_ffmpeg(name, &[&["-f", "lavfi", "-i", source], coding.as_slice()].concat())
+}
+
 /// One second of H.264 video in 4:4:4, which GPUs do not decode.
 pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=1";

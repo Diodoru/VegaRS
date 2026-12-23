@@ -9,9 +9,36 @@ use crate::time::{FrameRate, Time};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VideoStreamInfo {
+    /// Size of the picture as it is shown, once turned.
     pub width: u32,
     pub height: u32,
     pub frame_rate: FrameRate,
+    /// Quarter turns clockwise to give to the pictures of the file: phones
+    /// write them as the sensor sees them. Projects made before this was known
+    /// have none, for the clips that were straightened by hand to stay so.
+    #[serde(default)]
+    pub turns: u8,
+}
+
+impl VideoStreamInfo {
+    /// The same video turned by `turns` quarter turns instead.
+    pub fn turned(self, turns: u8) -> Self {
+        let turns = turns % 4;
+        let swapped = (turns + self.turns) % 2 == 1;
+        let (width, height) = if swapped { (self.height, self.width) } else { (self.width, self.height) };
+        Self { width, height, turns, ..self }
+    }
+}
+
+/// Where in the pictures of a file is the point `[u, v]`, from the top left to
+/// the bottom right corner, of what is shown after `turns` quarter turns.
+pub fn turned_uv(turns: u8, [u, v]: [f32; 2]) -> [f32; 2] {
+    match turns % 4 {
+        0 => [u, v],
+        1 => [v, 1.0 - u],
+        2 => [1.0 - u, 1.0 - v],
+        _ => [1.0 - v, u],
+    }
 }
 
 /// One audio stream of a media file. Screen recorders such as OBS write

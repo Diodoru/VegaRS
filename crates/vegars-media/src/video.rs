@@ -49,11 +49,20 @@ pub struct VideoFrame {
     /// Code values span 0..=255 rather than the video range.
     pub full_range: bool,
     pub planes: Vec<Vec<u8>>,
-    /// Index of the frame in its stream, from zero.
+    /// When it is shown, from the start of the stream and in units of the index
+    /// rate of its reader (see [`VideoReader::frame_rate`]). For a constant frame
+    /// rate, its number.
     pub index: i64,
+    /// When the next frame takes its place; `i64::MAX` for the last one.
+    pub end: i64,
 }
 
 impl VideoFrame {
+    /// Whether it is the one on screen at `index`.
+    pub fn covers(&self, index: i64) -> bool {
+        self.index <= index && index < self.end
+    }
+
     /// `(width, height, bytes per pixel)` of a plane.
     pub fn plane_size(&self, plane: usize) -> (u32, u32, u32) {
         let half = (self.width.div_ceil(2), self.height.div_ceil(2));
@@ -105,6 +114,27 @@ impl VideoFrame {
     }
 }
 
+impl RgbaImage {
+    /// The picture after `turns` quarter turns clockwise.
+    pub fn turned(self, turns: u8) -> Self {
+        if turns.is_multiple_of(4) {
+            return self;
+        }
+        let (width, height) = if turns % 2 == 1 { (self.height, self.width) } else { (self.width, self.height) };
+        let mut pixels = Vec::with_capacity(self.pixels.len());
+        for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+            let (from_x, from_y) = match turns % 4 {
+                1 => (y, self.height - 1 - x),
+                2 => (self.width - 1 - x, self.height - 1 - y),
+                _ => (self.width - 1 - y, x),
+            };
+            let at = ((from_y * self.width + from_x) * 4) as usize;
+            pixels.extend_from_slice(&self.pixels[at..at + 4]);
+        }
+        Self { width, height, pixels }
+    }
+}
+
 /// An 8-bit RGBA picture with straight alpha.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -123,12 +153,50 @@ fn packed_plane(data: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Ve
     packed
 }
 
+/// Quarter turns clockwise a display matrix asks for. Mirrors are not
+/// supported, only the turn that goes with them; for other angles, the closest
+/// turn is given.
+fn turns_of(matrix: &[u8]) -> u8 {
+    let (values, _) = matrix.as_chunks::<4>();
+    let Some([a, b, _, c, d]) =
+        values.first_chunk().map(|values| values.map(|value| f64::from(i32::from_ne_bytes(value))))
+    else {
+        return 0;
+    };
+    let scales = [a.hypot(c), b.hypot(d)];
+    if scales.contains(&0.0) {
+        return 0;
+    }
+    let (a, b) = if a * d < b * c { (-a, -b) } else { (a, b) };
+    let angle = (b / scales[1]).atan2(a / scales[0]).to_degrees();
+    (angle / 90.0).round().rem_euclid(4.0) as u8
+}
+
+/// Quarter turns clockwise a stream asks for.
+fn stream_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
+    // SAFETY: the parameters live as long as the stream; the side data found
+    // among theirs holds `size` bytes.
+    unsafe {
+        let parameters = (*stream.as_ptr()).codecpar;
+        let (all, count) = ((*parameters).coded_side_data, (*parameters).nb_coded_side_data);
+        let kind = ffmpeg::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX;
+        ffmpeg::ffi::av_packet_side_data_get(all, count, kind)
+            .as_ref()
+            .filter(|found| !found.data.is_null())
+            .map_or(0, |found| turns_of(std::slice::from_raw_parts(found.data, found.size)))
+    }
+}
+
 /// Frames further ahead than this are reached by seeking rather than by decoding.
 const SEEK_AHEAD: i64 = 64;
+/// Finest index rate for the files whose frames come at irregular times, per
+/// second. Some give their clock, a thousand or more, as their frame rate.
+const FINEST_RATE: i32 = 240;
 
 /// Sequential and random access to the frames of the main video stream of a file.
 pub struct VideoReader {
     path: PathBuf,
+    turns: u8,
     input: ffmpeg::format::context::Input,
     stream: usize,
     decoder: ffmpeg::decoder::Video,
@@ -136,15 +204,20 @@ pub struct VideoReader {
     time_base: f64,
     /// Timestamp of the first frame.
     start: i64,
-    frame_rate: f64,
+    /// Units of the frame indices, per second.
+    frame_rate: Rational,
+    /// Indices from one frame to the next, usually.
+    step: i64,
     still: bool,
     /// Converter for the pixel formats the GPU does not handle directly.
     scaler: Option<(Pixel, scaling::Context)>,
     raw: frame::Video,
     /// The demuxer reached the end: the decoder is being drained.
     draining: bool,
-    /// Most recently decoded frame.
+    /// Most recently read frame.
     last: Option<Arc<VideoFrame>>,
+    /// The one after it, already decoded: it tells how long `last` stays.
+    next: Option<VideoFrame>,
     /// To open a decoder again, in software, if the hardware one fails.
     parameters: codec::Parameters,
     /// GPU decoding device, when the decoder uses one.
@@ -178,6 +251,26 @@ fn as_f64(rational: Rational) -> f64 {
     }
 }
 
+/// The rate frames are numbered at. Average rates are useless for that when
+/// frames come at irregular times, as phones and screen recorders write them:
+/// `finest` is one that tells their times apart.
+fn index_rate(average: Rational, finest: Rational) -> Rational {
+    let [slow, fast] = [average, finest].map(as_f64);
+    match (slow > 0.0, fast > 0.0) {
+        (true, true) if fast < slow * 0.99 => average,
+        (true, true) if fast > slow.max(f64::from(FINEST_RATE)) * 1.01 => {
+            if slow > f64::from(FINEST_RATE) {
+                average
+            } else {
+                Rational::new(FINEST_RATE, 1)
+            }
+        }
+        (_, true) => finest,
+        (true, false) => average,
+        (false, false) => Rational::new(25, 1),
+    }
+}
+
 impl VideoReader {
     /// Open `path` for software decoding.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
@@ -195,12 +288,16 @@ impl VideoReader {
         probe::init();
         let on_error = MediaError::ffmpeg(path);
         let input = ffmpeg::format::input(path).map_err(&on_error)?;
-        let (stream, parameters, time_base, start, frame_rate) = {
+        let (stream, parameters, time_base, start, frame_rate, step, turns) = {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
-            let rate = [stream.avg_frame_rate(), stream.rate()].map(as_f64).into_iter().find(|rate| *rate > 0.0);
+            let average = stream.avg_frame_rate();
+            let rate = index_rate(average, stream.rate());
+            // Without an average, as browsers record, that of most videos.
+            let usual = if as_f64(average) > 0.0 { as_f64(average) } else { as_f64(rate).min(30.0) };
+            let step = (as_f64(rate) / usual).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
             // `i64::MIN` is FFmpeg's "no timestamp".
             let start = if stream.start_time() == i64::MIN { 0 } else { stream.start_time() };
-            (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate.unwrap_or(25.0))
+            (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate, step, stream_turns(&stream))
         };
         let still = is_image_path(path);
         // A device that opens but whose decoder does not is dropped: software then.
@@ -211,17 +308,20 @@ impl VideoReader {
         };
         Ok(Self {
             path: path.to_owned(),
+            turns,
             input,
             stream,
             decoder,
             time_base,
             start,
             frame_rate,
+            step,
             still,
             scaler: None,
             raw: frame::Video::empty(),
             draining: false,
             last: None,
+            next: None,
             parameters,
             hardware,
             downloaded: frame::Video::empty(),
@@ -241,29 +341,37 @@ impl VideoReader {
         let Ok(decoder) = open_decoder(&self.parameters, None) else { return false };
         self.decoder = decoder;
         self.hardware = None;
-        let resume = self.last.as_ref().map_or(0, |frame| frame.index + 1);
+        let resume = self.last.as_ref().map_or(0, |frame| frame.end);
         self.seek(resume);
         true
     }
 
-    /// Frames per second as the exact fraction found in the file.
+    /// The index rate as an exact fraction.
     pub fn exact_frame_rate(&self) -> FrameRate {
-        let stream = self.input.stream(self.stream);
-        let rates = stream.map(|stream| [stream.avg_frame_rate(), stream.rate()]).into_iter().flatten();
-        let known = rates
-            .into_iter()
-            .find(|rate| as_f64(*rate) > 0.0)
-            .map(|rate| FrameRate::new(rate.numerator().unsigned_abs(), rate.denominator().unsigned_abs()));
-        known.unwrap_or(FrameRate::FPS_25)
+        let (numerator, denominator) = (self.frame_rate.numerator(), self.frame_rate.denominator());
+        FrameRate::new(numerator.unsigned_abs(), denominator.unsigned_abs())
     }
 
+    /// Units of the frame indices, per second: the frame rate, when it is
+    /// constant.
     pub fn frame_rate(&self) -> f64 {
-        self.frame_rate
+        as_f64(self.frame_rate)
+    }
+
+    /// Indices from one frame to the next, usually: 1 for a constant frame rate.
+    pub fn step(&self) -> i64 {
+        self.step
     }
 
     /// Index of the last frame read, if any.
     pub fn position(&self) -> Option<i64> {
         self.last.as_ref().map(|frame| frame.index)
+    }
+
+    /// Quarter turns clockwise the file asks for: its frames are given as they
+    /// are. That of a photo is only known once it was read.
+    pub fn turns(&self) -> u8 {
+        self.turns
     }
 
     /// Whether the file is a still image: it has a single frame.
@@ -276,13 +384,13 @@ impl VideoReader {
         if self.still {
             return 0;
         }
-        (time.as_secs_f64().max(0.0) * self.frame_rate + 1e-6).floor() as i64
+        (time.as_secs_f64().max(0.0) * self.frame_rate() + 1e-6).floor() as i64
     }
 
-    /// The frame at `target`, or the last one before it at the end of the
-    /// stream. Every frame decoded on the way, from the preceding key frame
-    /// when a seek was needed, is passed to `decoded`: a cache can keep them
-    /// all, which is what makes reverse playback cheap.
+    /// The frame on screen at `target`: each stays until the next one, and the
+    /// last one for ever. Every frame decoded on the way, from the preceding key
+    /// frame when a seek was needed, is passed to `decoded`: a cache can keep
+    /// them all, which is what makes reverse playback cheap.
     ///
     /// Once the file could not be read, it is an error for good: only opening
     /// it again tells whether it can be.
@@ -292,17 +400,43 @@ impl VideoReader {
         decoded: &mut dyn FnMut(&Arc<VideoFrame>),
     ) -> Result<Option<Arc<VideoFrame>>, MediaError> {
         let target = if self.still { 0 } else { target.max(0) };
-        let position = self.last.as_ref().map_or(-1, |frame| frame.index);
-        if position == target || (self.still && self.last.is_some()) {
+        if self.last.as_ref().is_some_and(|last| last.covers(target)) {
             return Ok(self.last.clone());
         }
-        if !self.still && (target < position || target > position + SEEK_AHEAD) {
+        let (position, reach) = (self.last.as_ref().map_or(0, |last| last.end), SEEK_AHEAD * self.step);
+        // Where the last seek went, if there was one, and how much earlier the
+        // next one goes.
+        let (mut sought, mut earlier) = (None, reach);
+        let lost = self.last.is_none() && self.draining;
+        if !self.still && (lost || target < position || target - position > reach) {
+            sought = Some(target);
             self.seek(target);
         }
-        while let Some(frame) = self.decode_next()? {
+        loop {
+            let frame = self.advance()?;
+            let too_late = self.last.is_none() && frame.as_ref().is_none_or(|frame| frame.index > target);
+            if let Some(place) = sought.filter(|_| too_late) {
+                // Files are searched by the time of decoding: after a hole, the
+                // picture that ends it comes too soon. And some lead between two
+                // key frames, where nothing can be decoded until the next one.
+                let place = (place - earlier).max(0);
+                earlier *= 4;
+                sought = (place > 0).then_some(place);
+                match sought {
+                    Some(place) => self.seek(place),
+                    // Not all of them can go back to their very first frame.
+                    None => self.start_over()?,
+                }
+                continue;
+            }
+            let Some(mut frame) = frame else { break };
+            if too_late {
+                // Nothing comes before the first frame.
+                frame.index = target;
+            }
             let frame = Arc::new(frame);
             decoded(&frame);
-            let reached = frame.index >= target;
+            let reached = target < frame.end;
             self.last = Some(frame);
             if reached {
                 break;
@@ -311,14 +445,43 @@ impl VideoReader {
         Ok(self.last.clone())
     }
 
+    /// The next frame, with its end: when the one after it starts.
+    fn advance(&mut self) -> Result<Option<VideoFrame>, MediaError> {
+        let next = self.next.take();
+        let Some(mut frame) = (if next.is_some() { next } else { self.decode_next()? }) else { return Ok(None) };
+        frame.end = i64::MAX;
+        if self.still {
+            return Ok(Some(frame));
+        }
+        while let Some(following) = self.decode_next()? {
+            if following.index > frame.index {
+                frame.end = following.index;
+                self.next = Some(following);
+                break;
+            }
+            // Too close to be told apart: the later one is shown.
+            frame = VideoFrame { index: frame.index, end: i64::MAX, ..following };
+        }
+        Ok(Some(frame))
+    }
+
     /// The frame at `target` (see [`VideoReader::read_to`]).
     pub fn frame_at(&mut self, target: i64) -> Result<Option<Arc<VideoFrame>>, MediaError> {
         self.read_to(target, &mut |_| {})
     }
 
+    /// Read the file again from its beginning.
+    fn start_over(&mut self) -> Result<(), MediaError> {
+        self.input = ffmpeg::format::input(&self.path).map_err(MediaError::ffmpeg(&self.path))?;
+        self.decoder.flush();
+        self.draining = false;
+        (self.last, self.next) = (None, None);
+        Ok(())
+    }
+
     /// Jump to the key frame at or before `target`.
     fn seek(&mut self, target: i64) {
-        let seconds = target as f64 / self.frame_rate + self.start as f64 * self.time_base;
+        let seconds = target as f64 / self.frame_rate() + self.start as f64 * self.time_base;
         let timestamp = (seconds * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
         // A failed seek (unseekable stream) leaves the reader where it was:
         // decoding simply continues from there.
@@ -326,6 +489,7 @@ impl VideoReader {
             self.decoder.flush();
             self.draining = false;
             self.last = None;
+            self.next = None;
         }
     }
 
@@ -369,9 +533,13 @@ impl VideoReader {
     /// Turn the raw decoded frame into a [`VideoFrame`].
     fn convert(&mut self) -> Option<VideoFrame> {
         let raw = if self.use_downloaded { &self.downloaded } else { &self.raw };
+        if self.still {
+            let matrix = raw.side_data(frame::side_data::Type::DisplayMatrix);
+            self.turns = matrix.map_or(self.turns, |matrix| turns_of(matrix.data()));
+        }
         let timestamp = raw.timestamp().or(raw.pts()).unwrap_or(self.start);
         let seconds = (timestamp - self.start) as f64 * self.time_base;
-        let index = if self.still { 0 } else { (seconds * self.frame_rate).round() as i64 };
+        let index = if self.still { 0 } else { (seconds * self.frame_rate()).round() as i64 };
         let (width, height) = (raw.width(), raw.height());
         if width == 0 || height == 0 {
             return None;
@@ -414,7 +582,8 @@ impl VideoReader {
             }
         };
 
-        let mut frame = VideoFrame { width, height, layout, matrix, full_range, planes: Vec::new(), index };
+        let mut frame =
+            VideoFrame { width, height, layout, matrix, full_range, planes: Vec::new(), index, end: i64::MAX };
         let plane_count = match layout {
             PixelLayout::Yuv420p => 3,
             PixelLayout::Nv12 => 2,
@@ -452,6 +621,7 @@ mod tests {
             full_range: false,
             planes: vec![],
             index: 0,
+            end: 1,
         };
         assert_eq!(frame(PixelLayout::Yuv420p).plane_size(0), (5, 3, 1));
         assert_eq!(frame(PixelLayout::Yuv420p).plane_size(2), (3, 2, 1));
@@ -599,5 +769,118 @@ mod tests {
         let result = VideoReader::open(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(matches!(result, Err(MediaError::NoVideo(_))));
+    }
+
+    #[test]
+    fn frames_are_numbered_at_a_rate_that_tells_them_apart() {
+        let rate = |average: (i32, i32), finest: (i32, i32)| {
+            let rate = index_rate(Rational::new(average.0, average.1), Rational::new(finest.0, finest.1));
+            (rate.numerator(), rate.denominator())
+        };
+        assert_eq!(rate((30_000, 1001), (30_000, 1001)), (30_000, 1001));
+        // Holes lower the average, and some files only tell their clock.
+        assert_eq!(rate((120, 7), (30, 1)), (30, 1));
+        assert_eq!(rate((29, 1), (90_000, 1)), (240, 1));
+        assert_eq!(rate((960, 1), (960, 1)), (960, 1));
+        assert_eq!(rate((960, 1), (90_000, 1)), (960, 1));
+        assert_eq!((rate((25, 1), (0, 1)), rate((0, 0), (0, 0))), ((25, 1), (25, 1)));
+    }
+
+    #[test]
+    fn each_frame_stays_until_the_next_one() {
+        // Two seconds of red, nothing until 5 s, then blue: 30 frames per
+        // second, or at uneven times.
+        for uneven in [false, true] {
+            let Some(path) = testutil::make_held_video("held.mp4", uneven) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let mut reader = VideoReader::open(&path).unwrap();
+            let mut color = |seconds: f64| {
+                let index = reader.frame_index_at(Time::from_secs_f64(seconds));
+                let frame = reader.frame_at(index).unwrap().unwrap();
+                assert!(frame.covers(index));
+                let [red, _, blue, _] = frame.rgba_at(10, 10);
+                if red > blue {
+                    'r'
+                } else {
+                    'b'
+                }
+            };
+            // Forward, then at random.
+            let seen: String = [0.0, 1.0, 1.95, 2.5, 3.5, 4.9, 5.05, 6.0, 60.0].map(&mut color).iter().collect();
+            assert_eq!(seen, "rrrrrrbbb", "uneven: {uneven}");
+            let seen: String = [4.9, 5.1, 2.5, 0.2, 6.5, 3.0].map(&mut color).iter().collect();
+            assert_eq!(seen, "rbrrbr", "uneven: {uneven}");
+            drop(reader);
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// The colours near the four corners of a picture, from the top left.
+    fn corners(image: &RgbaImage) -> String {
+        let at = |x: u32, y: u32| {
+            let pixel = &image.pixels[((y * image.width + x) * 4) as usize..][..3];
+            ["r", "g", "b"][(0..3).max_by_key(|channel| pixel[*channel]).unwrap()]
+        };
+        let (right, bottom) = (image.width - 4, image.height - 4);
+        [at(3, 3), at(right, 3), at(3, bottom), at(right, bottom)].concat()
+    }
+
+    #[test]
+    fn turned_videos_are_shown_as_ffmpeg_shows_them() {
+        for (degrees, turns) in [(0, 0), (-90, 1), (180, 2), (90, 3)] {
+            let Some((video, shown)) = testutil::make_turned_video(degrees) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let first = |path: &Path| {
+                let mut reader = VideoReader::open(path).unwrap();
+                let image = reader.frame_at(0).unwrap().unwrap().to_rgba(1000);
+                image.turned(reader.turns())
+            };
+            let (ours, expected) = (first(&video), first(&shown));
+            let info = probe::probe(&video).unwrap().video.unwrap();
+            std::fs::remove_file(&video).unwrap();
+            std::fs::remove_file(&shown).unwrap();
+            assert_eq!(info.turns, turns, "{degrees} degrees");
+            assert_eq!((info.width, info.height), (expected.width, expected.height));
+            assert_eq!((ours.width, ours.height), (expected.width, expected.height));
+            assert_eq!(corners(&ours), corners(&expected), "{degrees} degrees");
+        }
+    }
+
+    #[test]
+    fn photos_are_turned_as_their_camera_says() {
+        // The even ones up to 4, then the odd ones, are mirrored too.
+        for (orientation, turns) in [(1, 0), (6, 1), (3, 2), (8, 3), (2, 0), (7, 1), (4, 2), (5, 3)] {
+            let Some(path) = testutil::make_test_image("photo.jpg", "red") else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            testutil::set_exif_orientation(&path, orientation);
+            let info = probe::probe(&path).unwrap().video.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(info.turns, turns, "orientation {orientation}");
+            assert_eq!((info.width, info.height), if turns % 2 == 1 { (48, 64) } else { (64, 48) });
+        }
+    }
+
+    #[test]
+    fn the_end_of_a_transport_stream_is_reached_from_its_last_key_frame() {
+        let Some(path) = testutil::make_long_group_video("group.ts") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // Straight there, then near the start, each with a new reader.
+        for seconds in [7.5, 1.0, 100.0] {
+            let mut reader = VideoReader::open(&path).unwrap();
+            let index = reader.frame_index_at(Time::from_secs_f64(seconds));
+            for index in [index, 10, index] {
+                let frame = reader.frame_at(index).unwrap();
+                assert!(frame.is_some_and(|frame| frame.covers(index)), "frame {index}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }
