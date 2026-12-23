@@ -1353,6 +1353,24 @@ mod tests {
     }
 
     #[test]
+    fn undoing_an_edit_leaves_the_switches_alone() {
+        let mut editor = Editor::default();
+        editor.toggle_auto_ripple();
+        editor.add_marker(Instant::now());
+        editor.toggle_auto_ripple();
+        editor.project.ripple_scope = vegars_core::RippleScope::AllTracks;
+        editor.project.name = "Film".to_owned();
+        editor.undo();
+        let state =
+            |editor: &Editor| (editor.project.auto_ripple, editor.project.ripple_scope, editor.project.name.clone());
+        let expected = (false, vegars_core::RippleScope::AllTracks, "Film".to_owned());
+        assert!(editor.project.markers.is_empty());
+        assert_eq!(state(&editor), expected);
+        editor.redo();
+        assert_eq!((editor.project.markers.len(), state(&editor)), (1, expected));
+    }
+
+    #[test]
     fn failed_edits_are_reported_not_recorded() {
         let (mut editor, _) = editor_with_clip();
         editor.cursor = secs(50.0);
