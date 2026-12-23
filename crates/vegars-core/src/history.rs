@@ -518,6 +518,16 @@ impl Edit {
     }
 }
 
+/// Exchange the state of the project with the one on the other side of an edit.
+/// What is not an edit stays: the mode switches are where the user last put
+/// them, and the name is that of the file.
+fn swap_states(project: &mut Project, other: &mut Project) {
+    std::mem::swap(project, other);
+    std::mem::swap(&mut project.auto_ripple, &mut other.auto_ripple);
+    std::mem::swap(&mut project.ripple_scope, &mut other.ripple_scope);
+    std::mem::swap(&mut project.name, &mut other.name);
+}
+
 /// [`Command`] wrapping an [`Edit`].
 #[derive(Debug)]
 pub struct EditCommand {
@@ -534,7 +544,7 @@ impl EditCommand {
 
     fn swap(&mut self, project: &mut Project) {
         if let Some(other) = &mut self.other_side {
-            std::mem::swap(project, other);
+            swap_states(project, other);
         }
     }
 }
@@ -586,7 +596,7 @@ impl FnCommand {
 
     fn swap(&mut self, project: &mut Project) {
         if let Some(other) = &mut self.other_side {
-            std::mem::swap(project, other);
+            swap_states(project, other);
         }
     }
 }
