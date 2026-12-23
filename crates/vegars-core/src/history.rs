@@ -9,6 +9,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
+use std::sync::Arc;
 
 use crate::audio_fx::AudioFx;
 use crate::envelope::{EnvelopeKind, EnvelopePoint};
@@ -530,14 +531,20 @@ impl Edit {
 }
 
 /// Exchange the state of the project with the one on the other side of an edit.
-/// What is not an edit stays: the mode switches are where the user last put
-/// them, and the name is that of the file.
+/// What is not an edit stays: the mode switches and the height of the tracks are
+/// where the user last put them, and the name is that of the file.
 fn swap_states(project: &mut Project, other: &mut Project) {
     std::mem::swap(project, other);
     std::mem::swap(&mut project.auto_ripple, &mut other.auto_ripple);
     std::mem::swap(&mut project.ripple_scope, &mut other.ripple_scope);
     std::mem::swap(&mut project.ignore_groups, &mut other.ignore_groups);
     std::mem::swap(&mut project.name, &mut other.name);
+    for track in &mut project.tracks {
+        let height = other.track(track.id).map_or(track.height, |current| current.height);
+        if height != track.height {
+            Arc::make_mut(track).height = height;
+        }
+    }
 }
 
 /// [`Command`] wrapping an [`Edit`].
