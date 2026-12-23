@@ -6,6 +6,8 @@
   Writes dist/VegaRS-v<version>-win64.zip, and its SHA-256 next to it. The
   archive holds the application, the FFmpeg libraries it uses, and the licences
   of everything in it. FFMPEG_DIR must be the folder of an FFmpeg shared build.
+  The symbols go to another archive, dist/VegaRS-v<version>-win64-symbols.zip:
+  with vegars.pdb next to vegars.exe, crash reports name functions and lines.
 
 .PARAMETER Tag
   The Git tag being released, if any: it must match the version in Cargo.toml.
@@ -119,3 +121,8 @@ $hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
 # A Unix line ending: sha256sum refuses the other one.
 "$hash  $name.zip`n" | Out-File "$archive.sha256" -Encoding ascii -NoNewline
 Write-Host ("{0}: {1:N0} MB, SHA-256 {2}" -f "$name.zip", ((Get-Item $archive).Length / 1MB), $hash)
+
+$symbols = "$folder-symbols.zip"
+if (Test-Path $symbols) { Remove-Item $symbols }
+Compress-Archive (Join-Path $metadata.target_directory 'release/vegars.pdb') $symbols
+Write-Host ("{0}: {1:N0} MB" -f "$name-symbols.zip", ((Get-Item $symbols).Length / 1MB))

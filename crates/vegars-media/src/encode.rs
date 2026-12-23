@@ -136,7 +136,7 @@ pub struct Mp4Encoder {
 unsafe impl Send for Mp4Encoder {}
 
 impl Mp4Encoder {
-    /// Create `path` and write the file header.
+    /// Create `path`, whatever its extension, and write the file header.
     pub fn create(path: &Path, settings: &ExportSettings) -> Result<Self, MediaError> {
         probe::init();
         let on_error = MediaError::ffmpeg(path);
@@ -147,7 +147,7 @@ impl Mp4Encoder {
         {
             return Err(MediaError::Encoder(format!("frame size {}x{} must be even", settings.width, settings.height)));
         }
-        let mut output = ffmpeg::format::output(path).map_err(&on_error)?;
+        let mut output = ffmpeg::format::output_as(path, "mp4").map_err(&on_error)?;
         let global_header = output.format().flags().contains(ffmpeg::format::Flags::GLOBAL_HEADER);
 
         // Video, tagged BT.709 like the pictures it is given.
@@ -504,6 +504,24 @@ mod tests {
         let other_size = Nv12Picture { width: 160, ..picture(&black) };
         assert!(matches!(encoder.write_video(&other_size), Err(MediaError::Encoder(_))));
         drop(encoder);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Windows refuses what is written to a locked file, as it does on a full disk.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_that_cannot_be_written_to_the_end_is_an_error() {
+        let path = testutil::temp_path("locked.mp4");
+        let mut encoder = Mp4Encoder::create(&path, &settings()).unwrap();
+        let lock = std::fs::File::open(&path).unwrap();
+        lock.lock().unwrap();
+        let frame = flat([90, 20, 200]);
+        let written = (0..50).try_for_each(|_| {
+            encoder.write_video(&picture(&frame))?;
+            encoder.write_audio(&[0.1; 1920 * 2])
+        });
+        assert!(written.and_then(|()| encoder.finish()).is_err());
+        drop(lock);
         std::fs::remove_file(&path).ok();
     }
 }

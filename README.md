@@ -33,6 +33,8 @@ cargo run -p vegars --release
 
 To try the packaging beforehand, run the workflow by hand from the *Actions* tab, or `./scripts/package.ps1` locally with PowerShell 7.
 
+The release also holds `VegaRS-v…-win64-symbols.zip`. Users do not need it: put its `vegars.pdb` next to `vegars.exe` to get crash reports that name functions and lines.
+
 ## License
 
 Licensed under the [GNU General Public License v3.0](LICENSE) (due to `libx264` / FFmpeg GPL components).
