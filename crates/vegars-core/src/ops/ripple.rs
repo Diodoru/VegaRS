@@ -26,6 +26,13 @@ pub(crate) fn targets(project: &Project, affected: &[TrackId]) -> Option<RippleT
     })
 }
 
+/// Whether an edit of `ids` ripples when auto-ripple is on. Titles and other
+/// generated events alone never do: they go over the footage, whose cut does not
+/// depend on them.
+pub(crate) fn holds_footage(project: &Project, ids: &[EventId]) -> bool {
+    ids.iter().filter_map(|id| project.event(*id)).any(|event| !event.content.is_generated())
+}
+
 /// Shift by `delta` everything in `targets` that starts at or after `from`,
 /// except the events in `exclude`. Positions never go below zero.
 pub(crate) fn shift_after(
@@ -52,7 +59,12 @@ pub(crate) fn shift_after(
             }
             track.sort_events();
             for envelope in &mut track.envelopes {
-                envelope.shift_after(from, delta);
+                if delta < Time::ZERO {
+                    // The time that goes takes its automation along.
+                    envelope.remove_range((from + delta).max(Time::ZERO), from);
+                } else {
+                    envelope.shift_after(from, delta);
+                }
             }
         }
     }
@@ -66,6 +78,33 @@ pub(crate) fn shift_after(
             region.end = region.start + length;
         }
     }
+}
+
+/// Bring back by `end - start` everything in `targets` from `end` on, `start` to
+/// `end` being empty now. Marks inside go to where it was.
+pub(crate) fn pull_back(
+    project: &mut Project,
+    targets: &RippleTargets,
+    start: Time,
+    end: Time,
+    exclude: &HashSet<EventId>,
+) {
+    if targets.markers {
+        remove_time_from_marks(project, start, end);
+    }
+    let events_only = RippleTargets { tracks: targets.tracks.clone(), markers: false };
+    shift_after(project, &events_only, end, start - end, exclude);
+}
+
+/// Cut the time from `start` to `end` out of the markers and the regions.
+pub(crate) fn remove_time_from_marks(project: &mut Project, start: Time, end: Time) {
+    let moved = |time: Time| if time >= end { time - (end - start) } else { time.min(start) };
+    project.markers.iter_mut().for_each(|marker| marker.time = moved(marker.time));
+    for region in &mut project.regions {
+        (region.start, region.end) = (moved(region.start), moved(region.end));
+    }
+    // A region that was all in the gap has nothing left to show.
+    project.regions.retain(|region| region.start < region.end);
 }
 
 /// A stretch of a track that an edit emptied.
@@ -114,7 +153,28 @@ pub(crate) fn close_gaps(project: &mut Project, gaps: &[Gap]) {
         let Some(targets) = targets(project, &affected) else { continue };
         // From the last one to the first: earlier positions stay valid.
         for (start, end) in merge_spans(spans).into_iter().rev() {
-            shift_after(project, &targets, end, start - end, &HashSet::new());
+            pull_back(project, &targets, start, end, &HashSet::new());
+        }
+    }
+}
+
+/// Have what comes after `ends`, on their tracks, follow an edge of `edited`
+/// that moved by `delta`, each time only once.
+pub(crate) fn follow_edge(project: &mut Project, ends: &[(TrackId, Time)], delta: Time, edited: &[EventId]) {
+    let Some(scope) = project.ripple().filter(|_| holds_footage(project, edited)) else { return };
+    let exclude: HashSet<EventId> = edited.iter().copied().collect();
+    let mut from: BTreeMap<Option<TrackId>, Time> = BTreeMap::new();
+    for (track, end) in ends {
+        let track = (scope == RippleScope::AffectedTracks).then_some(*track);
+        from.entry(track).and_modify(|from| *from = (*from).min(*end)).or_insert(*end);
+    }
+    for (track, from) in from {
+        let affected: Vec<TrackId> = track.into_iter().collect();
+        let Some(targets) = targets(project, &affected) else { continue };
+        if delta < Time::ZERO {
+            pull_back(project, &targets, from + delta, from, &exclude);
+        } else {
+            shift_after(project, &targets, from, delta, &exclude);
         }
     }
 }
@@ -156,16 +216,38 @@ pub fn insert_events(project: &mut Project, events: Vec<(TrackId, EventSpec)>) -
 
 /// Delete events (`Delete`), together with the members of their groups. With
 /// auto-ripple on, downstream events close the gaps.
+///
+/// Generated events that go without any footage leave everything in place, as
+/// when they were added.
 pub fn delete_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    delete(project, ids, false)
+}
+
+/// Like [`delete_events`], closing the gaps whatever was in them.
+pub fn delete_events_and_close(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    let rippling = std::mem::replace(&mut project.auto_ripple, true);
+    let deleted = delete(project, ids, true);
+    project.auto_ripple = rippling;
+    deleted
+}
+
+fn delete(project: &mut Project, ids: &[EventId], close_all: bool) -> EditResult<()> {
     let ids = project.expand_groups(ids);
     if ids.is_empty() {
         return Err(EditError::NothingToDo("no event to delete"));
     }
-    let mut gaps = Vec::with_capacity(ids.len());
+    let mut deleted = Vec::with_capacity(ids.len());
     for id in &ids {
         let (track, event) = project.find_event(*id).ok_or(EditError::EventNotFound(*id))?;
-        gaps.push(Gap { track: track.id, group: event.group, start: event.start, end: event.end() });
+        let gap = Gap { track: track.id, group: event.group, start: event.start, end: event.end() };
+        deleted.push((gap, close_all || !event.content.is_generated()));
     }
+    // What was grouped with footage goes with it.
+    let with_footage: HashSet<GroupId> =
+        deleted.iter().filter(|(_, footage)| *footage).filter_map(|(gap, _)| gap.group).collect();
+    let closes = |gap: &Gap, footage: bool| footage || gap.group.is_some_and(|group| with_footage.contains(&group));
+    let gaps: Vec<Gap> =
+        deleted.into_iter().filter(|(gap, footage)| closes(gap, *footage)).map(|(gap, _)| gap).collect();
     for id in &ids {
         project.track_of_event_mut(*id)?.remove_event(*id);
     }
@@ -442,5 +524,104 @@ mod tests {
         project.auto_ripple = true;
         trim_end_to(&mut project, &[picture], secs(2.0)).unwrap();
         assert_eq!([sounds[0], sounds[1], next].map(|id| span(&project, id)), [(0.0, 2.0), (2.0, 10.0), (10.0, 15.0)]);
+    }
+
+    #[test]
+    fn automation_goes_with_the_time_that_is_removed() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::fade::FadeCurve;
+        let (mut project, _) = project_with_track();
+        let track = project.add_track(TrackKind::Audio, "Audio 1");
+        let clips = [0.0, 10.0, 20.0].map(|start| add(&mut project, track, start, 10.0));
+        let envelope = project.track_mut(track).unwrap().envelope_mut(EnvelopeKind::Volume);
+        for (time, value) in [(12.0, 0.2), (14.0, 1.0), (21.0, 1.0), (23.0, 0.0)] {
+            envelope.set_point(EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear });
+        }
+        let level = |project: &Project, time: f64| {
+            project.track(track).unwrap().envelope(EnvelopeKind::Volume).unwrap().value_at(secs(time)).unwrap()
+        };
+        project.auto_ripple = true;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            project.ripple_scope = scope;
+            // Whatever takes ten seconds away, the last clip sounds as it did.
+            let mut deleted = project.clone();
+            delete_events(&mut deleted, &clips[1..2]).unwrap();
+            for time in [10.5, 12.0, 14.0, 18.0] {
+                assert!((level(&deleted, time) - level(&project, time + 10.0)).abs() < 1e-4, "{scope:?} at {time}");
+            }
+            let mut trimmed = project.clone();
+            trim_end_to(&mut trimmed, &clips[1..2], secs(15.0)).unwrap();
+            let mut dragged = project.clone();
+            crate::ops::trim_group_end(&mut dragged, clips[1], secs(15.0)).unwrap();
+            for project_after in [&trimmed, &dragged] {
+                for time in [16.0, 17.0, 19.0] {
+                    assert!(
+                        (level(project_after, time) - level(&project, time + 5.0)).abs() < 1e-4,
+                        "{scope:?} at {time}"
+                    );
+                }
+                assert!((level(project_after, 13.0) - level(&project, 13.0)).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn marks_lose_the_time_that_is_removed() {
+        use crate::ops::marker::add_region;
+        let (mut project, track) = project_with_track();
+        let clips = [0.0, 10.0, 20.0].map(|start| add(&mut project, track, start, 10.0));
+        for time in [5.0, 15.0, 25.0] {
+            add_marker(&mut project, secs(time), "").unwrap();
+        }
+        for (start, end) in [(5.0, 25.0), (12.0, 14.0), (22.0, 24.0)] {
+            add_region(&mut project, secs(start), secs(end), "").unwrap();
+        }
+        (project.auto_ripple, project.ripple_scope) = (true, RippleScope::AllTracks);
+        delete_events(&mut project, &clips[1..2]).unwrap();
+        let markers: Vec<Time> = project.markers.iter().map(|marker| marker.time).collect();
+        assert_eq!(markers, [5.0, 10.0, 15.0].map(secs));
+        let regions: Vec<_> = project.regions.iter().map(|region| (region.start, region.end)).collect();
+        assert_eq!(regions, [(secs(5.0), secs(15.0)), (secs(12.0), secs(14.0))]);
+    }
+
+    #[test]
+    fn a_title_alone_never_moves_the_footage() {
+        use crate::event::EventContent;
+        use crate::ops::{insert_generated, move_events, stretch_group, trim_group_end, Edge};
+        let (mut project, titles) = project_with_track();
+        let video = project.add_track(TrackKind::Video, "Vidéo 1");
+        let footage = [0.0, 30.0].map(|start| add(&mut project, video, start, 30.0));
+        let [title, later] = [12.0, 40.0].map(|start| {
+            insert_generated(&mut project, titles, "Titre", secs(start), secs(5.0), EventContent::default_text())
+                .unwrap()
+        });
+        project.auto_ripple = true;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            project.ripple_scope = scope;
+            type Edit<'a> = &'a dyn Fn(&mut Project) -> EditResult<()>;
+            let edits: [Edit; 6] = [
+                &|project| delete_events(project, &[title]),
+                &|project| trim_end_to(project, &[title], secs(14.0)),
+                &|project| trim_start_to(project, &[title], secs(14.0)),
+                &|project| trim_group_end(project, title, secs(20.0)),
+                &|project| stretch_group(project, title, Edge::End, secs(14.0)),
+                &|project| move_events(project, &[title], secs(2.0), 0),
+            ];
+            for (number, edit) in edits.iter().enumerate() {
+                let mut edited = project.clone();
+                edit(&mut edited).unwrap();
+                assert_eq!(span(&edited, footage[1]), (30.0, 60.0), "{scope:?}, edit {number}");
+                assert_eq!(span(&edited, later), (40.0, 45.0), "{scope:?}, edit {number}");
+            }
+            // Asked for, the gap is closed; and with its clip, a title goes along.
+            let mut closed = project.clone();
+            delete_events_and_close(&mut closed, &[title]).unwrap();
+            assert_eq!(span(&closed, later), (35.0, 40.0), "{scope:?}");
+            assert!(closed.auto_ripple);
+            let mut grouped = project.clone();
+            group_events(&mut grouped, &[footage[0], title]).unwrap();
+            delete_events(&mut grouped, &[title]).unwrap();
+            assert_eq!([footage[1], later].map(|id| span(&grouped, id)), [(0.0, 30.0), (10.0, 15.0)], "{scope:?}");
+        }
     }
 }

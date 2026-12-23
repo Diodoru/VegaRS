@@ -31,12 +31,7 @@ impl Editor {
             return;
         }
         let ids = self.selection().to_vec();
-        self.apply_with("Supprimer et refermer", move |project| {
-            let rippling = std::mem::replace(&mut project.auto_ripple, true);
-            let deleted = ops::delete_events(project, &ids);
-            project.auto_ripple = rippling;
-            deleted
-        });
+        self.apply_with("Supprimer et refermer", move |project| ops::delete_events_and_close(project, &ids));
     }
 
     /// Go to the next place where an event starts or ends, or the previous one.
