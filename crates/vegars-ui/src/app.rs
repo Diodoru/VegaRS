@@ -252,6 +252,7 @@ impl VegarsApp {
             Leave::New => {
                 self.autosave.discard();
                 self.editor.new_project(now);
+                self.render.project_replaced(&self.editor);
             }
             Leave::Open(path) => {
                 let backup = recovery::protected_project(&path, config::config_dir().as_deref());
@@ -262,6 +263,7 @@ impl VegarsApp {
                 // A project that cannot be opened leaves the current one in place.
                 if opened {
                     self.autosave.discard();
+                    self.render.project_replaced(&self.editor);
                     self.recovery.ask(recovery::newer_backup(&path));
                 }
             }
@@ -275,6 +277,7 @@ impl VegarsApp {
             Choice::Restore => {
                 if self.editor.restore_backup(&backup.file, backup.project, now) {
                     self.autosave.adopt(backup.file);
+                    self.render.project_replaced(&self.editor);
                 }
             }
             Choice::Ignore => {}

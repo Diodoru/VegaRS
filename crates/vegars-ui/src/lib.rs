@@ -26,6 +26,7 @@ pub mod project_dialog;
 pub mod proxies;
 pub mod recovery;
 pub mod relink;
+pub mod render_checks;
 pub mod render_dialog;
 pub mod render_queue;
 pub mod shortcut_keys;
