@@ -2,8 +2,10 @@
 //! the cursor position.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
+use crate::event::Event;
 use crate::ids::{EventId, GroupId};
 use crate::project::Project;
 use crate::time::Time;
@@ -83,6 +85,15 @@ pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditR
             project.event_mut(right)?.group = Some(new_group);
         }
         created.push(right);
+    }
+    // Those of the group that only start later are on the right side too.
+    for track in project.tracks.iter_mut().filter(|_| !project.ignore_groups) {
+        let side = |event: &Event| right_groups.get(&event.group?).copied().filter(|_| event.start >= at);
+        if track.events.iter().any(|event| side(event).is_some()) {
+            for event in &mut Arc::make_mut(track).events {
+                event.group = side(event).or(event.group);
+            }
+        }
     }
     Ok(created)
 }
@@ -261,5 +272,24 @@ mod tests {
         let event = add(&mut project, track, 0.0, 10.0);
         assert!(matches!(split_at(&mut project, secs(50.0), &[]), Err(EditError::NothingToDo(_))));
         assert!(matches!(split_at(&mut project, secs(50.0), &[event]), Err(EditError::NothingToDo(_))));
+    }
+
+    #[test]
+    fn what_starts_after_the_cut_goes_with_the_right_part() {
+        let (mut project, video) = project_with_track();
+        let titles = project.add_track(TrackKind::Video, "Titres");
+        let picture = add(&mut project, video, 0.0, 10.0);
+        let [early, late] = [(1.0, 1.0), (6.0, 3.0)].map(|(start, length)| add(&mut project, titles, start, length));
+        group_events(&mut project, &[picture, early, late]).unwrap();
+        let mut alone = project.clone();
+        let right = split_at(&mut project, secs(3.0), &[picture]).unwrap()[0];
+        let group = |project: &Project, id| project.event(id).unwrap().group;
+        assert_eq!(group(&project, picture), group(&project, early));
+        assert_eq!(group(&project, right), group(&project, late));
+        assert_ne!(group(&project, picture), group(&project, late));
+        // One by one, the others keep their group.
+        alone.ignore_groups = true;
+        split_at(&mut alone, secs(3.0), &[picture]).unwrap();
+        assert_eq!(group(&alone, picture), group(&alone, late));
     }
 }
