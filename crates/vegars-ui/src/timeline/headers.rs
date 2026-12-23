@@ -40,6 +40,8 @@ pub struct HeaderState {
     /// A level slider being dragged: the track and its level before the
     /// drag. The level changes live and becomes one undo step on release.
     level_drag: Option<(TrackId, f32)>,
+    /// The track being dragged to another place of the list.
+    moved: Option<TrackId>,
     /// Inline rename in progress.
     renaming: Option<Rename>,
     /// The track whose audio effects are shown.
@@ -58,7 +60,7 @@ pub fn show_corner(ui: &mut Ui, editor: &mut Editor, layout: &Layout) {
     let inner = layout.corner.shrink2(egui::vec2(6.0, 4.0));
     ui.scope_builder(UiBuilder::new().max_rect(inner).layout(egui::Layout::left_to_right(Align::Center)), |ui| {
         ui.label(RichText::new("Pistes").color(theme::TEXT_DIM).small());
-        if ui.small_button("+ Vidéo").on_hover_text("Ajouter une piste vidéo").clicked() {
+        if ui.small_button("+ Vidéo").on_hover_text("Ajouter une piste vidéo au-dessus des autres").clicked() {
             editor.add_track(TrackKind::Video);
         }
         if ui.small_button("+ Audio").on_hover_text("Ajouter une piste audio").clicked() {
@@ -85,7 +87,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, state: &mut Heade
         painter.rect_stroke(rect, 0.0, Stroke::new(1.0, theme::BORDER), egui::StrokeKind::Inside);
 
         // Declared before the widgets so that they stay on top of it.
-        let background = ui.interact(visible, ui.scope_id().with(("track_header_bg", track.id.0)), Sense::click());
+        let background =
+            ui.interact(visible, ui.scope_id().with(("track_header_bg", track.id.0)), Sense::click_and_drag());
+        if background.drag_started_by(egui::PointerButton::Primary) {
+            state.moved = Some(track.id);
+        }
 
         let inner = Rect::from_min_max(
             pos2(strip.right() + 6.0, rect.top() + 4.0),
@@ -98,8 +104,51 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, layout: &Layout, state: &mut Heade
         });
         background.context_menu(|ui| header_menu(ui, editor, track, state));
     }
+    move_track(ui, editor, layout, state);
     resize_grips(ui, editor, layout);
     audio_fx::window(ui.ctx(), editor, &mut state.fx_track);
+}
+
+/// Position in the list a track gets when it goes from `from` to the gap above
+/// the track `gap` (the number of tracks for the gap below the last one).
+fn moved_to(from: usize, gap: usize) -> usize {
+    if gap > from {
+        gap - 1
+    } else {
+        gap
+    }
+}
+
+/// Dragging a header moves its track: a line shows where it goes.
+fn move_track(ui: &mut Ui, editor: &mut Editor, layout: &Layout, state: &mut HeaderState) {
+    let Some((track, from)) = state.moved.and_then(|id| Some((id, editor.project.track_index(id)?))) else {
+        state.moved = None;
+        return;
+    };
+    if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+        state.moved = None;
+        return;
+    }
+    let Some(pointer) = ui.input(|input| input.pointer.latest_pos()) else { return };
+    let count = editor.project.tracks.len().min(layout.track_count());
+    let gap = (0..count).filter(|index| layout.header(&editor.view, *index).center().y < pointer.y).count();
+    let to = moved_to(from, gap);
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+    if to != from {
+        let y = if gap < count {
+            layout.header(&editor.view, gap).top()
+        } else {
+            layout.header(&editor.view, count - 1).bottom()
+        };
+        let across = layout.headers.left()..=layout.tracks.right();
+        ui.painter().hline(across, y, Stroke::new(3.0, theme::ACCENT));
+    }
+    if !ui.input(|input| input.pointer.primary_down()) {
+        state.moved = None;
+        if to != from {
+            editor.move_track(track, to);
+        }
+    }
 }
 
 /// Right-click menu of a track header.
@@ -113,6 +162,17 @@ fn header_menu(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut Head
         ui.close();
     }
     ui.separator();
+    if let Some(index) = editor.project.track_index(track.id) {
+        let last = editor.project.tracks.len() - 1;
+        if ui.add_enabled(index > 0, Button::new("Monter la piste")).clicked() {
+            editor.move_track(track.id, index - 1);
+            ui.close();
+        }
+        if ui.add_enabled(index < last, Button::new("Descendre la piste")).clicked() {
+            editor.move_track(track.id, index + 1);
+            ui.close();
+        }
+    }
     if ui.button("Dupliquer la piste").clicked() {
         editor.apply(Edit::DuplicateTrack { track: track.id });
         ui.close();
@@ -145,7 +205,8 @@ fn header_menu(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut Head
 fn name_field(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut HeaderState) {
     let Some(rename) = state.renaming.as_mut().filter(|rename| rename.track == track.id) else {
         let label = egui::Label::new(RichText::new(&track.name).strong()).sense(Sense::click()).truncate();
-        let response = ui.add(label).on_hover_text("Double-clic pour renommer");
+        let response =
+            ui.add(label).on_hover_text("Double-clic pour renommer, glisser l'en-tête pour déplacer la piste");
         if response.double_clicked() {
             state.start_rename(track);
         }
@@ -305,5 +366,11 @@ mod tests {
         for (index, a) in TRACK_COLORS.iter().enumerate() {
             assert!(!TRACK_COLORS[index + 1..].contains(a));
         }
+    }
+
+    #[test]
+    fn a_dragged_track_lands_where_the_line_shows() {
+        // Dropped just above or just below itself, it stays.
+        assert_eq!([0, 1, 2, 3, 4].map(|gap| moved_to(2, gap)), [0, 1, 2, 2, 3]);
     }
 }
