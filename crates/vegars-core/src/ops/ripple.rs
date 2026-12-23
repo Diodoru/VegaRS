@@ -57,15 +57,27 @@ pub(crate) fn shift_after(
             // What stays keeps its automation: that of the rest starts after it.
             let staying = track.events.iter().filter(|event| event.start < from && !exclude.contains(&event.id));
             let held = staying.map(Event::end).max().unwrap_or(Time::ZERO);
+            // Where what moves began: those left out may have moved already.
+            let began = |event: &Event| match exclude.contains(&event.id) {
+                true => Some(event.start - delta).filter(|start| *start >= from),
+                false => Some(event.start).filter(|start| *start >= from),
+            };
+            let first = track.events.iter().filter_map(began).min();
             for event in track.events.iter_mut().filter(|e| moves(e.start, e.id)) {
                 event.start = (event.start + delta).max(Time::ZERO);
             }
             track.sort_events();
             for envelope in &mut track.envelopes {
-                if delta < Time::ZERO {
+                if delta < Time::ZERO && held <= from + delta {
                     // The time that goes takes its automation along.
-                    let from = held.max(from + delta).max(Time::ZERO);
-                    envelope.remove_range(from, from - delta);
+                    envelope.remove_range((from + delta).max(Time::ZERO), from);
+                } else if delta < Time::ZERO {
+                    // Only what is empty goes. The rest of the way, what moves
+                    // goes over what stays, with its automation.
+                    let Some(first) = first else { continue };
+                    let empty = (first - held).clamp(Time::ZERO, Time::ZERO - delta);
+                    envelope.remove_range(first - empty, first);
+                    envelope.shift_after(first - empty, delta + empty);
                 } else {
                     envelope.shift_after(held.max(from), delta);
                 }
@@ -139,15 +151,16 @@ pub(crate) fn of_footage(gaps: Vec<Gap>) -> Vec<Gap> {
     gaps.into_iter().filter(closes).collect()
 }
 
-/// The tracks of the other streams of the recordings that `gaps` were cut from:
-/// what follows on them has to stay in time as well.
-fn sibling_tracks(project: &Project, gaps: &[&Gap]) -> Vec<TrackId> {
-    let sibling = |event: &Event| {
+/// The tracks of the other streams of the recordings that `gaps` were cut from,
+/// with the end of these streams: what follows on them has to stay in time as
+/// well.
+fn sibling_tracks(project: &Project, gaps: &[&Gap]) -> Vec<(TrackId, Time)> {
+    let sibling = |event: &&Event| {
         event.media.is_some()
             && gaps.iter().any(|gap| gap.group.is_some() && (gap.group, gap.media) == (event.group, event.media))
     };
     let tracks = project.tracks.iter().filter(|_| !project.ignore_groups);
-    tracks.filter(|track| track.events.iter().any(sibling)).map(|track| track.id).collect()
+    tracks.filter_map(|track| Some((track.id, track.events.iter().filter(sibling).map(Event::end).max()?))).collect()
 }
 
 /// With auto-ripple on, bring back what follows `gaps`. Each stretch of time is
@@ -171,7 +184,7 @@ pub(crate) fn close_gaps(project: &mut Project, gaps: &[Gap]) {
     let mut spans: BTreeMap<Option<TrackId>, Vec<(Time, Time)>> = BTreeMap::new();
     for set in sets {
         let mut tracks: HashSet<TrackId> = set.iter().map(|gap| gap.track).collect();
-        tracks.extend(sibling_tracks(project, &set));
+        tracks.extend(sibling_tracks(project, &set).into_iter().map(|(track, _)| track));
         let mut empty = merge_spans(set.iter().map(|gap| (gap.start, gap.end)).collect());
         for event in project.tracks.iter().filter(|track| tracks.contains(&track.id)).flat_map(|track| &track.events) {
             empty = without(empty, event.start, event.end());
@@ -205,37 +218,49 @@ pub(crate) fn follow_edge(project: &mut Project, ends: &[(TrackId, Time)], delta
             Some(Gap::left_by(*track, project.event(*id)?, from, to))
         })
         .collect();
+    let Some((first, last)) = gaps.iter().map(|gap| (gap.start, gap.end)).min() else { return };
     let exclude: HashSet<EventId> = edited.iter().copied().collect();
     let own: HashSet<TrackId> = gaps.iter().map(|gap| gap.track).collect();
     let mut siblings = sibling_tracks(project, &gaps.iter().collect::<Vec<_>>());
-    siblings.retain(|track| !own.contains(track));
+    siblings.retain(|(track, _)| !own.contains(track));
     let mut spans: Vec<(TrackId, Time, Time)> = gaps.iter().map(|gap| (gap.track, gap.start, gap.end)).collect();
-    if let Some((_, start, end)) = spans.iter().copied().min_by_key(|(_, start, _)| *start) {
-        spans.extend(siblings.into_iter().map(|track| (track, start, end)));
-    }
-    // Pulled back, every track goes as far as the one with the least room.
-    let room = |(track, start, end): &(TrackId, Time, Time)| {
-        let events = project.track(*track).into_iter().flat_map(|track| &track.events);
-        let taken = events.filter(|event| event.end() > *start).map(|event| event.start.max(*start));
-        taken.min().map_or(*end, |taken| taken.min(*end)) - *start
-    };
-    let pulled = if delta < Time::ZERO { spans.iter().map(room).min().unwrap_or_default() } else { Time::ZERO };
-    if delta < Time::ZERO && pulled == Time::ZERO {
+    if delta > Time::ZERO {
+        // The sound of the next clip may start before its picture.
+        spans.extend(siblings.into_iter().map(|(track, end)| (track, end.min(first), last)));
+        if scope == RippleScope::AllTracks {
+            spans.iter_mut().filter(|span| own.contains(&span.0)).for_each(|span| span.1 = first);
+            spans.extend(project.tracks.iter().map(|track| (track.id, first, last)));
+            shift_after(project, &RippleTargets { tracks: Vec::new(), markers: true }, first, delta, &exclude);
+        }
+        let mut from: BTreeMap<TrackId, Time> = BTreeMap::new();
+        for (track, start, _) in spans {
+            from.entry(track).and_modify(|from| *from = (*from).min(start)).or_insert(start);
+        }
+        for (track, from) in from {
+            shift_after(project, &RippleTargets { tracks: vec![track], markers: false }, from, delta, &exclude);
+        }
         return;
     }
-    let mut from: BTreeMap<Option<TrackId>, Time> = BTreeMap::new();
+    spans.extend(siblings.into_iter().map(|(track, _)| (track, first, last)));
+    // Every track goes back as far as the one with the least room.
+    let room = |(track, start, end): &(TrackId, Time, Time)| {
+        let events = project.track(*track).into_iter().flat_map(|track| &track.events);
+        let others = events.filter(|event| event.end() > *start && !exclude.contains(&event.id));
+        others.map(|event| event.start.max(*start)).min().map_or(*end, |taken| taken.min(*end)) - *start
+    };
+    let pulled = spans.iter().map(room).min().unwrap_or_default();
+    if pulled == Time::ZERO {
+        return;
+    }
+    let mut starts: BTreeMap<Option<TrackId>, Time> = BTreeMap::new();
     for (track, start, _) in spans {
         let track = (scope == RippleScope::AffectedTracks).then_some(track);
-        let follows = start + pulled;
-        from.entry(track).and_modify(|from| *from = (*from).min(follows)).or_insert(follows);
+        starts.entry(track).and_modify(|known| *known = (*known).min(start)).or_insert(start);
     }
-    for (track, from) in from {
+    for (track, start) in starts {
         let affected: Vec<TrackId> = track.into_iter().collect();
-        let Some(targets) = targets(project, &affected) else { continue };
-        if delta < Time::ZERO {
-            pull_back(project, &targets, from - pulled, from, &exclude);
-        } else {
-            shift_after(project, &targets, from, delta, &exclude);
+        if let Some(targets) = targets(project, &affected) {
+            pull_back(project, &targets, start, start + pulled, &exclude);
         }
     }
 }
@@ -754,23 +779,12 @@ mod tests {
 
     #[test]
     fn a_long_sound_keeps_the_next_clip_in_time() {
-        use crate::event::EventSpec;
         use crate::ops::trim_group_end;
         let (mut project, video) = project_with_track();
-        let audio = project.add_track(TrackKind::Audio, "Audio 1");
-        let media = project.add_media("prise.mkv", secs(60.0), None, None);
-        let mut clip = |spans: [(f64, f64); 2]| {
-            let ids = [video, audio].into_iter().zip(spans).map(|(track, (start, end))| {
-                let (start, length) = (secs(start), secs(end - start));
-                let spec = EventSpec { name: "p".into(), media: Some(media), start, length, source_offset: start };
-                project.add_event(track, spec).unwrap()
-            });
-            let ids: Vec<EventId> = ids.collect();
-            group_events(&mut project, &ids).unwrap();
-            ids
-        };
         // Its sound goes on for four seconds under the next picture.
-        let (first, next) = (clip([(0.0, 10.0), (0.0, 14.0)]), clip([(10.0, 20.0), (14.0, 20.0)]));
+        let clips = [[(0.0, 10.0), (0.0, 14.0)], [(10.0, 20.0), (14.0, 20.0)]];
+        let clips = recorded(&mut project, video, &clips);
+        let (first, next) = (clips[0], clips[1]);
         project.auto_ripple = true;
         for (end, moved) in [(8.0, 0.0), (12.0, 2.0)] {
             let mut trimmed = project.clone();
@@ -778,5 +792,71 @@ mod tests {
             let spans: Vec<_> = next.iter().map(|id| span(&trimmed, *id)).collect();
             assert_eq!(spans, [(10.0 + moved, 20.0 + moved), (14.0 + moved, 20.0 + moved)], "to {end}");
         }
+    }
+
+    /// Clips of one recording, each a picture and its sound, grouped.
+    fn recorded(project: &mut Project, video: TrackId, clips: &[[(f64, f64); 2]]) -> Vec<[EventId; 2]> {
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(60.0), None, None);
+        let mut clip = |spans: &[(f64, f64); 2]| {
+            let ids = [(video, spans[0]), (audio, spans[1])].map(|(track, (start, end))| {
+                let (start, length) = (secs(start), secs(end - start));
+                let spec = EventSpec { name: "p".into(), media: Some(media), start, length, source_offset: start };
+                project.add_event(track, spec).unwrap()
+            });
+            group_events(project, &ids).unwrap();
+            ids
+        };
+        clips.iter().map(&mut clip).collect()
+    }
+
+    #[test]
+    fn a_shorter_clip_closes_up_even_when_its_sound_ends_later() {
+        use crate::ops::{stretch_group, Edge};
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            let clips = [[(0.0, 10.0), (0.0, 11.0)], [(10.0, 20.0), (11.0, 20.0)]];
+            let clips = recorded(&mut project, video, &clips);
+            (project.auto_ripple, project.ripple_scope) = (true, scope);
+            stretch_group(&mut project, clips[0][0], Edge::End, secs(8.0)).unwrap();
+            assert_eq!(clips[1].map(|id| span(&project, id)), [(8.0, 18.0), (9.0, 18.0)], "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_that_starts_early_follows_its_picture() {
+        use crate::ops::trim_group_end;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 7.0)], [(10.0, 20.0), (7.0, 20.0)]]);
+            // Over the first picture: it does not follow.
+            let titles = project.add_track(TrackKind::Video, "Titres");
+            let title = add(&mut project, titles, 8.0, 1.0);
+            (project.auto_ripple, project.ripple_scope) = (true, scope);
+            trim_group_end(&mut project, clips[0][0], secs(12.0)).unwrap();
+            assert_eq!(clips[1].map(|id| span(&project, id)), [(12.0, 22.0), (9.0, 22.0)], "{scope:?}");
+            assert_eq!(span(&project, title), (8.0, 9.0), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn what_moves_over_what_stays_takes_its_automation() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::fade::FadeCurve;
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let picture = add(&mut project, video, 10.0, 10.0);
+        add(&mut project, audio, 0.0, 60.0);
+        let outro = add(&mut project, audio, 60.0, 10.0);
+        let envelope = project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume);
+        for (time, value) in [(30.0, 1.0), (65.0, 1.0), (70.0, 0.0)] {
+            envelope.set_point(EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear });
+        }
+        (project.auto_ripple, project.ripple_scope) = (true, RippleScope::AllTracks);
+        delete_events(&mut project, &[picture]).unwrap();
+        assert_eq!(span(&project, outro), (50.0, 60.0));
+        let envelope = project.track(audio).unwrap().envelope(EnvelopeKind::Volume).unwrap();
+        let points: Vec<_> = envelope.points().iter().map(|point| (point.time.as_secs_f64(), point.value)).collect();
+        assert_eq!(points, [(30.0, 1.0), (55.0, 1.0), (60.0, 0.0)]);
     }
 }
