@@ -15,12 +15,21 @@ pub mod video_fx;
 
 use std::ops::RangeInclusive;
 
-use egui::emath::Numeric;
 use egui::{Slider, SliderClamping};
 
-/// A slider that only changes what the user changes. By default, egui writes the
-/// value back at each frame, rounded as it is shown and brought inside the range:
-/// just looking at a project would edit it.
-pub fn edit_slider<'a, Num: Numeric>(value: &'a mut Num, range: RangeInclusive<Num>) -> Slider<'a> {
-    Slider::new(value, range).clamping(SliderClamping::Edits)
+/// A slider that only changes what the user changes, shown with `decimals`. By
+/// default, egui writes the value back at each frame, rounded as it is shown and
+/// brought inside the range: just looking at a project would edit it. Leaving
+/// its number without typing anything would round it too.
+pub fn edit_slider(value: &mut f32, range: RangeInclusive<f32>, decimals: i32) -> Slider<'_> {
+    // Closer than that, it is the same number on the screen.
+    let rounding = 0.501 * 10.0_f64.powi(-decimals);
+    let range = f64::from(*range.start())..=f64::from(*range.end());
+    let slider = Slider::from_get_set(range, move |edited| {
+        if let Some(edited) = edited.filter(|edited| (edited - f64::from(*value)).abs() > rounding) {
+            *value = edited as f32;
+        }
+        f64::from(*value)
+    });
+    slider.clamping(SliderClamping::Edits).max_decimals(decimals as usize)
 }

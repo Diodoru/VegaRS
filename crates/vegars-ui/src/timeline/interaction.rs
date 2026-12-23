@@ -402,6 +402,12 @@ impl Interaction {
                 let targets = editor.snap_targets(&moving, true);
                 let (time, snapped) = editor.snap_time(pointer_time, &targets);
                 self.snap_line = snapped;
+                let edge = editor.project.event(id).map(|event| if left { event.start } else { event.end() });
+                if edge == Some(time) {
+                    // Back where it was: nothing to undo.
+                    (self.pending, self.preview) = (None, None);
+                    return;
+                }
                 match (left, modifiers.command) {
                     (true, false) => Edit::TrimStart { id, new_start: time },
                     (true, true) => Edit::StretchStart { id, new_start: time },
@@ -808,6 +814,11 @@ mod tests {
         let (mut editor, layout) = fixture();
         editor.snapping = false;
         let id = add(&mut editor, 0, 10.0, 10.0);
+        let point = EnvelopePoint { time: secs(5.0), value: 0.5, curve: Default::default() };
+        editor.project.event_mut(id).unwrap().envelope = vec![point];
+        // Its line would be what is held.
+        editor.show_envelopes = false;
+        let before = editor.project.clone();
         // By its body, slipping, and by an edge.
         for (from, modifiers) in [(15.0, NONE), (15.0, Modifiers::ALT), (19.8, NONE)] {
             let mut interaction = Interaction::default();
@@ -817,7 +828,7 @@ mod tests {
                 update(&mut interaction, &mut editor, &layout, (to, 0, 40.0), modifiers);
             }
             interaction.finish(&mut editor);
-            assert_eq!(span(&editor.project, id), (10.0, 20.0), "from {from}");
+            assert!(editor.project == before, "from {from}");
             assert_eq!(editor.undo_label(), None, "from {from}");
         }
     }
