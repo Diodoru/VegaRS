@@ -62,6 +62,9 @@ pub struct Editor {
     pub cursor: Time,
     /// Time selection (loop region), `start < end`.
     pub time_selection: Option<(Time, Time)>,
+    /// The time selection was made after events were last selected: it is what
+    /// `Delete` acts on.
+    range_chosen: bool,
     clock: Box<dyn Clock>,
     /// Show the whole project in the timeline, at its next frame.
     pub fit_timeline: bool,
@@ -143,6 +146,7 @@ impl Editor {
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
             fit_timeline: false,
+            range_chosen: false,
             library: Arc::new(MediaLibrary::new()),
             proxies: None,
             use_proxies: false,
@@ -443,8 +447,12 @@ impl Editor {
 
     /// `Delete`: the selected events, or else what the time selection holds.
     pub fn delete_selection(&mut self) {
-        if self.selection.is_empty() {
+        if self.is_range_chosen() {
             self.remove_time_selection(self.project.auto_ripple);
+            return;
+        }
+        if self.selection.is_empty() {
+            self.status = "Aucun événement sélectionné, ni plage de temps (I et O)".to_owned();
             return;
         }
         self.apply(Edit::DeleteEvents { ids: self.selection.clone() });
@@ -517,13 +525,26 @@ impl Editor {
 
     fn select_time(&mut self, start: Time, end: Time) {
         if start < end {
-            self.time_selection = Some((start, end));
-            // What `Delete` acts on is the last thing chosen.
-            self.selection.clear();
+            self.choose_range(start, end);
             self.status = "Sélection temporelle".to_owned();
         } else {
             self.status = "Sélection temporelle : rien à sélectionner de ce côté du curseur".to_owned();
         }
+    }
+
+    /// Select a stretch of time instead of events: what `Delete` acts on is the
+    /// last thing chosen, and it is the only one highlighted.
+    pub fn choose_range(&mut self, start: Time, end: Time) {
+        self.time_selection = Some((start, end));
+        self.selection.clear();
+        self.range_chosen = true;
+    }
+
+    /// Whether `Delete` acts on the time selection. Not once an event was
+    /// selected after it, even if that event is gone: a second press must not
+    /// remove more than was asked for.
+    pub(crate) fn is_range_chosen(&self) -> bool {
+        self.range_chosen && self.time_selection.is_some() && self.selection.is_empty()
     }
 
     /// `Q`.
@@ -732,16 +753,19 @@ impl Editor {
     }
 
     pub fn select_only(&mut self, id: EventId) {
+        self.range_chosen = false;
         self.selection = vec![id];
     }
 
     pub fn add_to_selection(&mut self, id: EventId) {
+        self.range_chosen = false;
         if !self.is_selected(id) {
             self.selection.push(id);
         }
     }
 
     pub fn toggle_selected(&mut self, id: EventId) {
+        self.range_chosen = false;
         match self.selection.iter().position(|selected| *selected == id) {
             Some(index) => {
                 self.selection.remove(index);
@@ -751,6 +775,7 @@ impl Editor {
     }
 
     pub fn set_selection(&mut self, ids: Vec<EventId>) {
+        self.range_chosen &= ids.is_empty();
         self.selection = ids;
     }
 
@@ -759,6 +784,7 @@ impl Editor {
     }
 
     pub fn select_all(&mut self) {
+        self.range_chosen = false;
         self.selection = self.project.all_events().map(|event| event.id).collect();
     }
 

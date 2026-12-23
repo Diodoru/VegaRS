@@ -14,10 +14,7 @@ impl Editor {
     /// `Delete` on a time selection: remove what it holds on every track. With
     /// `close`, what follows comes back.
     pub(crate) fn remove_time_selection(&mut self, close: bool) {
-        let Some((from, to)) = self.time_selection else {
-            self.status = "Aucun événement sélectionné, ni plage de temps (I et O)".to_owned();
-            return;
-        };
+        let Some((from, to)) = self.time_selection else { return };
         let label = if close { "Supprimer la plage et refermer" } else { "Supprimer la plage" };
         if self.apply_with(label, move |project| ops::remove_range(project, from, to, close)) && close {
             // That time is no more.
@@ -29,7 +26,7 @@ impl Editor {
     /// `Ctrl+Delete`: delete the selection and close the gap, whatever the state
     /// of auto-ripple.
     pub fn delete_and_close(&mut self) {
-        if self.selection().is_empty() {
+        if self.is_range_chosen() {
             self.remove_time_selection(true);
             return;
         }
@@ -132,6 +129,10 @@ mod tests {
         assert_eq!(editor.project.all_events().count(), 6);
         assert_eq!(editor.project.tracks[0].events[0].start, Time::ZERO, "the next clip took its place");
         assert!(!editor.project.auto_ripple && editor.time_selection.is_some());
+        // A key held a little too long takes nothing more away.
+        editor.delete_selection();
+        editor.delete_and_close();
+        assert_eq!(editor.project.all_events().count(), 6);
     }
 
     #[test]
@@ -161,6 +162,24 @@ mod tests {
         assert_eq!(start(&editor), before + Time::from_frames(11, editor.project.settings.frame_rate));
         editor.undo();
         assert_eq!(start(&editor), before);
+    }
+
+    #[test]
+    fn nudges_are_one_step_with_the_effects_in_sight_too() {
+        let mut editor = editor();
+        let last = editor.project.tracks[0].events[3].id;
+        editor.select_only(last);
+        let before = editor.project.clone();
+        let ctx = egui::Context::default();
+        for _ in 0..5 {
+            editor.nudge(1);
+            let shown = ctx.run_ui(Default::default(), |ui| {
+                crate::panels::video_fx::show(ui, &mut editor, Instant::now());
+            });
+            shown.drop_without_applying_deltas();
+        }
+        editor.undo();
+        assert_eq!(editor.project, before);
     }
 
     #[test]
