@@ -153,8 +153,9 @@ fn packed_plane(data: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Ve
     packed
 }
 
-/// Quarter turns clockwise a display matrix asks for. Mirrored pictures and
-/// other angles are not supported: the closest turn is given.
+/// Quarter turns clockwise a display matrix asks for. Mirrors are not
+/// supported, only the turn that goes with them; for other angles, the closest
+/// turn is given.
 fn turns_of(matrix: &[u8]) -> u8 {
     let (values, _) = matrix.as_chunks::<4>();
     let Some([a, b, _, c, d]) =
@@ -166,6 +167,7 @@ fn turns_of(matrix: &[u8]) -> u8 {
     if scales.contains(&0.0) {
         return 0;
     }
+    let (a, b) = if a * d < b * c { (-a, -b) } else { (a, b) };
     let angle = (b / scales[1]).atan2(a / scales[0]).to_degrees();
     (angle / 90.0).round().rem_euclid(4.0) as u8
 }
@@ -290,7 +292,9 @@ impl VideoReader {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
             let average = stream.avg_frame_rate();
             let rate = index_rate(average, stream.rate());
-            let step = (as_f64(rate) / as_f64(average).max(1.0)).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
+            // Without an average, as browsers record, that of most videos.
+            let usual = if as_f64(average) > 0.0 { as_f64(average) } else { as_f64(rate).min(30.0) };
+            let step = (as_f64(rate) / usual).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
             // `i64::MIN` is FFmpeg's "no timestamp".
             let start = if stream.start_time() == i64::MIN { 0 } else { stream.start_time() };
             (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate, step, stream_turns(&stream))
@@ -400,22 +404,33 @@ impl VideoReader {
             return Ok(self.last.clone());
         }
         let (position, reach) = (self.last.as_ref().map_or(0, |last| last.end), SEEK_AHEAD * self.step);
-        // Where the last seek went, and how much earlier the next one goes.
-        let (mut sought, mut earlier) = (0, reach);
-        if !self.still && (target < position || target - position > reach) {
-            sought = target;
+        // Where the last seek went, if there was one, and how much earlier the
+        // next one goes.
+        let (mut sought, mut earlier) = (None, reach);
+        let lost = self.last.is_none() && self.draining;
+        if !self.still && (lost || target < position || target - position > reach) {
+            sought = Some(target);
             self.seek(target);
         }
-        while let Some(mut frame) = self.advance()? {
-            if self.last.is_none() && frame.index > target {
-                if sought > 0 {
-                    // Files are searched by the time of decoding: after a hole,
-                    // the picture that ends it comes too soon.
-                    sought = (sought - earlier).max(0);
-                    earlier *= 4;
-                    self.seek(sought);
-                    continue;
+        loop {
+            let frame = self.advance()?;
+            let too_late = self.last.is_none() && frame.as_ref().is_none_or(|frame| frame.index > target);
+            if let Some(place) = sought.filter(|_| too_late) {
+                // Files are searched by the time of decoding: after a hole, the
+                // picture that ends it comes too soon. And some lead between two
+                // key frames, where nothing can be decoded until the next one.
+                let place = (place - earlier).max(0);
+                earlier *= 4;
+                sought = (place > 0).then_some(place);
+                match sought {
+                    Some(place) => self.seek(place),
+                    // Not all of them can go back to their very first frame.
+                    None => self.start_over()?,
                 }
+                continue;
+            }
+            let Some(mut frame) = frame else { break };
+            if too_late {
                 // Nothing comes before the first frame.
                 frame.index = target;
             }
@@ -453,6 +468,15 @@ impl VideoReader {
     /// The frame at `target` (see [`VideoReader::read_to`]).
     pub fn frame_at(&mut self, target: i64) -> Result<Option<Arc<VideoFrame>>, MediaError> {
         self.read_to(target, &mut |_| {})
+    }
+
+    /// Read the file again from its beginning.
+    fn start_over(&mut self) -> Result<(), MediaError> {
+        self.input = ffmpeg::format::input(&self.path).map_err(MediaError::ffmpeg(&self.path))?;
+        self.decoder.flush();
+        self.draining = false;
+        (self.last, self.next) = (None, None);
+        Ok(())
     }
 
     /// Jump to the key frame at or before `target`.
@@ -828,7 +852,8 @@ mod tests {
 
     #[test]
     fn photos_are_turned_as_their_camera_says() {
-        for (orientation, turns) in [(1, 0), (6, 1), (3, 2), (8, 3)] {
+        // The even ones up to 4, then the odd ones, are mirrored too.
+        for (orientation, turns) in [(1, 0), (6, 1), (3, 2), (8, 3), (2, 0), (7, 1), (4, 2), (5, 3)] {
             let Some(path) = testutil::make_test_image("photo.jpg", "red") else {
                 eprintln!("ffmpeg executable not found: skipped");
                 return;
@@ -839,5 +864,23 @@ mod tests {
             assert_eq!(info.turns, turns, "orientation {orientation}");
             assert_eq!((info.width, info.height), if turns % 2 == 1 { (48, 64) } else { (64, 48) });
         }
+    }
+
+    #[test]
+    fn the_end_of_a_transport_stream_is_reached_from_its_last_key_frame() {
+        let Some(path) = testutil::make_long_group_video("group.ts") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // Straight there, then near the start, each with a new reader.
+        for seconds in [7.5, 1.0, 100.0] {
+            let mut reader = VideoReader::open(&path).unwrap();
+            let index = reader.frame_index_at(Time::from_secs_f64(seconds));
+            for index in [index, 10, index] {
+                let frame = reader.frame_at(index).unwrap();
+                assert!(frame.is_some_and(|frame| frame.covers(index)), "frame {index}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 }

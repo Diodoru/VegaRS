@@ -130,6 +130,13 @@ impl Store {
         }
     }
 
+    /// Put back a frame its reader still holds, but the store does not.
+    fn restore(&mut self, path: &Arc<Path>, frame: &Arc<VideoFrame>) {
+        if self.peek(path, frame.index).is_none() {
+            self.insert(path, frame);
+        }
+    }
+
     fn insert(&mut self, path: &Arc<Path>, frame: &Arc<VideoFrame>) {
         let key = (Arc::clone(path), frame.index);
         self.bytes += frame.byte_size();
@@ -420,7 +427,10 @@ fn decode_loop(
                 lock(&shared.store).insert(&key_path, frame);
             };
             let reached = match reader.read_to(index, &mut store_frame) {
-                Ok(Some(frame)) => frame.end,
+                Ok(Some(frame)) => {
+                    lock(&shared.store).restore(&key_path, &frame);
+                    frame.end
+                }
                 Ok(None) => break,
                 Err(error) => {
                     tracing::warn!(%error, "video not read");
@@ -854,6 +864,30 @@ mod tests {
             [Some(10), Some(10), Some(10), Some(100), Some(100)]
         );
         assert_eq!(found(200, 5), None);
+    }
+
+    #[test]
+    fn a_long_frame_that_was_evicted_comes_back() {
+        let Some(path) = testutil::make_held_video("evicted.mp4", false) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        let key: Arc<Path> = Arc::from(path.as_path());
+        let shown = |at: f64| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while cache.frame(&path, secs(at), false).is_none_or(|frame| !frame.covers((at * 30.0) as i64)) {
+                assert!(Instant::now() < deadline, "nothing at {at} s");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        shown(3.0);
+        // Another video took all the room, then the playhead moves in the hole.
+        lock(&cache.shared.store).insert(&Arc::from(Path::new("other.mp4")), &blank(0, DEFAULT_BUDGET));
+        assert!(lock(&cache.shared.store).peek(&key, 90).is_none());
+        shown(3.5);
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
