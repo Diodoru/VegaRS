@@ -178,6 +178,15 @@ pub fn make_offset_video(name: &str, audio_delay: f64) -> Option<PathBuf> {
     )
 }
 
+/// Five seconds of a 440 Hz tone in PCM, without the parts that `hole`, an
+/// FFmpeg expression of the time `t`, selects. The rest keeps its timing.
+pub fn make_gapped_audio(name: &str, hole: &str) -> Option<PathBuf> {
+    let tone = "sine=frequency=440:sample_rate=48000:samples_per_frame=480:duration=5";
+    let filter = format!("volume=4,aselect='not({hole})'");
+    let codec = if name.ends_with("ts") { "mp2" } else { "pcm_s16le" };
+    run_ffmpeg(name, &["-f", "lavfi", "-i", tone, "-af", &filter, "-ac", "2", "-c:a", codec, "-copyts"])
+}
+
 /// Encode a small H.264 + AAC test file (320x180, 25 fps, 48 kHz stereo
 /// 440 Hz tone) with the `ffmpeg` executable. `None` if it is not installed.
 pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {

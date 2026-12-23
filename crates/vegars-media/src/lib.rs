@@ -22,6 +22,7 @@ pub mod hwaccel;
 pub mod library;
 pub mod media_cache;
 pub mod mixer;
+pub(crate) mod packets;
 pub mod pcm;
 pub mod peaks;
 pub mod probe;

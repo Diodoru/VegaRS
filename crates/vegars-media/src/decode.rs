@@ -11,6 +11,7 @@ use ffmpeg_next::software::resampling;
 use ffmpeg_next::{frame, ChannelLayout};
 
 use crate::error::MediaError;
+use crate::packets::next_packet;
 use crate::pcm::PCM_RATE;
 use crate::probe;
 
@@ -46,6 +47,11 @@ pub fn audio_lead(audio_start: Option<f64>, video_start: Option<f64>) -> i64 {
     (offset * f64::from(PCM_RATE)).round() as i64
 }
 
+/// Sound missing for longer than this, in seconds, leaves a silence of the same
+/// length. Below, it goes unnoticed next to the picture, and the timestamps of
+/// some formats are no more precise.
+const MIN_GAP: f64 = 0.04;
+
 /// Where decoded blocks go; returns `false` to stop decoding.
 type Sink<'a> = &'a mut dyn FnMut(&[i16]) -> bool;
 
@@ -61,17 +67,34 @@ struct StreamDecoder {
     silence: usize,
     /// Samples to drop from the start of the sound.
     to_skip: usize,
+    time_base: f64,
+    /// Timestamp of the first sound, in seconds.
+    origin: Option<f64>,
+    /// Seconds of sound decoded since, with the silences that fill the gaps.
+    decoded: f64,
+    /// How far the timestamps can be believed, in seconds after `origin`.
+    longest: f64,
     /// Why the stream was given up, if it was.
     error: Option<ffmpeg::Error>,
 }
 
 impl StreamDecoder {
-    fn open(stream: &ffmpeg::format::stream::Stream, video_start: Option<f64>) -> Result<Self, ffmpeg::Error> {
-        let context = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?;
+    fn open(
+        stream: &ffmpeg::format::stream::Stream,
+        video_start: Option<f64>,
+        longest: f64,
+    ) -> Result<Self, ffmpeg::Error> {
+        let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
+        // Some codecs drop their first samples: their timestamps follow.
+        decoder.set_packet_time_base(stream.time_base());
         let lead = audio_lead(stream_start(stream), video_start);
         Ok(Self {
             index: stream.index(),
-            decoder: context.decoder().audio()?,
+            decoder: decoder.audio()?,
+            time_base: f64::from(stream.time_base()),
+            origin: None,
+            decoded: 0.0,
+            longest,
             resampler: None,
             samples: Vec::new(),
             silence: lead.max(0) as usize,
@@ -113,6 +136,7 @@ impl StreamDecoder {
     fn drain(&mut self, sink: Sink) -> bool {
         let mut decoded = frame::Audio::empty();
         while self.decoder.receive_frame(&mut decoded).is_ok() {
+            self.fill_gap(&decoded);
             match self.convert(&mut decoded) {
                 Ok(converted) => {
                     if !self.emit(&converted, sink) {
@@ -126,6 +150,24 @@ impl StreamDecoder {
             }
         }
         true
+    }
+
+    /// Have silence stand for the sound missing before `next`, if any: a packet
+    /// lost while recording, or damaged. What follows stays on the picture.
+    fn fill_gap(&mut self, next: &frame::Audio) {
+        if let Some(timestamp) = next.timestamp().or(next.pts()) {
+            let seconds = timestamp as f64 * self.time_base;
+            let at = seconds - *self.origin.get_or_insert(seconds);
+            let missing = at - self.decoded;
+            if missing > MIN_GAP && at < self.longest {
+                self.decoded = at;
+                let frames = (missing * f64::from(PCM_RATE)).round() as usize;
+                let skipped = frames.min(self.to_skip / 2);
+                self.to_skip -= skipped * 2;
+                self.silence += frames - skipped;
+            }
+        }
+        self.decoded += next.samples() as f64 / f64::from(next.rate().max(1));
     }
 
     fn convert(&mut self, decoded: &mut frame::Audio) -> Result<frame::Audio, ffmpeg::Error> {
@@ -197,6 +239,8 @@ pub fn decode_audio(path: &Path, mut sink: impl FnMut(&[i16]) -> bool) -> Result
 /// first video frame. Sound that starts later is preceded by silence, and
 /// sound that starts earlier loses its beginning.
 ///
+/// So does sound that is missing further on: silence takes its place.
+///
 /// A stream that cannot be decoded does not prevent the others from being
 /// decoded to the end; the first such failure is then returned.
 pub fn decode_audio_streams(
@@ -213,29 +257,38 @@ pub fn decode_audio_streams(
         .find(|stream| !stream.disposition().contains(Disposition::ATTACHED_PIC))
         .and_then(|stream| stream_start(&stream));
 
+    // Broken timestamps are far beyond the end of the file.
+    let duration = input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
+    let longest = if duration > 0.0 { duration + 1.0 } else { MAX_STREAM_OFFSET };
+
     let mut failure = None;
     let mut decoders = Vec::new();
     for (position, index) in streams.iter().enumerate() {
         let stream = input.stream(*index).ok_or_else(|| MediaError::NoAudio(path.to_owned()))?;
-        match StreamDecoder::open(&stream, video_start) {
+        match StreamDecoder::open(&stream, video_start, longest) {
             Ok(decoder) => decoders.push((position, decoder)),
             Err(error) => failure = failure.or(Some(error)),
         }
     }
-    for (stream, packet) in input.packets() {
-        let decoder = decoders.iter_mut().find(|(_, decoder)| decoder.index == stream.index());
+    let end = loop {
+        let packet = match next_packet(&mut input) {
+            Ok(Some(packet)) => packet,
+            Ok(None) => break None,
+            Err(error) => break Some(error),
+        };
+        let decoder = decoders.iter_mut().find(|(_, decoder)| decoder.index == packet.stream());
         let Some((position, decoder)) = decoder else { continue };
         if !decoder.decode(&packet, &mut |samples| sink(*position, samples)) {
             return Ok(());
         }
-    }
+    };
     for (position, decoder) in &mut decoders {
         if !decoder.finish(&mut |samples| sink(*position, samples)) {
             return Ok(());
         }
     }
     let failed = decoders.into_iter().find_map(|(_, decoder)| decoder.error);
-    failure.or(failed).map_or(Ok(()), |error| Err(on_error(error)))
+    end.or(failure).or(failed).map_or(Ok(()), |error| Err(on_error(error)))
 }
 
 #[cfg(test)]
@@ -410,5 +463,42 @@ mod tests {
         let result = decode_audio(&path, |_| true);
         std::fs::remove_file(&path).unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn missing_sound_leaves_a_silence_of_the_same_length() {
+        // From 1 to 2.5 s, then again for 200 ms, and for less than anyone hears.
+        let holes = "between(t,1,2.499)+between(t,3,3.199)+between(t,4,4.019)";
+        let Some(path) = testutil::make_gapped_audio("gaps.mkv", holes) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+
+        let seconds = decoded.len() as f64 / 2.0 / f64::from(PCM_RATE);
+        assert!((seconds - 5.0).abs() < 0.03, "{seconds} s");
+        for (from, to) in [(0.0, 0.95), (2.55, 2.95), (3.25, 3.95), (4.05, 4.95)] {
+            assert!(level(&decoded, from, to) > 0.2, "sound from {from} to {to}");
+        }
+        for (from, to) in [(1.05, 2.45), (3.03, 3.17)] {
+            assert_eq!(level(&decoded, from, to), 0.0, "silence from {from} to {to}");
+        }
+    }
+
+    #[test]
+    fn compressed_sound_without_gaps_is_left_alone() {
+        // Frames are dropped at the start of an AAC stream: that is no gap.
+        for name in ["whole.mp4", "whole.mkv", "whole.ts"] {
+            let Some(path) = testutil::make_test_video(name, 4.0) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let decoded = decode_all(&path);
+            std::fs::remove_file(&path).unwrap();
+            // The tone never stops, but where it starts and ends.
+            let blocks = (1..38).map(|tenth| f64::from(tenth) / 10.0);
+            assert!(blocks.into_iter().all(|from| level(&decoded, from, from + 0.01) > 0.05), "{name}");
+        }
     }
 }

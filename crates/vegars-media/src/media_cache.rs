@@ -27,8 +27,9 @@ pub const DEFAULT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 /// Disk space the proxies can take besides.
 const PROXY_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 
-/// Ends every complete file. Change it with the format.
-const MAGIC: &[u8; 8] = b"VRSAUD01";
+/// Ends every complete file. Change it with the format, or when decoding gives
+/// another sound: 02 fills the gaps with silence.
+const MAGIC: &[u8; 8] = b"VRSAUD02";
 const EXTENSION: &str = "audio";
 const PROXY_EXTENSION: &str = "proxy";
 const UNFINISHED: &str = "part";
