@@ -195,8 +195,8 @@ fn make_proxy(
     let whole = thread::scope(|scope| {
         let (sender, decoded) = crossbeam_channel::bounded::<Arc<VideoFrame>>(DECODED_AHEAD);
         let mut position = first.index;
-        scope.spawn(move || {
-            while let Ok(Some(frame)) = reader.frame_at(position + 1) {
+        let decoding = scope.spawn(move || -> Result<(), MediaError> {
+            while let Some(frame) = reader.frame_at(position + 1)? {
                 // The end gives the last frame again. The other side may
                 // have been stopped.
                 if frame.index <= position || sender.send(Arc::clone(&frame)).is_err() {
@@ -204,23 +204,25 @@ fn make_proxy(
                 }
                 position = frame.index;
             }
+            Ok(())
         });
         let mut current = first;
         loop {
             // Each frame lasts until the next one.
             let next = decoded.recv().ok();
             let last = next.as_ref().map_or(current.index, |next| next.index - 1);
-            writer.write_up_to(last, &current)?;
+            writer.write_up_to(last, &current).map_err(&on_error)?;
             if !go_on(last) {
                 return Ok(false);
             }
             match next {
                 Some(next) => current = next,
-                None => return Ok(true),
+                // A read that failed is not the end of the video.
+                None => return decoding.join().unwrap_or(Ok(())).map(|()| true),
             }
         }
     });
-    if !whole.map_err(&on_error)? {
+    if !whole? {
         return Ok(Made::Stopped);
     }
     writer.finish().map_err(&on_error)?;
@@ -534,5 +536,29 @@ mod tests {
             std::fs::remove_file(&original).unwrap();
         }
         std::fs::remove_dir_all(&folder).ok();
+    }
+
+    /// Windows refuses to read a locked file, as it does one on a lost drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_proxy_of_a_video_read_in_part_is_not_kept() {
+        let Some(original) = testutil::make_uneven_video("cut.mkv") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let small = testutil::temp_path("cut.part");
+        let mut lock = None;
+        let made = make_proxy(&original, &small, ProxySize::P540, &mut |_| {
+            lock.get_or_insert_with(|| {
+                let file = std::fs::File::open(&original).unwrap();
+                file.lock().unwrap();
+                file
+            });
+            true
+        });
+        assert!(made.is_err(), "{made:?}");
+        drop(lock);
+        std::fs::remove_file(&original).unwrap();
+        let _ = std::fs::remove_file(&small);
     }
 }
