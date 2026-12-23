@@ -54,6 +54,8 @@ pub enum Action {
     /// Freeze the picture from the cursor to the end of its event.
     FreezeFrame,
     Delete,
+    /// `Ctrl+Delete`: delete and close the gap.
+    DeleteAndClose,
     Group,
     Ungroup,
     Marker,
@@ -67,6 +69,15 @@ pub enum Action {
     StepFrames(i64),
     GoToStart,
     GoToEnd,
+    /// Go to where an event starts or ends.
+    PreviousCut,
+    NextCut,
+    /// Move the selected events by a number of frames.
+    Nudge(i64),
+    /// Select every event from the cursor on.
+    SelectToEnd,
+    /// Show the whole project in the timeline.
+    ZoomToFit,
     /// Render the selected events to a file that takes their place.
     Precompose,
     Zoom(f64),
@@ -148,6 +159,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::TrimEnd => editor.trim_to_cursor(now, false),
         Action::FreezeFrame => editor.freeze_frame(now),
         Action::Delete => editor.delete_selection(),
+        Action::DeleteAndClose => editor.delete_and_close(),
         Action::Group => editor.group_selection(),
         Action::Ungroup => editor.ungroup_selection(),
         Action::Marker => editor.add_marker(now),
@@ -164,6 +176,11 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
             let end = editor.project.duration();
             editor.seek(now, end);
         }
+        Action::PreviousCut => editor.go_to_cut(now, false),
+        Action::NextCut => editor.go_to_cut(now, true),
+        Action::Nudge(frames) => editor.nudge(frames),
+        Action::SelectToEnd => editor.select_to_end(now),
+        Action::ZoomToFit => editor.fit_timeline = true,
         // The application asks for the file.
         Action::Precompose => editor.precompositions.requested = true,
         Action::Zoom(factor) => {
