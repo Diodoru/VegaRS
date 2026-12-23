@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::ids::{EventId, TrackId};
-use crate::ops::ripple::merge_spans;
+use crate::ops::ripple::{merge_spans, remove_time_from_marks};
 use crate::ops::split::split_at;
 use crate::project::{Project, RippleScope};
 use crate::time::Time;
@@ -109,12 +109,7 @@ fn close_gap(project: &mut Project, tracks: &HashSet<TrackId>, from: Time, to: T
         track.envelopes.iter_mut().for_each(|envelope| envelope.remove_range(from, to));
     }
     if marks {
-        project.markers.iter_mut().for_each(|marker| marker.time = moved(marker.time));
-        for region in &mut project.regions {
-            (region.start, region.end) = (moved(region.start), moved(region.end));
-        }
-        // A region that was all in the gap has nothing left to show.
-        project.regions.retain(|region| region.start < region.end);
+        remove_time_from_marks(project, from, to);
     }
 }
 

@@ -1,14 +1,12 @@
 //! Trims, stretches and fades of an event that take its group along, so that
 //! the picture and the sounds of a clip stay together.
 
-use std::collections::{BTreeMap, HashSet};
-
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, MAX_RATE, MIN_RATE};
-use crate::ids::{EventId, TrackId};
+use crate::ids::EventId;
 use crate::ops::edit::{resize_end, set_fade_in, set_fade_out, trim_event_start};
 use crate::ops::ripple;
-use crate::project::{Project, RippleScope};
+use crate::project::Project;
 use crate::time::Time;
 
 /// One of the two ends of an event.
@@ -95,24 +93,8 @@ pub fn trim_group_end(project: &mut Project, id: EventId, new_end: Time) -> Edit
         let end = event.end() + delta;
         resize_end(project, *id, end, false)?;
     }
-    shift_what_follows(project, &ends, delta, &ids);
+    ripple::follow_edge(project, &ends, delta, &ids);
     Ok(())
-}
-
-/// Shift what comes after `ends` on their tracks, each time only once.
-fn shift_what_follows(project: &mut Project, ends: &[(TrackId, Time)], delta: Time, exclude: &[EventId]) {
-    let exclude: HashSet<EventId> = exclude.iter().copied().collect();
-    let mut from: BTreeMap<Option<TrackId>, Time> = BTreeMap::new();
-    for (track, end) in ends {
-        let track = (project.ripple() == Some(RippleScope::AffectedTracks)).then_some(*track);
-        from.entry(track).and_modify(|from| *from = (*from).min(*end)).or_insert(*end);
-    }
-    for (track, from) in from {
-        let affected: Vec<TrackId> = track.into_iter().collect();
-        if let Some(targets) = ripple::targets(project, &affected) {
-            ripple::shift_after(project, &targets, from, delta, &exclude);
-        }
-    }
 }
 
 /// Stretch an event so that one of its edges goes to `at`, the other one
@@ -148,7 +130,7 @@ pub fn stretch_group(project: &mut Project, id: EventId, edge: Edge, at: Time) -
         track.sort_events();
     }
     if edge == Edge::End {
-        shift_what_follows(project, &tracks, at - old, &ids);
+        ripple::follow_edge(project, &tracks, at - old, &ids);
     }
     Ok(())
 }
@@ -169,8 +151,10 @@ pub fn set_group_fade(project: &mut Project, id: EventId, edge: Edge, length: Ti
 mod tests {
     use super::*;
     use crate::event::EventSpec;
+    use crate::ids::TrackId;
     use crate::ops::group::group_events;
     use crate::project::testutil::*;
+    use crate::project::RippleScope;
     use crate::track::TrackKind;
 
     /// Two clips of the same recording, a picture and two sounds each, and a
