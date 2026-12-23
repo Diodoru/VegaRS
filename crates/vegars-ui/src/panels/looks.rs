@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, Stroke, Ui};
+use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, SliderClamping, Stroke, Ui};
 use vegars_core::{
     ChromaKey, Edit, Event, EventContent, EventId, FxKey, Interpolation, LutId, LutUse, Mask, MaskShape, Time, VideoFx,
     Wheels,
@@ -12,6 +12,7 @@ use vegars_core::{
 use vegars_render::Cube;
 
 use crate::editor::Editor;
+use crate::panels::edit_slider;
 use crate::panels::keys::Keys;
 use crate::theme;
 
@@ -179,7 +180,7 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                         let mut changed = wheel(ui, editor, value, reach);
                         let (mut level, point) = to_wheel(value);
                         ui.spacing_mut().slider_width = 60.0;
-                        let control = Slider::new(&mut level, range.0..=range.1).max_decimals(2).logarithmic(index > 0);
+                        let control = edit_slider(&mut level, range.0..=range.1).max_decimals(2).logarithmic(index > 0);
                         match moved(ui, editor, control) {
                             Moved::To => changed = Some(from_wheel(level, point)),
                             Moved::Reset => changed = Some(from_wheel(neutral, point)),
@@ -246,7 +247,7 @@ pub fn lut(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 }
                 f64::from(amount * 100.0)
             });
-            let response = ui.add(control.suffix(" %").max_decimals(0));
+            let response = ui.add(control.clamping(SliderClamping::Edits).suffix(" %").max_decimals(0));
             if response.changed() {
                 let lut = Some(LutUse { amount, ..used });
                 grading.change(editor, VideoFx { lut, ..grading.current }, "lut");
@@ -322,7 +323,7 @@ pub fn chroma_key(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 let mut row = |ui: &mut Ui, name: &str, value: &mut f32, range: (f32, f32), neutral: f32| {
                     ui.label(name);
                     let mut shown = *value;
-                    let control = Slider::new(&mut shown, range.0..=range.1).max_decimals(3);
+                    let control = edit_slider(&mut shown, range.0..=range.1).max_decimals(3);
                     match moved(ui, editor, control) {
                         Moved::To => *value = shown,
                         Moved::Reset => *value = neutral,
@@ -375,7 +376,7 @@ pub fn mask(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 ui.label(name);
                 let factor = if unit == "°" { 1.0 } else { 100.0 };
                 let mut shown = *value * factor;
-                let control = Slider::new(&mut shown, range.0 * factor..=range.1 * factor);
+                let control = edit_slider(&mut shown, range.0 * factor..=range.1 * factor);
                 match moved(ui, editor, control.suffix(unit).max_decimals(1)) {
                     Moved::To => *value = shown / factor,
                     Moved::Reset => *value = neutral,
