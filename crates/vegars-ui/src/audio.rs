@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use vegars_core::{AudioSource, Project, Time};
-use vegars_media::{AudioEngine, MediaError, MediaLibrary, PcmStore};
+use vegars_media::{AudioEngine, MediaError, MediaLibrary, OutputDevice, PcmStore};
 
 use crate::transport::Clock;
 
@@ -20,9 +20,9 @@ pub struct AudioClock {
 type AudioStores = HashMap<AudioSource, Arc<PcmStore>>;
 
 impl AudioClock {
-    /// Open the default audio output device.
-    pub fn new() -> Result<Self, MediaError> {
-        Ok(Self { engine: AudioEngine::new()?, sent: None })
+    /// Open an audio output device, the default one for `None`.
+    pub fn open(device: Option<&OutputDevice>) -> Result<Self, MediaError> {
+        Ok(Self { engine: AudioEngine::open(device)?, sent: None })
     }
 }
 
@@ -83,7 +83,11 @@ impl Clock for AudioClock {
         Some(self.engine.core().take_peaks())
     }
 
-    fn sync(&mut self, project: &Project, library: &MediaLibrary) {
+    fn is_lost(&self) -> bool {
+        self.engine.is_lost()
+    }
+
+    fn sync(&mut self, _now: Instant, project: &Project, library: &MediaLibrary) {
         let sources = audio_sources(project, library);
         let up_to_date = self.sent.as_ref().is_some_and(|(sent, stores)| {
             same_tracks(sent, project) && sent.master == project.master && same_stores(stores, &sources)
