@@ -995,12 +995,12 @@ fn is_video(media: &MediaSource) -> bool {
 /// Whether two states of a project hold the same content. Tracks are
 /// copy-on-write, so this compares a few pointers rather than every event.
 pub fn same_content(a: &Project, b: &Project) -> bool {
-    crate::audio::same_tracks(a, b)
+    a.luts == b.luts
+        && crate::audio::same_tracks(a, b)
         && a.markers == b.markers
         && a.regions == b.regions
         && a.settings == b.settings
         && a.master == b.master
-        && a.luts == b.luts
         && a.media.iter().map(|media| &media.path).eq(b.media.iter().map(|media| &media.path))
 }
 
