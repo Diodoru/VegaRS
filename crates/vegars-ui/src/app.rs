@@ -14,10 +14,11 @@ use crate::attributes_dialog::AttributesDialog;
 use crate::audio_output::OutputClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::cleanup::CleanupDialog;
+use crate::collect::Collector;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
-use crate::import::{MediaDrag, Part, Placement};
+use crate::import::{MediaDrag, Part};
 use crate::logs;
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
@@ -66,6 +67,9 @@ pub struct VegarsApp {
     allow_close: bool,
     /// The "Propriétés du projet" window.
     properties: ProjectDialog,
+    /// Copying the project and its files, once asked to.
+    collector: Collector,
+    collecting: bool,
     /// The question about the backups left by a crash.
     recovery: RecoveryDialog,
     /// The audio outputs, listed when their menu opens.
@@ -142,6 +146,8 @@ impl VegarsApp {
             allow_close: false,
             properties: ProjectDialog::default(),
             recovery,
+            collector: Collector::default(),
+            collecting: false,
             outputs: None,
             _instance: instance,
         }
@@ -307,6 +313,8 @@ impl VegarsApp {
                     self.editor.leave_request = Some(Leave::Open(path));
                 }
             }
+            FileAction::ImportMedia => self.editor.ask_media_to_import(),
+            FileAction::Collect => self.collecting = true,
             FileAction::ImportSubtitles => self.editor.ask_subtitles_to_import(),
             FileAction::ExportSubtitles => self.editor.ask_where_to_export_subtitles(),
             FileAction::Save | FileAction::SaveAs => {
@@ -364,7 +372,11 @@ impl VegarsApp {
                 }
                 ui.separator();
                 let export_hint = "Les titres de la même piste que la sélection, ou tous sans sélection";
+                let collect_hint =
+                    "Copier le projet et tous ses fichiers dans un dossier, pour l'archiver ou l'emporter";
                 for (label, action, hint) in [
+                    ("Importer des médias...", FileAction::ImportMedia, "Un ou plusieurs fichiers"),
+                    ("Rassembler le projet et ses médias...", FileAction::Collect, collect_hint),
                     (
                         "Importer des sous-titres...",
                         FileAction::ImportSubtitles,
@@ -608,18 +620,21 @@ impl VegarsApp {
     }
 
     /// Files dropped on the window from the system: a project file is
-    /// opened, media files are imported and placed at the cursor.
+    /// opened, media files are imported and placed from the cursor on.
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        let placement = Placement { at: self.editor.cursor, track_index: None };
+        let mut media = Vec::new();
         for path in dropped.iter().map(|file| file.path().to_owned()) {
             if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION)) {
                 self.editor.leave_request = Some(Leave::Open(path));
             } else if crate::subtitles::is_subtitles(&path) {
                 self.editor.import_subtitles(&path);
             } else {
-                self.editor.import_media(path, Some(placement));
+                media.push(path);
             }
+        }
+        if !media.is_empty() {
+            self.editor.import_in_sequence(media, self.editor.cursor);
         }
     }
 
@@ -774,6 +789,10 @@ impl eframe::App for VegarsApp {
             self.render.precompose(&mut self.editor, gpu.is_some());
         }
         self.render.ui(&ctx, &mut self.editor, gpu);
+        if std::mem::take(&mut self.collecting) {
+            self.collector.ask(&ctx, &mut self.editor);
+        }
+        self.collector.ui(&ctx, &mut self.editor);
         self.cleanup.ui(&ctx, &mut self.editor);
         self.silences.ui(&ctx, &mut self.editor);
         self.attributes.ui(&ctx, &mut self.editor);
