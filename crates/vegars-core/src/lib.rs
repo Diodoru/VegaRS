@@ -10,6 +10,7 @@ pub mod envelope;
 pub mod error;
 pub mod event;
 pub mod fade;
+pub mod files;
 pub mod fx;
 pub mod history;
 pub mod ids;

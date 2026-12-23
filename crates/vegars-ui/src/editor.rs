@@ -17,6 +17,7 @@ use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, OutputDevice, Peaks, P
 
 use crate::demo;
 use crate::import::{self, Part, Placement};
+use crate::imports::Sequence;
 use crate::placeholder;
 use crate::precompositions::Precompositions;
 use crate::relink::Relinks;
@@ -96,6 +97,8 @@ pub struct Editor {
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Files being placed one after the other.
+    pub(crate) sequence: Option<Sequence>,
     /// Events being replaced with their render (see [`crate::precompositions`]).
     pub precompositions: Precompositions,
     /// Offline media being given another file (see [`crate::relink`]).
@@ -164,6 +167,7 @@ impl Editor {
             project_path: None,
             leave_request: None,
             pending_imports: Vec::new(),
+            sequence: None,
             precompositions: Precompositions::default(),
             relinks: Relinks::default(),
             adapt_to_first_video: true,
@@ -206,6 +210,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
+        self.sequence = None;
         self.relinks = Relinks::default();
         self.settings_offer = None;
         self.saved = Some(self.project.clone());
@@ -258,6 +263,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();
+        self.sequence = None;
         self.relinks = Relinks::default();
         self.settings_offer = None;
         self.project_path = Some(path.to_owned());
@@ -656,6 +662,7 @@ impl Editor {
                     self.pending_imports.retain(|(pending, _)| *pending != path);
                     self.precompositions.forget(&path);
                     self.cancel_relinks(&path);
+                    self.go_on_with_sequence(&path, Time::ZERO);
                     let in_project = self.project.media.iter().any(|media| media.path == path);
                     self.status = if in_project && self.library.get(&path).is_none() {
                         format!("Média hors ligne : {}", path.display())
@@ -701,6 +708,8 @@ impl Editor {
             self.offer_settings_of(path);
         }
         self.finish_precompositions(path, info);
+        let part = Part::whole(path, info);
+        self.go_on_with_sequence(path, part.end - part.start);
     }
 
     /// Place a part of a file the media library knows on the timeline.
@@ -996,7 +1005,8 @@ fn is_video(media: &MediaSource) -> bool {
 /// Whether two states of a project hold the same content. Tracks are
 /// copy-on-write, so this compares a few pointers rather than every event.
 pub fn same_content(a: &Project, b: &Project) -> bool {
-    crate::audio::same_tracks(a, b)
+    a.luts == b.luts
+        && crate::audio::same_tracks(a, b)
         && a.markers == b.markers
         && a.regions == b.regions
         && a.settings == b.settings
