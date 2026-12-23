@@ -2,11 +2,12 @@
 //! waveforms, fade handles and automatic crossfades.
 
 use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
-use vegars_core::{Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind};
+use vegars_core::{
+    Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind, TrackOverlaps,
+};
 
 use std::sync::{Arc, RwLock};
 
-use vegars_core::event_gain_at;
 use vegars_media::{Peaks, PCM_RATE};
 
 use super::envelope::{self, TITLE_HEIGHT};
@@ -54,6 +55,7 @@ pub fn paint_events(
         if !layout.lane(view, index).intersects(clip) {
             continue;
         }
+        let overlaps = track.overlaps_by_event();
         for event in draw_order(track) {
             let rect = layout.event_rect(view, index, event);
             if rect.right() < clip.left() || rect.left() > clip.right() {
@@ -61,7 +63,7 @@ pub fn paint_events(
             }
             let hovered = hover.filter(|hit| hit.event == event.id).map(|hit| hit.zone);
             let peaks = (track.kind == TrackKind::Audio).then(|| peaks_for(event)).flatten();
-            let content = EventContentSources { peaks, thumbnail_for, offline: is_offline(event) };
+            let content = EventContentSources { peaks, overlaps: &overlaps, thumbnail_for, offline: is_offline(event) };
             paint_event(&painter, layout, view, track, event, rect, is_selected(event.id), hovered, content);
         }
         paint_crossfades(&painter, layout, view, index, track);
@@ -102,7 +104,7 @@ fn paint_event(
     hovered: Option<Zone>,
     sources: EventContentSources<'_>,
 ) {
-    let EventContentSources { peaks, thumbnail_for, offline } = sources;
+    let EventContentSources { peaks, overlaps, thumbnail_for, offline } = sources;
     let base = match event.content {
         EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
         EventContent::Adjustment => theme::ADJUSTMENT,
@@ -147,7 +149,7 @@ fn paint_event(
         (EventContent::Media, TrackKind::Audio) => {
             // Real peaks once the media is imported; the placeholder otherwise.
             match peaks.as_ref().and_then(|peaks| peaks.read().ok()) {
-                Some(peaks) => paint_peaks(&painter, layout, view, track, event, content, visible, base, &peaks),
+                Some(peaks) => paint_peaks(&painter, layout, view, overlaps, event, content, visible, base, &peaks),
                 None => paint_waveform(&painter, layout, view, event, content, visible, base),
             }
         }
@@ -272,6 +274,8 @@ fn paint_envelope(
 #[derive(Clone)]
 struct EventContentSources<'a> {
     peaks: Option<SharedPeaks>,
+    /// Those of the track of the event.
+    overlaps: &'a TrackOverlaps,
     thumbnail_for: &'a dyn Fn(&Event, Time) -> Option<egui::TextureHandle>,
     /// The file of the media is missing.
     offline: bool,
@@ -397,7 +401,7 @@ fn paint_peaks(
     painter: &Painter,
     layout: &Layout,
     view: &TimelineView,
-    track: &Track,
+    overlaps: &TrackOverlaps,
     event: &Event,
     content: Rect,
     visible: Rect,
@@ -416,7 +420,7 @@ fn paint_peaks(
     while x < end {
         let (from, to) = (layout.x_to_time(view, x), layout.x_to_time(view, x + 1.0));
         if column % LEVEL_EVERY == 0 {
-            level = event_gain_at(track, event.id, from).unwrap_or(0.0) * event.level_at(from);
+            level = overlaps.gain_at(event, from) * event.level_at(from);
         }
         if let Some((min, max)) = waveform_column(peaks, event, from, to) {
             let top = centre - (max * level).clamp(-1.0, 1.0) * half;

@@ -48,10 +48,16 @@ pub struct SettingsOffer {
     pub settings: ProjectSettings,
 }
 
+/// What the history calls a split.
+const SPLIT: &str = "Split";
+
 pub struct Editor {
     pub project: Project,
     history: History,
     selection: Vec<EventId>,
+    /// The left and right parts of the splits, for the selection to follow
+    /// when they are undone and redone.
+    splits: Vec<(EventId, EventId)>,
     /// Edit cursor: where playback starts and where `S`, `M`... act when stopped.
     pub cursor: Time,
     /// Time selection (loop region), `start < end`.
@@ -130,6 +136,7 @@ impl Editor {
             project,
             history: History::default(),
             selection: Vec::new(),
+            splits: Vec::new(),
             cursor: Time::ZERO,
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
@@ -173,6 +180,7 @@ impl Editor {
         self.project = fresh.project;
         self.history = fresh.history;
         self.selection.clear();
+        self.splits.clear();
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
@@ -224,6 +232,7 @@ impl Editor {
         self.project = project;
         self.history = History::default();
         self.selection.clear();
+        self.splits.clear();
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();
@@ -299,15 +308,26 @@ impl Editor {
 
     pub fn undo(&mut self) {
         match self.history.undo(&mut self.project) {
-            Ok(label) => self.status = format!("Annulé : {}", label_fr(&label)),
+            Ok(label) => {
+                self.status = format!("Annulé : {}", label_fr(&label));
+                if label == SPLIT {
+                    self.rejoin_splits();
+                }
+            }
             Err(_) => self.status = "Rien à annuler".to_owned(),
         }
         self.prune_selection();
     }
 
     pub fn redo(&mut self) {
+        let before = self.project.all_events().map(|event| event.id).collect();
         match self.history.redo(&mut self.project) {
-            Ok(label) => self.status = format!("Rétabli : {}", label_fr(&label)),
+            Ok(label) => {
+                self.status = format!("Rétabli : {}", label_fr(&label));
+                if label == SPLIT {
+                    self.follow_splits(&before);
+                }
+            }
             Err(_) => self.status = "Rien à rétablir".to_owned(),
         }
         self.prune_selection();
@@ -321,33 +341,76 @@ impl Editor {
         self.history.redo_label().map(|label| label_fr(&label).to_owned())
     }
 
-    /// `S`: split the selection, or every event under the cursor.
+    /// The selection, if it holds something that `at` cuts. Otherwise the user
+    /// has moved on: what is under the cursor counts.
+    fn selection_at(&self, at: Time) -> Vec<EventId> {
+        if self.cut_by(at, &self.selection).is_empty() {
+            return self.project.events_at(at);
+        }
+        self.selection.clone()
+    }
+
+    /// `S`: split the selection, or every event under the cursor. The selection
+    /// goes on to the right parts, for the next cut to act on the same tracks.
     pub fn split(&mut self, now: Instant) {
         let at = self.quantize(self.playhead(now));
-        self.apply(Edit::Split { at, selection: self.selection.clone() });
+        let selection = self.selection_at(at);
+        let cut = self.cut_by(at, &selection);
+        let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
+        // What was undone before is gone for good, and its identifiers with it.
+        let undone = |(_, right): &(EventId, EventId)| !known.contains(right);
+        if !self.apply(Edit::Split { at, selection }) {
+            return;
+        }
+        self.splits.retain(|split| !undone(split));
+        // The right parts are created in the order of the events that are cut.
+        let mut created: Vec<EventId> =
+            self.project.all_events().map(|event| event.id).filter(|id| !known.contains(id)).collect();
+        created.sort_unstable();
+        self.splits.extend(cut.into_iter().zip(created));
+        self.follow_splits(&known);
+    }
+
+    /// Select the right part of the selected events that were split since the
+    /// project only had the events of `before`.
+    fn follow_splits(&mut self, before: &HashSet<EventId>) {
+        for id in &mut self.selection {
+            let right = self.splits.iter().find(|(left, right)| left == id && !before.contains(right));
+            if let Some((_, right)) = right.filter(|(_, right)| self.project.event(*right).is_some()) {
+                *id = *right;
+            }
+        }
+    }
+
+    /// Select the event whose split was undone instead of its right part.
+    fn rejoin_splits(&mut self) {
+        for id in self.selection.iter_mut().filter(|id| self.project.event(**id).is_none()) {
+            if let Some((left, _)) = self.splits.iter().find(|(_, right)| right == id) {
+                *id = *left;
+            }
+        }
+    }
+
+    /// Those of `ids`, and of their groups, that `at` cuts.
+    fn cut_by(&self, at: Time, ids: &[EventId]) -> Vec<EventId> {
+        let cut = |id: &EventId| self.project.event(*id).is_some_and(|event| event.start < at && at < event.end());
+        self.project.expand_groups(ids).into_iter().filter(cut).collect()
     }
 
     /// `Alt+[` / `Alt+]`: trim the start (or the end) of the selected events
     /// to the cursor. Without a selection, the events under the cursor.
     pub fn trim_to_cursor(&mut self, now: Instant, start: bool) {
         let at = self.quantize(self.playhead(now));
-        let ids = if self.selection.is_empty() {
-            self.project
-                .all_events()
-                .filter(|event| event.start < at && at < event.end())
-                .map(|event| event.id)
-                .collect()
-        } else {
-            self.selection.clone()
-        };
+        let ids = self.selection_at(at);
         if ids.is_empty() {
             self.status = "Aucun événement sous le curseur".to_owned();
             return;
         }
+        let cut = self.cut_by(at, &ids);
         let trimmed = if start { Edit::TrimStartTo { ids, at } } else { Edit::TrimEndTo { ids, at } };
         if self.apply(trimmed) && start && self.project.auto_ripple {
             // The trimmed event moved back to where it started: follow it.
-            if let Some(event) = self.selection.first().and_then(|id| self.project.event(*id)) {
+            if let Some(event) = cut.first().and_then(|id| self.project.event(*id)) {
                 self.cursor = event.start;
             }
         }
@@ -1310,6 +1373,115 @@ mod tests {
         editor.cursor = secs(500.0);
         editor.freeze_frame(Instant::now());
         assert!(editor.status.contains("placez le curseur"), "{}", editor.status);
+    }
+
+    #[test]
+    fn cutting_again_goes_on_along_the_same_clip() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let [picture, _] = [0, 1].map(|track| editor.project.tracks[track].events[0].id);
+        editor.select_only(picture);
+        for cut in [2.0, 4.0] {
+            editor.cursor = secs(cut);
+            editor.split(Instant::now());
+        }
+        // Three parts of the picture and of its sound; the last one is selected.
+        let ends = |editor: &Editor, track: usize| -> Vec<Time> {
+            editor.project.tracks[track].events[..3].iter().map(|event| event.end()).collect()
+        };
+        assert_eq!([ends(&editor, 0), ends(&editor, 1)], [[2.0, 4.0, 6.0].map(secs), [2.0, 4.0, 6.0].map(secs)]);
+        assert_eq!(editor.selection(), [editor.project.tracks[0].events[2].id]);
+
+        // Somewhere else, what is under the cursor counts; the selection stays.
+        let before = editor.selection().to_vec();
+        editor.cursor = secs(8.0);
+        editor.split(Instant::now());
+        assert_eq!(editor.project.all_events().count(), 8 + 6);
+        assert_eq!(editor.selection(), before);
+        editor.trim_to_cursor(Instant::now(), false);
+        assert!(editor.status.contains("Aucun") || editor.status.contains("Rogner"), "{}", editor.status);
+    }
+
+    /// A video track with a clip per `(start, length)`, in seconds, all from
+    /// the same file.
+    fn editor_with_takes(takes: &[(f64, f64)]) -> (Editor, Vec<EventId>) {
+        let mut editor = Editor::default();
+        editor.add_track(TrackKind::Video);
+        let track = editor.project.tracks[0].id;
+        let add = |(start, length): &(f64, f64)| {
+            let spec = EventSpec {
+                name: "prise.mp4".into(),
+                media: None,
+                start: secs(*start),
+                length: secs(*length),
+                source_offset: Time::ZERO,
+            };
+            editor.project.add_event(track, spec).unwrap()
+        };
+        let ids = takes.iter().map(add).collect();
+        (editor, ids)
+    }
+
+    #[test]
+    fn the_selection_follows_splits_that_are_undone_and_redone() {
+        let (mut editor, ids) = editor_with_takes(&[(0.0, 20.0)]);
+        editor.select_only(ids[0]);
+        for cut in [5.0, 10.0] {
+            editor.cursor = secs(cut);
+            editor.split(Instant::now());
+        }
+        let starts = |editor: &Editor| -> Vec<Time> {
+            editor.selection().iter().map(|id| editor.project.event(*id).unwrap().start).collect()
+        };
+        assert_eq!(starts(&editor), [secs(10.0)]);
+        editor.undo();
+        assert_eq!(starts(&editor), [secs(5.0)]);
+        editor.undo();
+        assert_eq!(editor.selection(), ids);
+        editor.redo();
+        assert_eq!(starts(&editor), [secs(5.0)]);
+        editor.redo();
+        assert_eq!(starts(&editor), [secs(10.0)]);
+    }
+
+    #[test]
+    fn a_split_never_selects_a_neighbour() {
+        // The second take starts where the first one is cut.
+        let (mut editor, ids) = editor_with_takes(&[(0.0, 10.0), (5.0, 7.0)]);
+        editor.select_only(ids[0]);
+        editor.cursor = secs(5.0);
+        editor.split(Instant::now());
+        let selected = editor.project.event(editor.selection()[0]).unwrap();
+        assert!(selected.id != ids[1] && selected.end() == secs(10.0));
+    }
+
+    #[test]
+    fn trimming_what_is_under_the_cursor_leaves_the_cursor_there() {
+        let (mut editor, ids) = editor_with_takes(&[(10.0, 10.0), (100.0, 5.0)]);
+        editor.toggle_auto_ripple();
+        editor.select_only(ids[1]);
+        editor.cursor = secs(15.0);
+        editor.trim_to_cursor(Instant::now(), true);
+        assert_eq!(editor.cursor, secs(10.0));
+        assert_eq!(editor.project.event(ids[1]).unwrap().start, secs(95.0));
+    }
+
+    #[test]
+    fn undoing_an_edit_leaves_the_switches_alone() {
+        let mut editor = Editor::default();
+        editor.toggle_auto_ripple();
+        editor.add_marker(Instant::now());
+        editor.toggle_auto_ripple();
+        editor.project.ripple_scope = vegars_core::RippleScope::AllTracks;
+        editor.project.name = "Film".to_owned();
+        editor.undo();
+        let state =
+            |editor: &Editor| (editor.project.auto_ripple, editor.project.ripple_scope, editor.project.name.clone());
+        let expected = (false, vegars_core::RippleScope::AllTracks, "Film".to_owned());
+        assert!(editor.project.markers.is_empty());
+        assert_eq!(state(&editor), expected);
+        editor.redo();
+        assert_eq!((editor.project.markers.len(), state(&editor)), (1, expected));
     }
 
     #[test]
