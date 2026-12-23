@@ -131,6 +131,8 @@ pub const COMMANDS: &[Command] = &[
     command("save", "Enregistrer", Action::File(FileAction::Save), &[ctrl(Key::S)]),
     command("save_as", "Enregistrer sous", Action::File(FileAction::SaveAs), &[ctrl_shift(Key::S)]),
     command("render", "Rendre en tant que", Action::File(FileAction::Render), &[]),
+    command("import_media", "Importer des médias", Action::File(FileAction::ImportMedia), &[ctrl(Key::I)]),
+    command("collect", "Rassembler le projet et ses médias", Action::File(FileAction::Collect), &[]),
     command("import_subtitles", "Importer des sous-titres", Action::File(FileAction::ImportSubtitles), &[]),
     command("export_subtitles", "Exporter les sous-titres", Action::File(FileAction::ExportSubtitles), &[]),
     command("undo", "Annuler", Action::Undo, &[ctrl(Key::Z)]),

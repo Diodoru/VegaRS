@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, Stroke, Ui};
 use vegars_core::{
-    ChromaKey, Edit, Event, EventContent, EventId, FxKey, Interpolation, LutUse, Mask, MaskShape, Time, VideoFx, Wheels,
+    ChromaKey, Edit, Event, EventContent, EventId, FxKey, Interpolation, LutId, LutUse, Mask, MaskShape, Time, VideoFx,
+    Wheels,
 };
 use vegars_render::Cube;
 
@@ -227,6 +228,13 @@ pub fn lut(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
             ui.label(name).on_hover_text(file.display().to_string());
         } else {
             ui.colored_label(theme::METER_HIGH, format!("Fichier introuvable : {}", file.display()));
+            let hint = "Indiquer où se trouve ce fichier, pour tous les clips qui l'utilisent";
+            if ui.button("Relier la LUT...").on_hover_text(hint).clicked() {
+                let dialog = rfd::FileDialog::new().add_filter("LUT .cube", &["cube"]).set_file_name(name);
+                if let Some(path) = dialog.set_title("Relier la LUT").pick_file() {
+                    relink_lut(editor, used.id, path);
+                }
+            }
         }
         ui.horizontal(|ui| {
             ui.label("Intensité");
@@ -247,6 +255,20 @@ pub fn lut(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
             }
         });
     });
+}
+
+/// Read the table `id` from the file at `path`, if it holds one, for every
+/// event that uses it.
+fn relink_lut(editor: &mut Editor, id: LutId, path: std::path::PathBuf) -> bool {
+    if let Err(error) = Cube::read(&path) {
+        editor.status = format!("LUT impossible à lire : {error}");
+        return false;
+    }
+    editor.relinks.retry_failed = true;
+    editor.apply_with("Relier la LUT", move |project| {
+        project.luts.iter_mut().filter(|lut| lut.id == id).for_each(|lut| lut.path.clone_from(&path));
+        Ok(())
+    })
 }
 
 /// Have the events go through the table in the file at `path`, if it is one.
@@ -434,5 +456,26 @@ mod tests {
         editor.undo();
         assert!(editor.project.luts.is_empty());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_table_that_moved_is_relinked_for_every_event() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let id = editor.project.add_lut("Z:/gone/chaud.cube".into());
+        editor.apply_with("saved", |_| Ok(()));
+        let folder = std::env::temp_dir().join(format!("vegars-relink-lut-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let [good, bad] = ["chaud.cube", "faux.cube"].map(|name| folder.join(name));
+        let corners: String = (0..8).map(|n| format!("{} {} {}\n", n & 1, n >> 1 & 1, n >> 2)).collect();
+        std::fs::write(&good, format!("LUT_3D_SIZE 2\n{corners}")).unwrap();
+        std::fs::write(&bad, "nothing").unwrap();
+        assert!(!relink_lut(&mut editor, id, bad));
+        assert!(relink_lut(&mut editor, id, good.clone()));
+        assert_eq!(editor.project.lut(id).unwrap().path, good);
+        assert!(editor.is_dirty());
+        editor.undo();
+        assert_eq!(editor.project.lut(id).unwrap().path, std::path::Path::new("Z:/gone/chaud.cube"));
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }
