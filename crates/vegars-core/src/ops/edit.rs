@@ -121,7 +121,7 @@ fn resize_end_with_ripple(project: &mut Project, id: EventId, new_end: Time, str
     Ok(())
 }
 
-fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
+pub(crate) fn resize_end(project: &mut Project, id: EventId, new_end: Time, stretch: bool) -> EditResult<()> {
     let event = project.event(id).ok_or(EditError::EventNotFound(id))?;
     let old_length = event.length;
     let new_length = new_end - event.start;

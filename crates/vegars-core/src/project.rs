@@ -59,6 +59,10 @@ pub struct Project {
     /// Auto-ripple toggle (`Ctrl+L`).
     pub auto_ripple: bool,
     pub ripple_scope: RippleScope,
+    /// Edit the events one by one, as if they were not grouped. Off again when
+    /// the project is opened.
+    #[serde(skip)]
+    pub ignore_groups: bool,
     #[serde(default = "MasterBus::absent")]
     pub master: MasterBus,
     next_id: u64,
@@ -82,6 +86,7 @@ impl Project {
             regions: Vec::new(),
             auto_ripple: false,
             ripple_scope: RippleScope::default(),
+            ignore_groups: false,
             master: MasterBus::default(),
             next_id: 1,
         }
@@ -210,10 +215,20 @@ impl Project {
         self.all_events().filter(|e| e.group == Some(group)).map(|e| e.id).collect()
     }
 
-    /// `ids` (deduplicated, order preserved) followed by every other member
-    /// of the groups they belong to. Unknown ids are kept so that callers
-    /// report them as errors.
+    /// What an edit of `ids` acts on: `ids` (deduplicated, order preserved)
+    /// followed by every other member of the groups they belong to, unless
+    /// groups are ignored. Unknown ids are kept so that callers report them as
+    /// errors.
     pub fn expand_groups(&self, ids: &[EventId]) -> Vec<EventId> {
+        if self.ignore_groups {
+            let mut seen = HashSet::new();
+            return ids.iter().copied().filter(|id| seen.insert(*id)).collect();
+        }
+        self.whole_groups(ids)
+    }
+
+    /// Like [`Project::expand_groups`], even when groups are ignored.
+    pub fn whole_groups(&self, ids: &[EventId]) -> Vec<EventId> {
         let mut seen = HashSet::new();
         let mut expanded: Vec<EventId> = ids.iter().copied().filter(|id| seen.insert(*id)).collect();
         let groups: HashSet<GroupId> = ids.iter().filter_map(|id| self.event(*id)?.group).collect();

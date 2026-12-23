@@ -484,6 +484,12 @@ impl Editor {
         }
     }
 
+    /// `Ctrl+Shift+U`. A mode switch as well.
+    pub fn toggle_ignore_groups(&mut self) {
+        self.project.ignore_groups = !self.project.ignore_groups;
+        self.status = on_off("Ignorer les groupes", self.project.ignore_groups);
+    }
+
     /// `Ctrl+L`. Like in Vegas, this is a mode switch and not an undoable edit.
     pub fn toggle_auto_ripple(&mut self) {
         self.project.auto_ripple = !self.project.auto_ripple;

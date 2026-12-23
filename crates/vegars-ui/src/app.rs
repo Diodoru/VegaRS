@@ -514,6 +514,11 @@ impl VegarsApp {
                 if ui.add(egui::Checkbox::new(&mut ripple, text)).changed() {
                     editor.toggle_auto_ripple();
                 }
+                let mut ignored = editor.project.ignore_groups;
+                let text = editor.keymap.hint("Ignorer les groupes", Action::ToggleIgnoreGroups);
+                if ui.add(egui::Checkbox::new(&mut ignored, text)).changed() {
+                    editor.toggle_ignore_groups();
+                }
                 ui.separator();
                 ui.label(RichText::new("Portée de l'Auto-Ripple").color(theme::TEXT_DIM).small());
                 let scope = &mut editor.project.ripple_scope;
@@ -638,6 +643,11 @@ impl VegarsApp {
                 editor.keymap.hint("Les événements suivants suivent les modifications", Action::ToggleAutoRipple);
             if ui.selectable_label(editor.project.auto_ripple, "Auto-Ripple").on_hover_text(hint).clicked() {
                 editor.toggle_auto_ripple();
+            }
+            let hint = "Modifier l'image et les sons d'un clip séparément, sans les dégrouper";
+            let hint = editor.keymap.hint(hint, Action::ToggleIgnoreGroups);
+            if ui.selectable_label(editor.project.ignore_groups, "Ignorer les groupes").on_hover_text(hint).clicked() {
+                editor.toggle_ignore_groups();
             }
             ui.separator();
             if ui.button("Générer des clips de test").clicked() {
