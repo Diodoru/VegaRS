@@ -1,7 +1,7 @@
 //! Auto-ripple (`Ctrl+L`): edits that change the duration of the timeline
 //! drag the downstream events along so that no gap or collision appears.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{EditError, EditResult};
 use crate::event::EventSpec;
@@ -80,26 +80,38 @@ pub(crate) struct Gap {
 /// With auto-ripple on, bring back what follows `gaps`. Each stretch of time is
 /// closed once, however many events were in it.
 ///
-/// The picture and the sound of a clip do not always end together. What they
-/// have in common is closed on both of their tracks, so that the clips that
-/// follow keep theirs in time with each other.
+/// The picture and the sound of a clip do not always end together. Their tracks
+/// are closed by the same amount, so that the clips that follow keep theirs in
+/// time with each other: only what is now empty on all of them goes.
 pub(crate) fn close_gaps(project: &mut Project, gaps: &[Gap]) {
     let Some(scope) = project.ripple() else { return };
-    let mut common: HashMap<GroupId, Option<(Time, Time)>> = HashMap::new();
+    // Gaps to be closed by the same amount.
+    let mut sets: Vec<Vec<&Gap>> = Vec::new();
     for gap in gaps {
-        let Some(group) = gap.group else { continue };
-        let several = gaps.iter().filter(|other| other.group == gap.group && other.track == gap.track).count() > 1;
-        let span = common.entry(group).or_insert(Some((gap.start, gap.end)));
-        *span = span
-            .filter(|_| !several)
-            .map(|(start, end)| (start.max(gap.start), end.min(gap.end)))
-            .filter(|(start, end)| start < end);
+        let together =
+            |set: &&mut Vec<&Gap>| scope == RippleScope::AllTracks || gap.group.is_some() && gap.group == set[0].group;
+        match sets.iter_mut().find(together) {
+            Some(set) => set.push(gap),
+            None => sets.push(vec![gap]),
+        }
     }
-    let span = |gap: &Gap| gap.group.and_then(|group| common[&group]).unwrap_or((gap.start, gap.end));
     let mut spans: BTreeMap<Option<TrackId>, Vec<(Time, Time)>> = BTreeMap::new();
-    for gap in gaps {
-        let track = (scope == RippleScope::AffectedTracks).then_some(gap.track);
-        spans.entry(track).or_default().push(span(gap));
+    for set in sets {
+        let tracks: HashSet<TrackId> = set.iter().map(|gap| gap.track).collect();
+        let groups: HashSet<GroupId> = set.iter().filter_map(|gap| gap.group).collect();
+        let mut empty = merge_spans(set.iter().map(|gap| (gap.start, gap.end)).collect());
+        for event in project.tracks.iter().filter(|track| tracks.contains(&track.id)).flat_map(|track| &track.events) {
+            // The rest of a trimmed clip is no obstacle to it.
+            if event.group.is_none_or(|group| !groups.contains(&group)) {
+                empty = without(empty, event.start, event.end());
+            }
+        }
+        match scope {
+            RippleScope::AllTracks => spans.entry(None).or_default().extend(empty),
+            RippleScope::AffectedTracks => {
+                tracks.iter().for_each(|track| spans.entry(Some(*track)).or_default().extend(&empty));
+            }
+        }
     }
     for (track, spans) in spans {
         let affected: Vec<TrackId> = track.into_iter().collect();
@@ -109,6 +121,12 @@ pub(crate) fn close_gaps(project: &mut Project, gaps: &[Gap]) {
             shift_after(project, &targets, end, start - end, &HashSet::new());
         }
     }
+}
+
+/// `spans` without what is between `start` and `end`.
+fn without(spans: Vec<(Time, Time)>, start: Time, end: Time) -> Vec<(Time, Time)> {
+    let cut = |(from, to): (Time, Time)| [(from, to.min(start)), (from.max(end), to)];
+    spans.into_iter().flat_map(cut).filter(|(from, to)| from < to).collect()
 }
 
 /// Add an event to a track. With auto-ripple on, downstream events are
@@ -371,6 +389,49 @@ mod tests {
             let mut trimmed = project.clone();
             trim_end_to(&mut trimmed, &first[..1], secs(6.0)).unwrap();
             assert_eq!(second.map(|id| span(&trimmed, id)), [(6.0, 16.0), (7.0, 16.0)], "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_title_grouped_with_its_picture_does_not_hold_the_rest_back() {
+        let (mut project, video) = project_with_track();
+        let titles = project.add_track(TrackKind::Video, "Titres");
+        let picture = add(&mut project, video, 0.0, 10.0);
+        let title = add(&mut project, titles, 2.0, 3.0);
+        let next = add(&mut project, video, 10.0, 5.0);
+        group_events(&mut project, &[picture, title]).unwrap();
+        project.auto_ripple = true;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            project.ripple_scope = scope;
+            let mut deleted = project.clone();
+            delete_events(&mut deleted, &[picture]).unwrap();
+            assert_eq!(span(&deleted, next), (0.0, 5.0), "{scope:?}");
+            let mut end = project.clone();
+            trim_end_to(&mut end, &[picture], secs(4.0)).unwrap();
+            assert_eq!([title, next].map(|id| span(&end, id)), [(2.0, 4.0), (4.0, 9.0)], "{scope:?}");
+            // The title is over by then: it stays where it is.
+            let mut start = project.clone();
+            trim_start_to(&mut start, &[picture], secs(6.0)).unwrap();
+            assert_eq!([picture, title, next].map(|id| span(&start, id)), [(0.0, 4.0), (2.0, 5.0), (4.0, 9.0)]);
+        }
+    }
+
+    #[test]
+    fn clips_deleted_together_leave_nothing_between_them() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let mut clips = Vec::new();
+        for (picture, sound) in [((0.0, 10.0), (0.0, 11.0)), ((10.0, 10.0), (11.0, 9.0)), ((20.0, 5.0), (20.0, 5.0))] {
+            let ids = [add(&mut project, video, picture.0, picture.1), add(&mut project, audio, sound.0, sound.1)];
+            group_events(&mut project, &ids).unwrap();
+            clips.push(ids);
+        }
+        project.auto_ripple = true;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            project.ripple_scope = scope;
+            let mut deleted = project.clone();
+            delete_events(&mut deleted, &[clips[0][0], clips[1][0]]).unwrap();
+            assert_eq!(clips[2].map(|id| span(&deleted, id)), [(0.0, 5.0); 2], "{scope:?}");
         }
     }
 }
