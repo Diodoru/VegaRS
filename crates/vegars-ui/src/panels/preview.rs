@@ -31,7 +31,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
 
     let mut renderer = renderer;
     let frame = paint_monitor(ui, editor, editor.active_proxies(), monitor_area, now, renderer.as_deref_mut());
-    if let Some(frame) = frame {
+    if let Some(frame) = frame.filter(|_| editor.peek.is_none()) {
         overlay::show(ui, editor, frame, now, renderer.as_deref());
     }
     ui.scope_builder(
@@ -41,7 +41,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
 }
 
 /// The picture of the project of `editor` at its playhead. Videos are read
-/// from their proxy when `proxies` has it. Returns where the picture is.
+/// from their proxy when `proxies` has it. While an edge is dragged, it is the
+/// picture that edge falls on. Returns where the picture is.
 pub fn paint_monitor(
     ui: &Ui,
     editor: &Editor,
@@ -65,8 +66,11 @@ pub fn paint_monitor(
     let reverse = editor.playback_rate() < 0.0;
     let mut decoders = Vec::new();
     let texture = renderer.and_then(|renderer| {
-        let texture = renderer.render(&editor.project, proxies, editor.playhead(now), reverse, pixels);
-        decoders = renderer.decoders(&editor.project);
+        let playhead = editor.playhead(now);
+        let (project, time) =
+            editor.peek.as_ref().map_or((&editor.project, playhead), |peek| (&peek.project, peek.time));
+        let texture = renderer.render(project, proxies, time, reverse, pixels);
+        decoders = renderer.decoders(project);
         texture
     });
     match texture {

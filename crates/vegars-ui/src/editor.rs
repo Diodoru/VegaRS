@@ -48,6 +48,13 @@ pub struct SettingsOffer {
     pub settings: ProjectSettings,
 }
 
+/// A project to show in the preview, and when.
+#[derive(Clone, PartialEq)]
+pub struct Peek {
+    pub project: Project,
+    pub time: Time,
+}
+
 /// What the history calls a split.
 const SPLIT: &str = "Split";
 
@@ -66,6 +73,8 @@ pub struct Editor {
     /// `Delete` acts on.
     range_chosen: bool,
     clock: Box<dyn Clock>,
+    /// What the preview shows instead of the project, while an edge is dragged.
+    pub peek: Option<Peek>,
     /// Show the whole project in the timeline, at its next frame.
     pub fit_timeline: bool,
     /// Imported media: decoded audio and waveform peaks.
@@ -145,6 +154,7 @@ impl Editor {
             cursor: Time::ZERO,
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
+            peek: None,
             fit_timeline: false,
             range_chosen: false,
             library: Arc::new(MediaLibrary::new()),
