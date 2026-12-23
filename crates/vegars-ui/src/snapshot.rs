@@ -5,6 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::Instant;
 
 use egui::Ui;
@@ -58,10 +59,24 @@ pub struct SnapshotSettings {
 #[derive(Default)]
 pub struct Snapshots {
     pub settings: SnapshotSettings,
-    /// Asked for with a shortcut: the monitor takes it.
+    /// Asked for, to be taken at the end of the frame.
     pub requested: bool,
     /// The one being saved.
-    job: Option<Receiver<Result<PathBuf, String>>>,
+    job: Option<Job>,
+}
+
+struct Job {
+    result: Receiver<Result<PathBuf, String>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        // Quitting must not leave half a picture: it is a matter of a second.
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// The folder pictures go to: the one chosen, or next to the project, or among
@@ -140,7 +155,7 @@ fn take(ctx: &egui::Context, editor: &mut Editor, renderer: &PreviewRenderer, no
     let (device, queue) = renderer.gpu();
     let (project, format, ctx) = (editor.project.clone(), editor.snapshots.settings.format, ctx.clone());
     let (sender, receiver) = channel();
-    std::thread::spawn(move || {
+    let thread = std::thread::spawn(move || {
         let work = || {
             let picture = snapshot(device, queue, &project, time)?;
             save(&picture, &folder, &file_stem(&project, time), format)
@@ -150,14 +165,14 @@ fn take(ctx: &egui::Context, editor: &mut Editor, renderer: &PreviewRenderer, no
         let _ = sender.send(done);
         ctx.request_repaint();
     });
-    editor.snapshots.job = Some(receiver);
+    editor.snapshots.job = Some(Job { result: receiver, thread: Some(thread) });
     editor.status = "Capture de l'image...".to_owned();
 }
 
 /// Tell how the picture being saved ended.
 fn poll(editor: &mut Editor) {
     let Some(job) = &editor.snapshots.job else { return };
-    let done = match job.try_recv() {
+    let done = match job.result.try_recv() {
         Ok(done) => done,
         Err(TryRecvError::Empty) => return,
         Err(TryRecvError::Disconnected) => Err("erreur inattendue".to_owned()),
@@ -169,19 +184,28 @@ fn poll(editor: &mut Editor) {
     };
 }
 
+/// Take the picture that was asked for, and tell how the last one ended. Once
+/// per frame, whether the monitor is in sight or not.
+pub fn update(ctx: &egui::Context, editor: &mut Editor, now: Instant, renderer: Option<&PreviewRenderer>) {
+    poll(editor);
+    if !std::mem::take(&mut editor.snapshots.requested) || editor.snapshots.job.is_some() {
+        return;
+    }
+    match renderer {
+        Some(renderer) => take(ctx, editor, renderer, now),
+        None => editor.status = "Capture impossible sans carte graphique".to_owned(),
+    }
+}
+
 /// The button of the monitor: a click takes the picture, a right click chooses
 /// its format and its folder.
-pub fn button(ui: &mut Ui, editor: &mut Editor, size: egui::Vec2, now: Instant, renderer: Option<&PreviewRenderer>) {
-    poll(editor);
+pub fn button(ui: &mut Ui, editor: &mut Editor, size: egui::Vec2) {
     let hint = editor.keymap.hint("Capturer l'image", Action::Snapshot);
     let hint =
         format!("{hint}\nÀ la taille du projet, depuis les fichiers d'origine.\nClic droit : PNG ou JPG, dossier");
-    let ready = renderer.is_some() && editor.snapshots.job.is_none();
+    let ready = editor.snapshots.job.is_none();
     let response = ui.add_enabled_ui(ready, |ui| icon_button(ui, Icon::Disk, size)).inner.on_hover_text(hint);
-    let asked = std::mem::take(&mut editor.snapshots.requested) || response.clicked();
-    if let Some(renderer) = renderer.filter(|_| asked && ready) {
-        take(ui.ctx(), editor, renderer, now);
-    }
+    editor.snapshots.requested |= response.clicked();
     response.context_menu(|ui| menu(ui, editor));
 }
 
