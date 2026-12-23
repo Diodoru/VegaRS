@@ -913,7 +913,8 @@ impl Editor {
         };
         let end = self.project.duration();
         let rate = self.clock.rate();
-        if let Some((loop_start, loop_end)) = self.time_selection.filter(|_| self.loop_playback) {
+        let looping = self.time_selection.filter(|_| self.loop_playback);
+        if let Some((loop_start, loop_end)) = looping {
             // Wrap around only when playback entered the selection: starting
             // after it (or before it in reverse) plays on normally.
             if rate > 0.0 && origin < loop_end && position >= loop_end {
@@ -925,10 +926,12 @@ impl Editor {
                 return;
             }
         }
+        // A loop can go on past the last event.
+        let stop = looping.filter(|(_, loop_end)| origin < *loop_end).map_or(end, |(_, loop_end)| end.max(loop_end));
         if rate < 0.0 && position <= Time::ZERO {
             self.clock.stop(now);
             self.cursor = Time::ZERO;
-        } else if rate > 0.0 && origin < end && position >= end {
+        } else if rate > 0.0 && origin < end && position >= stop {
             self.clock.stop(now);
             self.cursor = end;
         }
@@ -1830,5 +1833,37 @@ mod tests {
             editor.undo();
         }
         assert_eq!(editor.project.all_events().count(), 1);
+    }
+
+    #[test]
+    fn a_loop_goes_on_past_the_last_event() {
+        let (mut editor, _) = editor_with_takes(&[(0.0, 10.0)]);
+        let start = Instant::now();
+        let at = |seconds: f64| start + std::time::Duration::from_secs_f64(seconds);
+        editor.time_selection = Some((secs(8.0), secs(12.0)));
+        editor.loop_playback = true;
+        editor.cursor = secs(8.0);
+        editor.toggle_play_stay(start);
+        editor.tick(at(3.0));
+        assert!(editor.is_playing() && editor.playhead(at(3.0)) == secs(11.0));
+        editor.tick(at(4.5));
+        assert_eq!(editor.playhead(at(4.5)), secs(8.0), "around again");
+        // Without the loop, playback ends with the project.
+        editor.loop_playback = false;
+        editor.tick(at(8.0));
+        assert!(!editor.is_playing() && editor.cursor == secs(10.0));
+    }
+
+    #[test]
+    fn undo_leaves_the_height_of_the_tracks_alone() {
+        let mut editor = Editor::default();
+        editor.add_marker(Instant::now());
+        let track = editor.project.tracks[0].id;
+        editor.project.track_mut(track).unwrap().set_height(150.0);
+        editor.undo();
+        assert!(editor.project.markers.is_empty());
+        assert_eq!(editor.project.tracks[0].height, 150.0);
+        editor.redo();
+        assert_eq!(editor.project.tracks[0].height, 150.0);
     }
 }
