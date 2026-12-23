@@ -76,7 +76,14 @@ fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource, offline: bool) -
     let kind = media_kind(media);
     let texture = kind
         .has_picture()
-        .then(|| editor.thumbnails.texture(ui.ctx(), &media.path, poster_time(media.duration)))
+        .then(|| {
+            editor.thumbnails.texture(
+                ui.ctx(),
+                &media.path,
+                poster_time(media.duration),
+                media.video.map(|video| video.turns),
+            )
+        })
         .flatten();
     match (texture, kind.icon()) {
         (Some(texture), _) => thumbs::paint_fit(painter, &texture, picture),
@@ -129,6 +136,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     let mut to_trim = None;
     let mut to_timeline: Option<PathBuf> = None;
     let mut to_relink: Option<MediaId> = None;
+    let mut to_turn: Option<(MediaId, u8)> = None;
     let mut to_remove: Option<MediaId> = None;
     ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if editor.project.media.is_empty() {
@@ -163,6 +171,18 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
                 if ui.button("Relocaliser le média...").clicked() {
                     to_relink = Some(media.id);
                     ui.close();
+                }
+                if let Some(video) = media.video {
+                    ui.menu_button("Orientation de l'image", |ui| {
+                        for (turns, name) in
+                            ["Celle du capteur", "90° à droite", "180°", "90° à gauche"].iter().enumerate()
+                        {
+                            if ui.radio(usize::from(video.turns) == turns, *name).clicked() {
+                                to_turn = Some((media.id, turns as u8));
+                                ui.close();
+                            }
+                        }
+                    });
                 }
                 let used = editor.project.all_events().filter(|event| event.media == Some(media.id)).count();
                 let remove = ui.add_enabled(used == 0, egui::Button::new("Retirer du projet"));
@@ -199,6 +219,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     });
     if let Some(id) = to_remove {
         editor.apply_with("Retirer un média du projet", move |project| ops::remove_media(project, &[id]));
+    }
+    if let Some((media, turns)) = to_turn {
+        editor.apply_with("Orienter l'image", move |project| ops::turn_media(project, media, turns));
     }
     if to_relink.is_some() {
         editor.relinks.requested = to_relink;
@@ -294,7 +317,7 @@ mod tests {
     fn media_are_described_by_their_streams() {
         let mut project = Project::new("test");
         project.settings.frame_rate = FrameRate::FPS_25;
-        let video = Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        let video = Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
         let stream = |index| AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: None };
         let audio = Some(stream(1));
         let clip = project.add_media("clip.mp4", Time::from_secs(12), video, audio.clone());

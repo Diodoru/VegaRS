@@ -75,7 +75,7 @@ fn track(layers: Vec<Layer>) -> TrackScene {
 
 fn media(id: u64) -> Layer {
     Layer {
-        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false },
+        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false, turns: 0 },
         gain: 1.0,
         fx: VideoFx::default(),
         lut: None,
@@ -543,4 +543,23 @@ fn blend_modes_match_the_cpu_reference() {
     // Over nothing, a track shows as it is, whatever its mode.
     let alone = TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
     assert!(close(render(&Scene { tracks: vec![alone] }).unwrap().centre(), ORANGE));
+}
+
+#[test]
+fn a_turned_media_is_drawn_upright_and_in_its_shape() {
+    // Red on the left of the file, green on the right, twice as wide as high.
+    let row = (0..16).flat_map(|x| if x < 8 { [255, 0, 0, 255] } else { [0, 255, 0, 255] });
+    let pixels: Vec<u8> = std::iter::repeat_n(row.collect::<Vec<u8>>(), 8).flatten().collect();
+    let mut frames = Frames(HashMap::from([(MediaId(1), frame(16, 8, PixelLayout::Rgba, vec![pixels]))]));
+    // Where the red goes: to the left, the top, the right, then the bottom.
+    let places = [((8, 32), (32, 8)), ((32, 8), (8, 32)), ((56, 32), (32, 8)), ((32, 56), (8, 32))];
+    for (quarter_turns, (red, bar)) in places.into_iter().enumerate() {
+        let mut layer = media(1);
+        let LayerContent::Media { turns, .. } = &mut layer.content else { unreachable!() };
+        *turns = quarter_turns as u8;
+        let scene = Scene { tracks: vec![track(vec![layer])] };
+        let Some(picture) = render_with(&scene, &mut frames, (64, 64)) else { return };
+        assert!(close(picture.at(red.0, red.1), [1.0, 0.0, 0.0]), "{quarter_turns} turns");
+        assert!(close(picture.at(bar.0, bar.1), [0.0; 3]), "{quarter_turns} turns: beside the picture");
+    }
 }

@@ -20,6 +20,8 @@ pub enum LayerContent {
         source: Time,
         /// The media goes backwards at that moment.
         reversed: bool,
+        /// Quarter turns clockwise to give to the frame.
+        turns: u8,
     },
     /// A flat RGBA colour (straight alpha, `0..=1`).
     Solid { color: [f32; 4] },
@@ -149,8 +151,9 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
         EventContent::Media => match event.media {
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
-                project.media(media)?.video?;
-                LayerContent::Media { media, source: event.source_time_at(time), reversed: event.is_backwards_at(time) }
+                let turns = project.media(media)?.video?.turns;
+                let (source, reversed) = (event.source_time_at(time), event.is_backwards_at(time));
+                LayerContent::Media { media, source, reversed, turns }
             }
             None => {
                 let [r, g, b] = placeholder_rgb(content_seed(event));
@@ -289,7 +292,7 @@ mod tests {
     #[test]
     fn the_velocity_of_an_event_freezes_and_reverses_its_media() {
         let (mut project, upper, _) = two_tracks();
-        let video = VideoStreamInfo { width: 640, height: 360, frame_rate: FrameRate::FPS_25 };
+        let video = VideoStreamInfo { turns: 0, width: 640, height: 360, frame_rate: FrameRate::FPS_25 };
         let clip = project.add_media("clip.mp4", secs(60.0), Some(video), None);
         let id = add(&mut project, upper, "clip", 0.0, 10.0);
         (project.event_mut(id).unwrap().media, project.event_mut(id).unwrap().source_offset) = (Some(clip), secs(20.0));
@@ -403,7 +406,7 @@ mod tests {
     #[test]
     fn media_events_point_into_their_source_and_audio_media_show_nothing() {
         let (mut project, upper, _) = two_tracks();
-        let video = Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        let video = Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
         let clip = project.add_media("clip.mp4", secs(60.0), video, None);
         let sound = project.add_media("music.wav", secs(60.0), None, None);
         let id = add(&mut project, upper, "clip", 10.0, 10.0);
@@ -417,7 +420,7 @@ mod tests {
         let scene = build_scene(&project, secs(12.0));
         assert_eq!(
             scene.tracks[0].layers[0].content,
-            LayerContent::Media { media: clip, source: secs(9.0), reversed: false }
+            LayerContent::Media { media: clip, source: secs(9.0), reversed: false, turns: 0 }
         );
 
         project.event_mut(id).unwrap().media = Some(sound);

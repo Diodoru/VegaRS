@@ -45,7 +45,7 @@ pub use lut::{Lut, LutUse};
 pub use marker::{Marker, Region};
 pub use mask::{Mask, MaskShape};
 pub use master::{MasterBus, MasterLimiter};
-pub use media::{AudioSource, AudioStreamInfo, MediaSource, VideoStreamInfo};
+pub use media::{turned_uv, AudioSource, AudioStreamInfo, MediaSource, VideoStreamInfo};
 pub use persist::PersistError;
 pub use project::{Project, ProjectSettings, RippleScope};
 pub use time::{FrameRate, Time, TICKS_PER_SECOND};

@@ -9,7 +9,8 @@ struct Params {
     // x' = row0.x * x + row0.y * y + row0.z. row0.w is the content mode:
     // 0 solid colour, 1 RGBA texture, 2 planar YUV 4:2:0, 3 NV12.
     row0: vec4<f32>,
-    // Second row of the transform. row1.w is unused.
+    // Second row of the transform. row1.w is the number of quarter turns
+    // clockwise the textures need.
     row1: vec4<f32>,
     // Solid colour, straight alpha.
     color: vec4<f32>,
@@ -148,13 +149,28 @@ fn mask_coverage(uv: vec2<f32>) -> f32 {
     return select(shown, 1.0, params.mask_more.x < 0.5);
 }
 
+// Where in the textures is a point of the picture as it is shown: same maths
+// as vegars_core::turned_uv.
+fn turned(uv: vec2<f32>) -> vec2<f32> {
+    let turns = params.row1.w;
+    if (turns < 0.5) {
+        return uv;
+    } else if (turns < 1.5) {
+        return vec2<f32>(uv.y, 1.0 - uv.x);
+    } else if (turns < 2.5) {
+        return vec2<f32>(1.0, 1.0) - uv;
+    }
+    return vec2<f32>(1.0 - uv.y, uv.x);
+}
+
 // Content of a layer: solid colour, RGBA picture or YUV frame, keyed, masked
 // and graded.
 @fragment
 fn fs_content(in: VertexOutput) -> @location(0) vec4<f32> {
-    let s0 = textureSample(tex0, samp, in.uv);
-    let s1 = textureSample(tex1, samp, in.uv);
-    let s2 = textureSample(tex2, samp, in.uv);
+    let at = turned(in.uv);
+    let s0 = textureSample(tex0, samp, at);
+    let s1 = textureSample(tex1, samp, at);
+    let s2 = textureSample(tex2, samp, at);
     let mode = params.row0.w;
     var rgba = params.color;
     if (mode > 0.5 && mode < 1.5) {
