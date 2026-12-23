@@ -6,7 +6,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use egui::Ui;
 use image::codecs::jpeg::JpegEncoder;
@@ -65,16 +65,21 @@ pub struct Snapshots {
     job: Option<Job>,
 }
 
+/// How long quitting waits for a picture being saved.
+const LONGEST_WAIT: Duration = Duration::from_secs(5);
+
 struct Job {
     result: Receiver<Result<PathBuf, String>>,
-    thread: Option<JoinHandle<()>>,
+    thread: JoinHandle<()>,
 }
 
 impl Drop for Job {
     fn drop(&mut self) {
-        // Quitting must not leave half a picture: it is a matter of a second.
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+        // Quitting must not leave half a picture. It is a matter of a second,
+        // unless a drive no longer answers.
+        let limit = Instant::now() + LONGEST_WAIT;
+        while !self.thread.is_finished() && Instant::now() < limit {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -165,7 +170,7 @@ fn take(ctx: &egui::Context, editor: &mut Editor, renderer: &PreviewRenderer, no
         let _ = sender.send(done);
         ctx.request_repaint();
     });
-    editor.snapshots.job = Some(Job { result: receiver, thread: Some(thread) });
+    editor.snapshots.job = Some(Job { result: receiver, thread });
     editor.status = "Capture de l'image...".to_owned();
 }
 
@@ -300,5 +305,17 @@ mod tests {
         std::fs::write(&taken, "a file").unwrap();
         assert!(save(&picture(), &taken, "a", SnapshotFormat::Png).unwrap_err().contains("taken"));
         std::fs::remove_file(&taken).unwrap();
+    }
+
+    #[test]
+    fn quitting_waits_for_the_picture_being_saved() {
+        let saved = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done, (_sender, result)) = (saved.clone(), channel());
+        let thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        drop(Job { result, thread });
+        assert!(saved.load(std::sync::atomic::Ordering::SeqCst));
     }
 }
