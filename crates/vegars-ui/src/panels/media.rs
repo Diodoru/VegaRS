@@ -219,11 +219,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
             }
         }
     });
-    if let Some(id) = to_remove {
-        editor.apply_with("Retirer un média du projet", move |project| ops::remove_media(project, &[id]));
-    }
     if to_import {
         editor.ask_media_to_import();
+    }
+    if let Some(id) = to_remove {
+        editor.apply_with("Retirer un média du projet", move |project| ops::remove_media(project, &[id]));
     }
     if to_relink.is_some() {
         editor.relinks.requested = to_relink;
