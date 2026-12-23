@@ -27,6 +27,11 @@ impl Edge {
     }
 }
 
+/// How far apart the edges of the picture and of the sound of a clip can be and
+/// still belong together, one a little longer than the other. Beyond, the sound
+/// goes on under the next pictures: it has nothing to do with this edge.
+const OFFSET: Time = Time::from_secs(2);
+
 /// `id`, then the events of its group whose edge goes with its own: those that
 /// have it at the same place, and on each other track the other streams of the
 /// same recording, even when their edge was put a little sooner or later.
@@ -40,14 +45,16 @@ fn with_companions(project: &Project, id: EventId, edge: Edge) -> EditResult<Vec
     for track in &project.tracks {
         let members = || track.events.iter().filter(|event| event.group == Some(group) && event.id != id);
         let same_recording = |event: &&Event| event.media.is_some() && event.media == dragged.media;
+        let distance = |event: &Event| {
+            let distance = edge.of(event) - edge.of(dragged);
+            distance.max(-distance)
+        };
         let counterpart = members()
             .filter(|event| track.id != own_track.id && same_recording(event) && shared(event) > Time::ZERO)
             .max_by_key(|event| shared(event))
+            .filter(|event| distance(event) <= OFFSET)
             .map(|event| event.id);
-        let aligned = |event: &&Event| {
-            let distance = edge.of(event) - edge.of(dragged);
-            distance.max(-distance) <= tolerance
-        };
+        let aligned = |event: &&Event| distance(event) <= tolerance;
         ids.extend(members().filter(|event| aligned(event) || counterpart == Some(event.id)).map(|event| event.id));
     }
     Ok(ids)
@@ -58,21 +65,29 @@ fn event(project: &Project, id: EventId) -> EditResult<&Event> {
 }
 
 /// Drag the left edge of an event, and those that go with it, to `new_start`.
-/// See [`trim_event_start`].
+/// See [`trim_event_start`]. Those that are too short to follow stay as they are.
 pub fn trim_group_start(project: &mut Project, id: EventId, new_start: Time) -> EditResult<()> {
     let delta = new_start - event(project, id)?.start;
-    for id in with_companions(project, id, Edge::Start)? {
-        let start = event(project, id)?.start + delta;
-        trim_event_start(project, id, start)?;
+    let companions = with_companions(project, id, Edge::Start)?.split_off(1);
+    trim_event_start(project, id, new_start)?;
+    for id in companions {
+        let companion = event(project, id)?;
+        let start = (companion.start + delta).max(Time::ZERO);
+        if start < companion.end() {
+            trim_event_start(project, id, start)?;
+        }
     }
     Ok(())
 }
 
 /// Drag the right edge of an event, and those that go with it, to `new_end`.
-/// With auto-ripple on, what follows on their tracks follows the edge.
+/// With auto-ripple on, what follows on their tracks follows the edge. Those
+/// that are too short to follow stay as they are.
 pub fn trim_group_end(project: &mut Project, id: EventId, new_end: Time) -> EditResult<()> {
     let delta = new_end - event(project, id)?.end();
-    let ids = with_companions(project, id, Edge::End)?;
+    let mut ids = with_companions(project, id, Edge::End)?;
+    let follows = |event: &Event| event.id == id || event.start < event.end() + delta;
+    ids.retain(|id| project.event(*id).is_some_and(follows));
     let mut ends = Vec::with_capacity(ids.len());
     for id in &ids {
         let (track, event) = project.find_event(*id).ok_or(EditError::EventNotFound(*id))?;
@@ -244,5 +259,46 @@ mod tests {
         trim_group_end(&mut project, first[2], secs(8.0)).unwrap();
         stretch_group(&mut project, first[0], Edge::End, secs(5.0)).unwrap();
         assert_eq!(spans(&project, first), [(0.0, 5.0), (0.0, 11.0), (0.0, 8.0)]);
+    }
+
+    #[test]
+    fn a_sound_left_whole_under_two_pictures_is_not_cut_by_the_first() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(60.0), None, None);
+        let [picture, sound] = [video, audio].map(|track| {
+            let (start, length, source_offset) = (secs(0.0), secs(30.0), secs(0.0));
+            let spec = EventSpec { name: "prise".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        });
+        group_events(&mut project, &[picture, sound]).unwrap();
+        project.ignore_groups = true;
+        crate::ops::split_at(&mut project, secs(10.0), &[picture]).unwrap();
+        project.ignore_groups = false;
+
+        trim_group_end(&mut project, picture, secs(8.0)).unwrap();
+        set_group_fade(&mut project, picture, Edge::End, secs(1.0)).unwrap();
+        assert_eq!([picture, sound].map(|id| span(&project, id)), [(0.0, 8.0), (0.0, 30.0)]);
+        assert_eq!(project.event(sound).unwrap().fade_out.length, Time::ZERO);
+        // Their starts do go together.
+        trim_group_start(&mut project, sound, secs(1.0)).unwrap();
+        assert_eq!([picture, sound].map(|id| span(&project, id)), [(1.0, 8.0), (1.0, 30.0)]);
+    }
+
+    #[test]
+    fn a_short_companion_never_holds_the_edge_back() {
+        let (mut project, video) = project_with_track();
+        let titles = project.add_track(TrackKind::Video, "Titres");
+        let picture = add(&mut project, video, 0.0, 10.0);
+        let ends = [add(&mut project, titles, 0.0, 2.0), add(&mut project, titles, 8.0, 2.0)];
+        group_events(&mut project, &[picture, ends[0], ends[1]]).unwrap();
+        let spans = |project: &Project| [picture, ends[0], ends[1]].map(|id| span(project, id));
+        let mut follows = project.clone();
+        trim_group_start(&mut follows, picture, secs(1.0)).unwrap();
+        trim_group_end(&mut follows, picture, secs(9.0)).unwrap();
+        assert_eq!(spans(&follows), [(1.0, 9.0), (1.0, 2.0), (8.0, 9.0)]);
+        trim_group_start(&mut project, picture, secs(3.0)).unwrap();
+        trim_group_end(&mut project, picture, secs(7.0)).unwrap();
+        assert_eq!(spans(&project), [(3.0, 7.0), (0.0, 2.0), (8.0, 10.0)]);
     }
 }
