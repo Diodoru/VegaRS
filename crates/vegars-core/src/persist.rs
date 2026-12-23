@@ -2,11 +2,12 @@
 
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::files::{follow, way_to};
 use crate::project::Project;
 
 /// File extension of VegaRS projects, without the dot.
@@ -37,6 +38,17 @@ struct FileRef<'a> {
     format: &'a str,
     version: u32,
     project: &'a Project,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ways: Vec<Way>,
+}
+
+/// Where a file of the project is from the project file, for when both have
+/// been moved together. Earlier versions do without it.
+#[derive(Serialize, Deserialize)]
+struct Way {
+    /// As it is called in the project.
+    file: PathBuf,
+    way: String,
 }
 
 /// Read first without the payload, so that format and version problems are
@@ -50,14 +62,24 @@ struct Header {
 #[derive(Deserialize)]
 struct File {
     project: Project,
+    #[serde(default)]
+    ways: Vec<Way>,
 }
 
 pub fn to_json(project: &Project) -> Result<String, PersistError> {
-    let file = FileRef { format: FORMAT, version: VERSION, project };
+    write_json(project, Vec::new())
+}
+
+fn write_json(project: &Project, ways: Vec<Way>) -> Result<String, PersistError> {
+    let file = FileRef { format: FORMAT, version: VERSION, project, ways };
     Ok(serde_json::to_string_pretty(&file)?)
 }
 
 pub fn from_json(json: &str) -> Result<Project, PersistError> {
+    Ok(read_json(json)?.project)
+}
+
+fn read_json(json: &str) -> Result<File, PersistError> {
     let header: Header = serde_json::from_str(json)?;
     if header.format != FORMAT {
         return Err(PersistError::UnknownFormat(header.format));
@@ -65,13 +87,16 @@ pub fn from_json(json: &str) -> Result<Project, PersistError> {
     if header.version > VERSION {
         return Err(PersistError::UnsupportedVersion(header.version));
     }
-    let file: File = serde_json::from_str(json)?;
-    Ok(file.project)
+    Ok(serde_json::from_str(json)?)
 }
 
 /// Save a project.
 pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<(), PersistError> {
-    write_durably(path.as_ref(), &to_json(project)?)?;
+    let path = path.as_ref();
+    let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
+    let way = |file: &Path| Some(Way { file: file.to_owned(), way: way_to(&folder, file)? });
+    let ways = project.files().into_iter().filter_map(way).collect();
+    write_durably(path, &write_json(project, ways)?)?;
     Ok(())
 }
 
@@ -93,8 +118,20 @@ pub fn write_durably(path: &Path, contents: &str) -> io::Result<()> {
     written
 }
 
+/// Read a project. Files that are no longer where they were are looked for from
+/// the project file; those below its folder are taken there first, for a copy of
+/// the whole folder to use its own.
 pub fn load(path: impl AsRef<Path>) -> Result<Project, PersistError> {
-    from_json(&fs::read_to_string(path)?)
+    let path = path.as_ref();
+    let File { mut project, ways } = read_json(&fs::read_to_string(path)?)?;
+    let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
+    project.move_files(|file| {
+        let way = &ways.iter().find(|way| way.file == file)?.way;
+        let found = follow(&folder, way);
+        let wanted = !way.starts_with("..") || !file.exists();
+        (wanted && found != file && found.exists()).then_some(found)
+    });
+    Ok(project)
 }
 
 #[cfg(test)]
@@ -219,5 +256,40 @@ mod tests {
         ));
         assert!(matches!(from_json("not json"), Err(PersistError::Json(_))));
         assert!(matches!(load("Z:/does/not/exist.vrs"), Err(PersistError::Io(_))));
+    }
+
+    #[test]
+    fn a_project_moved_with_its_files_finds_them() {
+        let root = std::env::temp_dir().join(format!("vegars-persist-moved-{}", std::process::id()));
+        let (old, new) = (root.join("avant"), root.join("apres"));
+        fs::create_dir_all(old.join("projet/medias")).unwrap();
+        for file in ["projet/medias/a.mp4", "b.mp4"] {
+            fs::write(old.join(file), "x").unwrap();
+        }
+        let mut project = Project::new("film");
+        for file in ["projet/medias/a.mp4", "b.mp4", "projet/perdu.mp4"] {
+            project.add_media(old.join(file), secs(1.0), None, None);
+        }
+        save(&project, old.join("projet/film.vrs")).unwrap();
+        // In place, nothing changes.
+        assert_eq!(load(old.join("projet/film.vrs")).unwrap(), project);
+
+        // A copy of the project folder uses its own media, and those that were
+        // not copied where they still are.
+        fs::create_dir_all(new.join("projet/medias")).unwrap();
+        for file in ["projet/medias/a.mp4", "projet/film.vrs"] {
+            fs::copy(old.join(file), new.join(file)).unwrap();
+        }
+        let files = |project: &Project| project.media.iter().map(|media| media.path.clone()).collect::<Vec<_>>();
+        let same = |a: &Path, b: &Path| a.components().eq(b.components());
+        let copied = files(&load(new.join("projet/film.vrs")).unwrap());
+        let expected = [new.join("projet/medias/a.mp4"), old.join("b.mp4"), old.join("projet/perdu.mp4")];
+        assert!(copied.iter().zip(&expected).all(|(a, b)| same(a, b)), "{copied:?}");
+
+        // Everything has moved.
+        fs::rename(old.join("b.mp4"), new.join("b.mp4")).unwrap();
+        let moved = files(&load(new.join("projet/film.vrs")).unwrap());
+        assert!(same(&moved[1], &new.join("b.mp4")), "{moved:?}");
+        fs::remove_dir_all(&root).unwrap();
     }
 }
