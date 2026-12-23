@@ -126,13 +126,28 @@ impl Project {
     /// video track goes below the last video track, an audio track at the
     /// bottom of the list.
     pub fn add_track(&mut self, kind: TrackKind, name: impl Into<String>) -> TrackId {
-        let id = TrackId(self.alloc_id());
         let index = match kind {
             TrackKind::Video => {
                 self.tracks.iter().rposition(|t| t.kind == TrackKind::Video).map_or(0, |last_video| last_video + 1)
             }
             TrackKind::Audio => self.tracks.len(),
         };
+        self.insert_track(index, kind, name)
+    }
+
+    /// Add a track where it is of most use: a video track above the others,
+    /// for what goes over the picture; an audio track at the bottom.
+    pub fn add_track_in_front(&mut self, kind: TrackKind, name: impl Into<String>) -> TrackId {
+        let first_video = self.tracks.iter().position(|track| track.kind == TrackKind::Video);
+        let index = match kind {
+            TrackKind::Video => first_video.unwrap_or(0),
+            TrackKind::Audio => self.tracks.len(),
+        };
+        self.insert_track(index, kind, name)
+    }
+
+    fn insert_track(&mut self, index: usize, kind: TrackKind, name: impl Into<String>) -> TrackId {
+        let id = TrackId(self.alloc_id());
         self.tracks.insert(index, Arc::new(Track::new(id, kind, name)));
         id
     }

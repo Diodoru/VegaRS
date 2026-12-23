@@ -7,13 +7,14 @@ use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, TrackId};
 use crate::keyframe;
 use crate::ops::edit::for_each_event;
-use crate::ops::ripple::insert_event;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
 use crate::transform::{Transform2D, TransformKey};
 
 /// Insert an adjustment event or a generated media event on a video track.
+/// Nothing else moves, even with auto-ripple on: it goes with the picture that
+/// is there already.
 pub fn insert_generated(
     project: &mut Project,
     track: TrackId,
@@ -30,9 +31,36 @@ pub fn insert_generated(
         return Err(EditError::TrackKindMismatch);
     }
     let spec = EventSpec { name: name.to_owned(), media: None, start, length, source_offset: Time::ZERO };
-    let id = insert_event(project, track, spec)?;
+    let id = project.add_event(track, spec)?;
     project.event_mut(id)?.content = content;
     Ok(id)
+}
+
+/// Insert a generated event over the picture: on the nearest video track above
+/// all that shows meanwhile, or on a new one called `new_track`.
+pub fn insert_over_picture(
+    project: &mut Project,
+    new_track: &str,
+    name: &str,
+    start: Time,
+    length: Time,
+    content: EventContent,
+) -> EditResult<EventId> {
+    let start = start.max(Time::ZERO);
+    let videos: Vec<(TrackId, bool)> = project
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .map(|track| (track.id, track.is_free(start, start + length)))
+        .collect();
+    let above = videos.iter().take_while(|(_, free)| *free);
+    let track = match above.last() {
+        // An empty timeline: the lowest track is for the footage to come.
+        Some(_) if videos.iter().all(|(_, free)| *free) => videos[0].0,
+        Some((track, _)) => *track,
+        None => project.add_track_in_front(TrackKind::Video, new_track),
+    };
+    insert_generated(project, track, name, start, length, content)
 }
 
 /// Change the properties of a generated event (colour, text...).
@@ -247,5 +275,28 @@ mod tests {
 
         let fx = project.event(id).unwrap().fx;
         assert_eq!((fx.exposure, fx.saturation), (3.0, 0.5));
+    }
+
+    #[test]
+    fn a_title_goes_over_all_that_shows_meanwhile() {
+        let (mut project, footage) = project_with_track();
+        project.auto_ripple = true;
+        project.ripple_scope = crate::RippleScope::AllTracks;
+        add(&mut project, footage, 0.0, 20.0);
+        let after = add(&mut project, footage, 20.0, 5.0);
+        let mut title = |start: f64| {
+            let content = EventContent::default_text();
+            insert_over_picture(&mut project, "Titres", "Titre", secs(start), secs(5.0), content).unwrap()
+        };
+        let ids = [title(2.0), title(10.0), title(4.0)];
+        // The first two share a new track; the third overlaps the first.
+        let track = |id| project.find_event(id).unwrap().0;
+        assert_eq!(ids.map(|id| project.track_index(track(id).id).unwrap()), [1, 1, 0]);
+        assert_eq!((project.tracks.len(), track(ids[0]).name.as_str()), (3, "Titres"));
+        assert_eq!([ids[0], after].map(|id| span(&project, id)), [(2.0, 7.0), (20.0, 25.0)]);
+        // The same on a track that was chosen.
+        let titles = project.tracks[1].id;
+        insert_generated(&mut project, titles, "Titre", secs(16.0), secs(2.0), solid()).unwrap();
+        assert_eq!([ids[0], after].map(|id| span(&project, id)), [(2.0, 7.0), (20.0, 25.0)]);
     }
 }

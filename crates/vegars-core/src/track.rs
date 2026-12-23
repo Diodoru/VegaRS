@@ -106,6 +106,11 @@ impl Track {
         self.events.iter().filter(move |e| e.contains(time))
     }
 
+    /// Whether nothing is on the track between two instants.
+    pub fn is_free(&self, start: Time, end: Time) -> bool {
+        self.events.iter().all(|event| event.end() <= start || end <= event.start)
+    }
+
     /// Insert an event at its sorted position.
     pub fn insert_event(&mut self, event: Event) {
         let key = (event.start, event.id);
