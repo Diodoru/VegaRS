@@ -21,6 +21,8 @@ const GRAB: f32 = 9.0;
 const STICKY: f32 = 7.0;
 /// Sizes a title can be given, as in its properties.
 const TITLE_SIZES: (f32, f32) = (0.02, 0.6);
+/// Smallest side of a monitor there is something to grab on, in points.
+const SMALLEST: f32 = 40.0;
 
 /// An event as it is on the monitor.
 struct Shown {
@@ -164,11 +166,19 @@ fn set_transform(editor: &mut Editor, event: &Event, to: Transform2D, now: Insta
     editor.apply_live(edit, gesture_key("preview_drag", event.id));
 }
 
+/// Give up a drag, if there is one: the next one is another undo step.
+fn drop_drag(ui: &Ui, editor: &mut Editor, id: egui::Id) {
+    if ui.data(|data| data.get_temp::<Drag>(id)).is_some() {
+        ui.data_mut(|data| data.remove::<Drag>(id));
+        editor.end_live();
+    }
+}
+
 /// Edit on the monitor, whose picture is in `frame`.
 pub fn show(ui: &Ui, editor: &mut Editor, frame: Rect, now: Instant) {
     let id = ui.scope_id().with("handles");
-    if editor.is_playing() {
-        ui.data_mut(|data| data.remove::<Drag>(id));
+    if editor.is_playing() || frame.size().min_elem() < SMALLEST {
+        drop_drag(ui, editor, id);
         return;
     }
     let time = editor.playhead(now);
@@ -181,7 +191,7 @@ pub fn show(ui: &Ui, editor: &mut Editor, frame: Rect, now: Instant) {
     let selected = selected_video_events(editor).first().and_then(|id| editor.project.event(*id)).cloned();
     let selected = selected.filter(|event| event.contains(time) && event.content != EventContent::Adjustment);
     let Some(event) = selected else {
-        ui.data_mut(|data| data.remove::<Drag>(id));
+        drop_drag(ui, editor, id);
         return;
     };
     let shown = Shown::new(&editor.project, &event, time, frame);
@@ -302,8 +312,12 @@ mod tests {
         }
 
         fn frame(&mut self, events: Vec<egui::Event>) {
+            self.frame_of(egui::vec2(1280.0, 720.0), events);
+        }
+
+        fn frame_of(&mut self, size: Vec2, events: Vec<egui::Event>) {
             self.time += 0.02;
-            let frame = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+            let frame = Rect::from_min_size(Pos2::ZERO, size);
             let input =
                 egui::RawInput { screen_rect: Some(frame), time: Some(self.time), events, ..Default::default() };
             let editor = &mut self.editor;
@@ -410,5 +424,34 @@ mod tests {
         let wide = Transform2D { scale: [4.0, 2.0], ..Default::default() };
         assert_eq!(resized(wide, 100.0).scale, [10.0, 5.0]);
         assert_eq!(resized(wide, 0.0001).scale, [0.1, 0.05]);
+    }
+
+    #[test]
+    fn a_monitor_reduced_to_nothing_is_no_trouble() {
+        let mut monitor = Monitor::new();
+        monitor.click(pos2(200.0, 200.0));
+        for size in [egui::vec2(8.0, 4.5), egui::vec2(1.0, 1.0), egui::vec2(41.0, 40.0)] {
+            monitor.frame_of(size, vec![]);
+        }
+    }
+
+    #[test]
+    fn a_drag_that_playback_interrupts_is_a_step_of_its_own() {
+        let mut monitor = Monitor::new();
+        monitor.click(pos2(200.0, 200.0));
+        let place = |monitor: &Monitor| monitor.selected().transform.position[0];
+        monitor.button(pos2(200.0, 200.0), true);
+        monitor.frame(vec![egui::Event::PointerMoved(pos2(500.0, 200.0))]);
+        let first = place(&monitor);
+        assert!(first > 0.2);
+        monitor.editor.toggle_play_stay(Instant::now());
+        monitor.frame(vec![]);
+        monitor.button(pos2(500.0, 200.0), false);
+        monitor.editor.pause(Instant::now());
+        monitor.editor.cursor = Time::ZERO;
+        monitor.drag(pos2(700.0, 200.0), pos2(900.0, 200.0));
+        assert!(place(&monitor) > first + 0.1);
+        monitor.editor.undo();
+        assert_eq!(place(&monitor), first);
     }
 }
