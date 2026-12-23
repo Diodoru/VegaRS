@@ -786,6 +786,7 @@ impl eframe::App for VegarsApp {
         }
         self.recover(&ctx, now);
         self.guard_leave(&ctx, now);
+        crate::snapshot::update(&ctx, &mut self.editor, now, self.panels.preview.as_ref());
         let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
         if std::mem::take(&mut self.editor.precompositions.requested) {
             self.render.precompose(&mut self.editor, gpu.is_some());

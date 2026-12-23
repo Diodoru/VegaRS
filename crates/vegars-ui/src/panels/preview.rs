@@ -37,7 +37,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
     }
     ui.scope_builder(
         UiBuilder::new().max_rect(controls.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| transport_controls(ui, editor, now, renderer.as_deref()),
+        |ui| transport_controls(ui, editor, now),
     );
 }
 
@@ -103,7 +103,7 @@ pub fn paint_monitor(
     Some(frame)
 }
 
-fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&PreviewRenderer>) {
+fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     let size = icons::transport_size();
     let keymap = editor.keymap.clone();
     let hint = |text: &str, action: Action| keymap.hint(text, action);
@@ -148,7 +148,7 @@ fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: 
         // The picture was drawn before the button.
         ui.ctx().request_repaint();
     }
-    snapshot::button(ui, editor, size, now, renderer);
+    snapshot::button(ui, editor, size);
 
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         let timecode = editor.playhead(now).to_timecode(editor.project.settings.frame_rate);
