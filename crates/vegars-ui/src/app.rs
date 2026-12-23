@@ -259,6 +259,7 @@ impl VegarsApp {
             Leave::New => {
                 self.autosave.discard();
                 self.editor.new_project(now);
+                self.render.project_replaced(&self.editor);
             }
             Leave::Open(path) => {
                 let backup = recovery::protected_project(&path, config::config_dir().as_deref());
@@ -269,6 +270,7 @@ impl VegarsApp {
                 // A project that cannot be opened leaves the current one in place.
                 if opened {
                     self.autosave.discard();
+                    self.render.project_replaced(&self.editor);
                     self.recovery.ask(recovery::newer_backup(&path));
                 }
             }
@@ -282,6 +284,7 @@ impl VegarsApp {
             Choice::Restore => {
                 if self.editor.restore_backup(&backup.file, backup.project, now) {
                     self.autosave.adopt(backup.file);
+                    self.render.project_replaced(&self.editor);
                 }
             }
             Choice::Ignore => {}
@@ -655,6 +658,11 @@ impl VegarsApp {
                 ui.separator();
                 let zoom = editor.view.pixels_per_second;
                 ui.label(RichText::new(format!("{zoom:.0} px/s")).color(theme::TEXT_DIM).small());
+                if let Some(problem) = self.autosave.problem() {
+                    ui.separator();
+                    ui.label(RichText::new("Sauvegarde automatique impossible").color(theme::METER_HIGH).small())
+                        .on_hover_text(format!("{problem}\nEnregistrez le projet, sur un autre disque au besoin."));
+                }
                 if let Some(progress) = self.render.queue.summary() {
                     ui.separator();
                     ui.label(RichText::new(progress).color(theme::ACCENT).small());
@@ -774,6 +782,7 @@ impl VegarsApp {
         if self.allow_close || !self.editor.is_dirty() {
             self.autosave.discard();
         }
+        self.autosave.wait();
     }
 }
 

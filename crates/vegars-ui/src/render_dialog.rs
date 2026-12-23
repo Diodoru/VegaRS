@@ -16,6 +16,7 @@ use vegars_render::{ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
 use crate::editor::Editor;
+use crate::render_checks::missing_files;
 use crate::render_queue::{same_file, RenderQueue};
 use crate::theme;
 
@@ -110,6 +111,12 @@ fn rate_text(rate: RateControl) -> String {
 pub struct RenderDialog {
     pub open: bool,
     path: Option<PathBuf>,
+    /// The user chose the file: it is no longer suggested from the project.
+    chosen: bool,
+    /// The user has just agreed to replace the file, if there is one.
+    may_replace: bool,
+    /// What there is to know before starting the render that was asked for.
+    doubts: Vec<String>,
     preset: usize,
     pub encoding: EncodingChoice,
     /// The encoders that work on this machine, once they have been tried.
@@ -125,6 +132,9 @@ impl Default for RenderDialog {
         Self {
             open: false,
             path: None,
+            chosen: false,
+            may_replace: false,
+            doubts: Vec::new(),
             preset: DEFAULT_PRESET,
             encoding: EncodingChoice::default(),
             encoders: Arc::default(),
@@ -149,7 +159,19 @@ impl RenderDialog {
     /// Open the window, suggesting a file named after the project.
     pub fn show_window(&mut self, editor: &Editor) {
         self.open = true;
-        if self.path.is_none() {
+        self.doubts.clear();
+        self.suggest_file(editor);
+    }
+
+    /// Another project was opened: its renders have their own file.
+    pub fn project_replaced(&mut self, editor: &Editor) {
+        (self.chosen, self.may_replace) = (false, false);
+        self.doubts.clear();
+        self.suggest_file(editor);
+    }
+
+    fn suggest_file(&mut self, editor: &Editor) {
+        if !self.chosen {
             let folder = editor.project_path.as_ref().and_then(|path| path.parent().map(PathBuf::from));
             let folder = folder
                 .or_else(|| std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from));
@@ -272,6 +294,16 @@ impl RenderDialog {
         });
     }
 
+    /// What the user should agree to before the render of `range` starts.
+    fn find_doubts(&self, editor: &Editor, range: (Time, Time)) -> Vec<String> {
+        let replaced = self.path.as_ref().filter(|path| !self.may_replace && path.exists());
+        let replaced = replaced.map(|path| {
+            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+            format!("{name} existe déjà et sera remplacé")
+        });
+        replaced.into_iter().chain(missing_files(editor, &editor.project, range)).collect()
+    }
+
     /// Render the selected events to a file, which will take their place. Asks
     /// where to put it.
     pub fn precompose(&mut self, editor: &mut Editor, has_gpu: bool) {
@@ -291,7 +323,13 @@ impl RenderDialog {
         let Some(path) = dialog.set_title("Précomposer dans un fichier").set_file_name(name).save_file() else {
             return;
         };
-        self.queue_precomposition(editor, events, path.with_extension("mp4"), has_gpu);
+        let file = path.with_extension("mp4");
+        if file != path && file.exists() {
+            // The user was asked about another name.
+            editor.status = format!("Précomposer : {} existe déjà, changez de nom", file.display());
+            return;
+        }
+        self.queue_precomposition(editor, events, file, has_gpu);
     }
 
     fn queue_precomposition(&mut self, editor: &mut Editor, events: Precomposition, path: PathBuf, has_gpu: bool) {
@@ -303,6 +341,11 @@ impl RenderDialog {
         self.path = previous;
         if let Some(reason) = blocker {
             editor.status = format!("Précomposer : {reason}");
+            return;
+        }
+        // What is missing would be missing for good.
+        if let Some(missing) = missing_files(editor, &events.project, events.range).first() {
+            editor.status = format!("Précomposer : {missing}");
             return;
         }
         let request = ExportRequest {
@@ -334,6 +377,17 @@ impl RenderDialog {
         }
     }
 
+    /// Add the render to the queue.
+    fn start(&mut self, editor: &mut Editor, settings: ExportSettings, range: (Time, Time)) {
+        let Some(path) = self.path.clone() else { return };
+        self.doubts.clear();
+        self.may_replace = false;
+        editor.status = "Rendu en cours...".to_owned();
+        let audio = audio_sources(&editor.project, &editor.library);
+        let project = editor.project.clone();
+        self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
+    }
+
     fn contents(&mut self, ui: &mut egui::Ui, editor: &mut Editor, has_gpu: bool) {
         ui.set_min_width(460.0);
         egui::Grid::new("render_settings").num_columns(2).spacing([12.0, 8.0]).show(ui, |ui| {
@@ -352,7 +406,11 @@ impl RenderDialog {
                         }
                     }
                     if let Some(chosen) = dialog.save_file() {
-                        self.path = Some(chosen.with_extension("mp4"));
+                        let file = chosen.with_extension("mp4");
+                        // The system asked before replacing the name it was given.
+                        (self.chosen, self.may_replace) = (true, file == chosen);
+                        self.path = Some(file);
+                        self.doubts.clear();
                     }
                 }
             });
@@ -410,21 +468,33 @@ impl RenderDialog {
         ui.separator();
 
         let blocker = self.blocker(editor, has_gpu, range.is_none());
-        ui.horizontal(|ui| {
-            let text = if self.queue.is_busy() { "Ajouter à la file" } else { "Rendre" };
-            let start = ui.add_enabled(blocker.is_none(), egui::Button::new(RichText::new(text).strong()));
-            if let Some(reason) = blocker {
-                ui.label(RichText::new(reason).color(theme::TEXT_DIM).small());
-            }
-            if start.clicked() {
-                if let (Some(path), Some(range)) = (self.path.clone(), range) {
-                    editor.status = "Rendu en cours...".to_owned();
-                    let audio = audio_sources(&editor.project, &editor.library);
-                    let project = editor.project.clone();
-                    self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
+        if self.doubts.is_empty() {
+            ui.horizontal(|ui| {
+                let text = if self.queue.is_busy() { "Ajouter à la file" } else { "Rendre" };
+                let start = ui.add_enabled(blocker.is_none(), egui::Button::new(RichText::new(text).strong()));
+                if let Some(reason) = blocker {
+                    ui.label(RichText::new(reason).color(theme::TEXT_DIM).small());
                 }
+                if let Some(range) = range.filter(|_| start.clicked()) {
+                    self.doubts = self.find_doubts(editor, range);
+                    if self.doubts.is_empty() {
+                        self.start(editor, settings, range);
+                    }
+                }
+            });
+        } else {
+            for doubt in &self.doubts {
+                ui.colored_label(theme::METER_HIGH, doubt);
             }
-        });
+            ui.horizontal(|ui| {
+                let sure = ui.add_enabled(blocker.is_none(), egui::Button::new("Rendre quand même"));
+                if let Some(range) = range.filter(|_| sure.clicked()) {
+                    self.start(editor, settings, range);
+                } else if ui.button("Annuler").clicked() {
+                    self.doubts.clear();
+                }
+            });
+        }
         if !self.queue.is_empty() {
             ui.separator();
             self.queue.ui(ui);
@@ -512,6 +582,23 @@ mod tests {
         dialog.path = Some("C:/rushes/film.mp4".into());
         assert_eq!(dialog.blocker(&editor, true, false), None);
         assert!(dialog.blocker(&editor, false, false).unwrap().contains("GPU"));
+    }
+
+    #[test]
+    fn a_file_is_replaced_only_once_the_user_agreed() {
+        let path = std::env::temp_dir().join(format!("vegars-agreed-{}.mp4", std::process::id()));
+        let (editor, range) = (Editor::default(), (Time::ZERO, Time::from_secs(1)));
+        let mut dialog = RenderDialog { path: Some(path.clone()), chosen: true, ..Default::default() };
+        assert!(dialog.find_doubts(&editor, range).is_empty());
+        std::fs::write(&path, "a render").unwrap();
+        assert!(dialog.find_doubts(&editor, range)[0].contains("existe déjà"));
+        dialog.may_replace = true;
+        assert!(dialog.find_doubts(&editor, range).is_empty());
+        std::fs::remove_file(&path).unwrap();
+
+        // Another project does not write over the renders of this one.
+        dialog.project_replaced(&editor);
+        assert!(!dialog.may_replace && dialog.path != Some(path));
     }
 
     /// The whole way, on a real render: a clip in two parts and its sound become
