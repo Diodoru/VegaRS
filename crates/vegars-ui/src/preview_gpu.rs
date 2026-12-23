@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use eframe::egui_wgpu::RenderState;
 use eframe::wgpu;
-use vegars_core::{Event, MediaId, Project, Time};
+use vegars_core::{turned_uv, Event, MediaId, Project, Time};
 use vegars_media::{FrameCache, ProxyLibrary, VideoFrame};
 use vegars_render::{build_scene, Compositor, FrameSource, ScopeKind, Scopes};
 
@@ -115,7 +115,9 @@ impl PreviewRenderer {
         if !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v) {
             return None;
         }
-        let file = preview_file(&project.media(event.media?)?.path, proxies, &self.frames);
+        let media = project.media(event.media?)?;
+        let [u, v] = turned_uv(media.video?.turns, [u, v]);
+        let file = preview_file(&media.path, proxies, &self.frames);
         let frame = self.frames.frame(&file, event.source_time_at(time), false)?;
         let (x, y) = ((u * frame.width as f32) as i64, (v * frame.height as f32) as i64);
         let mut sum = [0.0; 3];

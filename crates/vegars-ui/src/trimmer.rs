@@ -143,6 +143,9 @@ impl Trimmer {
     fn open(&mut self, main: &Editor, request: TrimRequest, info: &MediaInfo, now: Instant) {
         self.editor.new_project(now);
         self.editor.library = Arc::clone(&main.library);
+        // Turned as it is in the project, whatever its file says.
+        let known = main.project.media.iter().find(|media| media.path == request.path);
+        let info = &MediaInfo { video: known.map_or(info.video, |media| media.video), ..info.clone() };
         let project = &mut self.editor.project;
         project.settings = main.project.settings;
         if let Some(video) = &info.video {
@@ -243,7 +246,7 @@ mod tests {
     }
 
     fn info() -> MediaInfo {
-        let video = Some(VideoStreamInfo { width: 1280, height: 720, frame_rate: FrameRate::FPS_60 });
+        let video = Some(VideoStreamInfo { turns: 0, width: 1280, height: 720, frame_rate: FrameRate::FPS_60 });
         let stream = |index| vegars_core::AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: None };
         MediaInfo { duration: secs(60), video, audio: vec![stream(1), stream(2)], main_audio: Some(1) }
     }

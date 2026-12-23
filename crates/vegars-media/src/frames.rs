@@ -14,7 +14,7 @@
 //!
 //! [`FramePool`] is the counterpart for exports, which wait for each frame.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -68,6 +68,7 @@ fn choose_lane(lanes: &[Lane], picture: u64, target: i64) -> Option<usize> {
 }
 
 type Waker = Arc<dyn Fn() + Send + Sync>;
+/// A file, and the index of a frame.
 type Key = (Arc<Path>, i64);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -77,7 +78,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Frames of every media, least recently used first.
 struct Store {
-    frames: HashMap<Key, Arc<VideoFrame>>,
+    /// By index, for each file: a frame stays on screen until the next one.
+    frames: HashMap<Arc<Path>, BTreeMap<i64, Arc<VideoFrame>>>,
     recency: VecDeque<Key>,
     bytes: usize,
     budget: usize,
@@ -95,24 +97,58 @@ impl Store {
         self.recency.push_back(key.clone());
     }
 
-    fn get(&mut self, key: &Key) -> Option<Arc<VideoFrame>> {
-        let frame = self.frames.get(key).cloned()?;
-        self.touch(key);
+    /// The frame of `path` on screen at `index`, if it is there.
+    fn peek(&self, path: &Path, index: i64) -> Option<&Arc<VideoFrame>> {
+        let (_, frame) = self.frames.get(path)?.range(..=index).next_back()?;
+        frame.covers(index).then_some(frame)
+    }
+
+    fn get(&mut self, path: &Arc<Path>, index: i64) -> Option<Arc<VideoFrame>> {
+        let frame = self.peek(path, index).cloned()?;
+        self.touch(&(Arc::clone(path), frame.index));
         Some(frame)
     }
 
-    fn insert(&mut self, key: Key, frame: Arc<VideoFrame>) {
+    /// The frame on screen at `index`, or else the closest one, no further than
+    /// `reach`; the one before when both sides are as close.
+    fn nearest(&mut self, path: &Arc<Path>, index: i64, reach: i64) -> Option<Arc<VideoFrame>> {
+        let frames = self.frames.get(path)?;
+        let before = frames.range(..=index).next_back().map(|(start, frame)| ((index - frame.end + 1).max(0), *start));
+        let after = frames.range(index + 1..).next().map(|(start, _)| (start - index, *start));
+        let closest = before.into_iter().chain(after).min_by_key(|(distance, _)| *distance);
+        let (_, start) = closest.filter(|(distance, _)| *distance <= reach)?;
+        self.get(path, start)
+    }
+
+    fn remove(&mut self, (path, index): &Key) {
+        let Some(frames) = self.frames.get_mut(path) else { return };
+        if let Some(evicted) = frames.remove(index) {
+            self.bytes -= evicted.byte_size();
+        }
+        if frames.is_empty() {
+            self.frames.remove(path);
+        }
+    }
+
+    /// Put back a frame its reader still holds, but the store does not.
+    fn restore(&mut self, path: &Arc<Path>, frame: &Arc<VideoFrame>) {
+        if self.peek(path, frame.index).is_none() {
+            self.insert(path, frame);
+        }
+    }
+
+    fn insert(&mut self, path: &Arc<Path>, frame: &Arc<VideoFrame>) {
+        let key = (Arc::clone(path), frame.index);
         self.bytes += frame.byte_size();
-        if let Some(replaced) = self.frames.insert(key.clone(), frame) {
+        let replaced = self.frames.entry(Arc::clone(path)).or_default().insert(frame.index, Arc::clone(frame));
+        if let Some(replaced) = replaced {
             self.bytes -= replaced.byte_size();
         }
         self.touch(&key);
         // Always keep the frame just inserted, even if it alone exceeds the budget.
         while self.bytes > self.budget && self.recency.len() > 1 {
             if let Some(oldest) = self.recency.pop_front() {
-                if let Some(evicted) = self.frames.remove(&oldest) {
-                    self.bytes -= evicted.byte_size();
-                }
+                self.remove(&oldest);
             }
         }
     }
@@ -121,7 +157,10 @@ impl Store {
 /// What a media stream looks like, known once its decoding thread opened it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StreamInfo {
+    /// Units of the frame indices, per second.
     pub frame_rate: f64,
+    /// Indices from one frame to the next, usually.
+    pub step: i64,
     pub still: bool,
     /// Name of the GPU back-end decoding the stream, if any.
     pub hardware: Option<&'static str>,
@@ -284,9 +323,7 @@ impl FrameCache {
 
         let path: Arc<Path> = Arc::from(path);
         let mut store = lock(&self.shared.store);
-        // Exact frame first, then the nearest ones, earlier before later.
-        let candidates = std::iter::once(0).chain((1..=NEAREST).flat_map(|distance| [-distance, distance]));
-        candidates.map(|offset| (Arc::clone(&path), target + offset)).find_map(|key| store.get(&key))
+        store.nearest(&path, target, NEAREST * info.step)
     }
 
     fn spawn(&self, path: &Path) -> Worker {
@@ -317,11 +354,12 @@ impl Drop for FrameCache {
 }
 
 /// Frames to have ready for a request: `(first, last, where to start decoding)`.
-fn window(target: i64, reverse: bool) -> (i64, i64, i64) {
+/// `step` is the usual distance between two frames.
+fn window(target: i64, reverse: bool, step: i64) -> (i64, i64, i64) {
     if reverse {
-        ((target - AHEAD).max(0), target + 1, (target - REVERSE_BATCH).max(0))
+        ((target - AHEAD * step).max(0), target + step, (target - REVERSE_BATCH * step).max(0))
     } else {
-        (target, target + AHEAD, target)
+        (target, target + AHEAD * step, target)
     }
 }
 
@@ -346,15 +384,25 @@ fn decode_loop(
             return;
         }
     };
-    let mut stream =
-        StreamInfo { frame_rate: reader.frame_rate(), still: reader.is_still(), hardware: reader.hardware() };
+    let mut stream = StreamInfo {
+        frame_rate: reader.frame_rate(),
+        step: reader.step(),
+        still: reader.is_still(),
+        hardware: reader.hardware(),
+    };
     *lock(info) = Some(Ok(stream));
     wake_ui();
 
     let key_path: Arc<Path> = Arc::from(path);
-    let cached = |index: i64| lock(&shared.store).frames.contains_key(&(Arc::clone(&key_path), index));
-    // Index of the last frame of the stream, once the end has been reached.
-    let mut last_frame: Option<i64> = None;
+    // The first index from `first` to `last` whose frame is not there.
+    let missing = |first: i64, last: i64| {
+        let store = lock(&shared.store);
+        let mut index = first;
+        while let Some(frame) = store.peek(&key_path, index).filter(|_| index <= last) {
+            index = frame.end;
+        }
+        (index <= last).then_some(index)
+    };
     let mut seen = 0;
 
     loop {
@@ -371,16 +419,18 @@ fn decode_loop(
             (state.target, state.reverse)
         };
 
-        let (first, last, refill_from) = window(target, reverse);
-        let last = last_frame.map_or(last, |end| last.min(end));
-        let Some(first_missing) = (first..=last).find(|index| !cached(*index)) else { continue };
+        let (first, last, refill_from) = window(target, reverse, stream.step);
+        let Some(first_missing) = missing(first, last) else { continue };
         let mut index = if reverse { refill_from.min(first_missing) } else { first_missing };
         while index <= last {
             let mut store_frame = |frame: &Arc<VideoFrame>| {
-                lock(&shared.store).insert((Arc::clone(&key_path), frame.index), Arc::clone(frame));
+                lock(&shared.store).insert(&key_path, frame);
             };
             let reached = match reader.read_to(index, &mut store_frame) {
-                Ok(Some(frame)) => frame.index,
+                Ok(Some(frame)) => {
+                    lock(&shared.store).restore(&key_path, &frame);
+                    frame.end
+                }
                 Ok(None) => break,
                 Err(error) => {
                     tracing::warn!(%error, "video not read");
@@ -396,14 +446,9 @@ fn decode_loop(
                 stream.hardware = reader.hardware();
                 *lock(info) = Some(Ok(stream));
             }
-            if reached >= target.min(last) {
+            if reached > target {
                 // The frame on screen is ready: show it before decoding further.
                 wake_ui();
-            }
-            if reached < index {
-                // The stream ends before `index`.
-                last_frame = Some(reached);
-                break;
             }
             let (state, _) = request;
             let state = lock(state);
@@ -411,11 +456,11 @@ fn decode_loop(
                 return;
             }
             // The playhead jumped elsewhere: drop this window for the new one.
-            if state.generation != seen && (state.target - target).abs() > AHEAD {
+            if state.generation != seen && (state.target - target).abs() > AHEAD * stream.step {
                 break;
             }
             drop(state);
-            index = reached + 1;
+            index = reached;
         }
         wake_ui();
     }
@@ -469,10 +514,10 @@ impl FramePool {
         let mut open = self.readers.remove(index);
         let target = open.reader.frame_index_at(source);
         open.lane = Lane { target, picture: self.picture };
-        let cached = self.store.get(&(Arc::clone(&open.path), target));
+        let cached = self.store.get(&open.path, target);
         let frame = cached.or_else(|| {
             let (store, path) = (&mut self.store, &open.path);
-            let mut keep = |frame: &Arc<VideoFrame>| store.insert((Arc::clone(path), frame.index), Arc::clone(frame));
+            let mut keep = |frame: &Arc<VideoFrame>| store.insert(path, frame);
             open.reader.read_to(target, &mut keep).unwrap_or_else(|error| {
                 self.cut.get_or_insert(error);
                 None
@@ -571,29 +616,29 @@ mod tests {
             full_range: true,
             planes: vec![vec![0; bytes]],
             index,
+            end: index + 1,
         })
     }
 
     #[test]
     fn the_store_evicts_the_least_recently_used_frames_by_size() {
         let path: Arc<Path> = Arc::from(Path::new("clip.mp4"));
-        let key = |index: i64| (Arc::clone(&path), index);
         let mut store = Store::new(300);
         for index in 0..3 {
-            store.insert(key(index), blank(index, 100));
+            store.insert(&path, &blank(index, 100));
         }
         assert_eq!(store.bytes, 300);
 
         // Frame 0 is used, so frame 1 is the oldest when room is needed.
-        assert!(store.get(&key(0)).is_some());
-        store.insert(key(3), blank(3, 100));
-        assert!(store.get(&key(1)).is_none());
-        assert!(store.get(&key(0)).is_some() && store.get(&key(2)).is_some() && store.get(&key(3)).is_some());
+        assert!(store.get(&path, 0).is_some());
+        store.insert(&path, &blank(3, 100));
+        assert!(store.get(&path, 1).is_none());
+        assert!(store.get(&path, 0).is_some() && store.get(&path, 2).is_some() && store.get(&path, 3).is_some());
         assert_eq!(store.bytes, 300);
 
         // A frame larger than the whole budget still gets in, alone.
-        store.insert(key(9), blank(9, 1000));
-        assert_eq!((store.frames.len(), store.bytes), (1, 1000));
+        store.insert(&path, &blank(9, 1000));
+        assert_eq!((store.frames[&path].len(), store.bytes), (1, 1000));
     }
 
     #[test]
@@ -727,9 +772,10 @@ mod tests {
 
     #[test]
     fn windows_lead_the_playhead_in_its_direction() {
-        assert_eq!(window(100, false), (100, 112, 100));
-        assert_eq!(window(100, true), (88, 101, 52));
-        assert_eq!(window(5, true), (0, 6, 0));
+        assert_eq!(window(100, false, 1), (100, 112, 100));
+        assert_eq!(window(100, true, 1), (88, 101, 52));
+        assert_eq!(window(5, true, 1), (0, 6, 0));
+        assert_eq!(window(1000, true, 8), (904, 1008, 616));
     }
 
     #[test]
@@ -751,7 +797,7 @@ mod tests {
         wait_until(|| cache.hardware(&path).is_some() == (frame.layout == PixelLayout::Nv12));
         // The frames that follow are decoded ahead of the playhead.
         let key_path: Arc<Path> = Arc::from(path.as_path());
-        let has = |index: i64| lock(&cache.shared.store).frames.contains_key(&(Arc::clone(&key_path), index));
+        let has = |index: i64| lock(&cache.shared.store).peek(&key_path, index).is_some();
         wait_until(|| has(25 + AHEAD));
         assert!(cache.bytes() >= 13 * frame.byte_size());
 
@@ -800,5 +846,72 @@ mod tests {
         assert!(!cache.has_failed(path));
         assert!(cache.frame(path, Time::ZERO, false).is_none());
         wait_until(|| cache.has_failed(path));
+    }
+
+    #[test]
+    fn a_frame_that_stays_is_found_all_the_time_it_is_on_screen() {
+        let path: Arc<Path> = Arc::from(Path::new("held.mp4"));
+        let mut store = Store::new(10_000);
+        let long = VideoFrame { end: 90, ..(*blank(10, 100)).clone() };
+        for frame in [Arc::new(long), blank(100, 100)] {
+            store.insert(&path, &frame);
+        }
+        let mut found = |index, reach| store.nearest(&path, index, reach).map(|frame| frame.index);
+        assert_eq!([10, 50, 89].map(|index| found(index, 0)), [Some(10); 3]);
+        assert_eq!([9, 90, 94, 96].map(|index| found(index, 0)), [None; 4]);
+        assert_eq!(
+            [9, 90, 94, 96, 104].map(|index| found(index, 5)),
+            [Some(10), Some(10), Some(10), Some(100), Some(100)]
+        );
+        assert_eq!(found(200, 5), None);
+    }
+
+    #[test]
+    fn a_long_frame_that_was_evicted_comes_back() {
+        let Some(path) = testutil::make_held_video("evicted.mp4", false) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        let key: Arc<Path> = Arc::from(path.as_path());
+        let shown = |at: f64| {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while cache.frame(&path, secs(at), false).is_none_or(|frame| !frame.covers((at * 30.0) as i64)) {
+                assert!(Instant::now() < deadline, "nothing at {at} s");
+                thread::sleep(Duration::from_millis(2));
+            }
+        };
+        shown(3.0);
+        // Another video took all the room, then the playhead moves in the hole.
+        lock(&cache.shared.store).insert(&Arc::from(Path::new("other.mp4")), &blank(0, DEFAULT_BUDGET));
+        assert!(lock(&cache.shared.store).peek(&key, 90).is_none());
+        shown(3.5);
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_hole_is_read_once_forward_and_backward() {
+        let Some(path) = testutil::make_held_video("held-cache.mp4", true) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        for (at, reverse) in [(3.0, false), (4.5, true), (5.2, true)] {
+            let deadline = Instant::now() + Duration::from_secs(20);
+            let frame = loop {
+                if let Some(frame) = cache
+                    .frame(&path, secs(at), reverse)
+                    .filter(|frame| frame.covers((at * cache.info(&path).unwrap().frame_rate) as i64))
+                {
+                    break frame;
+                }
+                assert!(Instant::now() < deadline, "nothing at {at} s");
+                thread::sleep(Duration::from_millis(2));
+            };
+            assert_eq!(frame.rgba_at(5, 5)[0] > 0.5, at < 5.0, "at {at} s");
+        }
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
     }
 }

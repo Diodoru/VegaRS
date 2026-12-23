@@ -35,16 +35,20 @@ impl Thumbnails {
 
     /// Texture of the thumbnail of `path` at `time`, once it is ready.
     /// Until then its extraction is queued and `None` is returned.
-    pub fn texture(&self, ctx: &egui::Context, path: &Path, time: Time) -> Option<TextureHandle> {
-        let key = ThumbnailKey::new(path, time);
+    /// `turns` is that of the media in the project, `None` for a file on its own.
+    pub fn texture(&self, ctx: &egui::Context, path: &Path, time: Time, turns: Option<u8>) -> Option<TextureHandle> {
+        let key = ThumbnailKey::new(path, time, turns);
         if let Some(texture) = self.textures.borrow().get(&key) {
             return Some(texture.clone());
         }
-        let image = self.cache.get(path, time)?;
+        let image = self.cache.get(key.clone())?;
         let size = [image.width as usize, image.height as usize];
         let pixels = ColorImage::from_rgba_unmultiplied(size, &image.pixels);
-        let texture =
-            ctx.load_texture(format!("thumbnail:{}:{}", path.display(), key.millis), pixels, TextureOptions::LINEAR);
+        let texture = ctx.load_texture(
+            format!("thumbnail:{}:{}:{turns:?}", path.display(), key.millis),
+            pixels,
+            TextureOptions::LINEAR,
+        );
         let mut textures = self.textures.borrow_mut();
         if textures.len() >= MAX_TEXTURES {
             textures.clear();
