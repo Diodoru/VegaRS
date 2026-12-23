@@ -40,6 +40,8 @@ enum CloseChoice {
 }
 
 pub struct VegarsApp {
+    /// The title of the window.
+    title: String,
     editor: Editor,
     dock: DockState<Tab>,
     panels: Panels,
@@ -123,6 +125,7 @@ impl VegarsApp {
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
         Self {
+            title: String::new(),
             editor,
             dock: layout.unwrap_or_else(dock::default_layout),
             panels,
@@ -706,7 +709,12 @@ impl eframe::App for VegarsApp {
             .show(ui, |ui| dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, now));
         self.panels.scopes.update(self.panels.preview.as_mut());
 
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(format!("VegaRS — {}", self.editor.project.name)));
+        // Only when it changes: each command to the window draws one more frame.
+        let title = format!("VegaRS — {}", self.editor.project.name);
+        if title != self.title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         self.properties.ui(&ctx, &mut self.editor);
         relink::show(&ctx, &mut self.editor);
         if std::mem::take(&mut self.editor.relinks.retry_failed) {
