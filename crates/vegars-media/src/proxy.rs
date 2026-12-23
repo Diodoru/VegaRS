@@ -90,7 +90,6 @@ struct Writer {
     target: (Pixel, u32, u32),
     /// Time bases of the encoder and of the stream in the file.
     bases: (Rational, Rational),
-    written: i64,
 }
 
 impl Writer {
@@ -135,12 +134,11 @@ impl Writer {
         )
         .map_err(&on_error)?;
         let source = (source, first.width, first.height);
-        Ok(Self { output, video, scaler, source, target, bases: (base, stream_base), written: 0 })
+        Ok(Self { output, video, scaler, source, target, bases: (base, stream_base) })
     }
 
-    /// Write `picture` as the frames up to `index`, included: the original may
-    /// have skipped some.
-    fn write_up_to(&mut self, index: i64, picture: &VideoFrame) -> Result<(), ffmpeg::Error> {
+    /// Write `picture` at the time it has in the original.
+    fn write(&mut self, picture: &VideoFrame) -> Result<(), ffmpeg::Error> {
         let source = to_av_frame(picture).ok_or(ffmpeg::Error::InvalidData)?;
         if (source.format(), source.width(), source.height()) != self.source {
             // The decoder went from the graphics card to the processor.
@@ -151,13 +149,9 @@ impl Writer {
         }
         let mut small = frame::Video::empty();
         self.scaler.run(&source, &mut small)?;
-        while self.written <= index {
-            small.set_pts(Some(self.written));
-            self.written += 1;
-            self.video.send_frame(&small)?;
-            self.drain()?;
-        }
-        Ok(())
+        small.set_pts(Some(picture.index));
+        self.video.send_frame(&small)?;
+        self.drain()
     }
 
     fn drain(&mut self) -> Result<(), ffmpeg::Error> {
@@ -188,37 +182,36 @@ fn make_proxy(
 ) -> Result<Made, MediaError> {
     let mut reader = VideoReader::open_accelerated(original)?;
     let first = reader.frame_at(0)?.ok_or_else(|| MediaError::NoVideo(original.to_owned()))?;
+    let step = reader.step();
     let mut writer = Writer::create(path, &first, reader.exact_frame_rate(), size)?;
     let on_error = MediaError::ffmpeg(path);
     // Decoding and encoding both take time: they go on together, a few
     // frames apart.
     let whole = thread::scope(|scope| {
         let (sender, decoded) = crossbeam_channel::bounded::<Arc<VideoFrame>>(DECODED_AHEAD);
-        let mut position = first.index;
+        let mut position = first.end;
         let decoding = scope.spawn(move || -> Result<(), MediaError> {
-            while let Some(frame) = reader.frame_at(position + 1)? {
-                // The end gives the last frame again. The other side may
-                // have been stopped.
-                if frame.index <= position || sender.send(Arc::clone(&frame)).is_err() {
+            // The last frame has no end.
+            while position < i64::MAX {
+                let Some(frame) = reader.frame_at(position)? else { break };
+                position = frame.end;
+                // The other side may have been stopped.
+                if sender.send(frame).is_err() {
                     break;
                 }
-                position = frame.index;
             }
             Ok(())
         });
         let mut current = first;
         loop {
-            // Each frame lasts until the next one.
-            let next = decoded.recv().ok();
-            let last = next.as_ref().map_or(current.index, |next| next.index - 1);
-            writer.write_up_to(last, &current).map_err(&on_error)?;
-            if !go_on(last) {
+            writer.write(&current).map_err(&on_error)?;
+            if !go_on(current.index / step) {
                 return Ok(false);
             }
-            match next {
-                Some(next) => current = next,
+            match decoded.recv() {
+                Ok(next) => current = next,
                 // A read that failed is not the end of the video.
-                None => return decoding.join().unwrap_or(Ok(())).map(|()| true),
+                Err(_) => return decoding.join().unwrap_or(Ok(())).map(|()| true),
             }
         }
     });
@@ -494,12 +487,8 @@ mod tests {
             let time = vegars_core::Time::from_millis(millis);
             let (index, other) = (whole.frame_index_at(time), small.frame_index_at(time));
             let expected = whole.frame_at(index).unwrap().unwrap();
-            // In the hole, the reader goes to the frame after it.
-            if expected.index != index {
-                continue;
-            }
             let actual = small.frame_at(other).unwrap().unwrap();
-            assert_eq!(actual.index, other);
+            assert!(expected.covers(index) && actual.covers(other));
             let difference = difference(&expected, &actual);
             assert!(difference < 0.04, "at {millis} ms: {difference}");
         }
