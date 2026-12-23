@@ -7,13 +7,14 @@ use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, TrackId};
 use crate::keyframe;
 use crate::ops::edit::for_each_event;
-use crate::ops::ripple::insert_event;
 use crate::project::Project;
 use crate::time::Time;
 use crate::track::TrackKind;
 use crate::transform::{Transform2D, TransformKey};
 
 /// Insert an adjustment event or a generated media event on a video track.
+/// Nothing else moves, even with auto-ripple on: it goes with the picture that
+/// is there already.
 pub fn insert_generated(
     project: &mut Project,
     track: TrackId,
@@ -30,14 +31,13 @@ pub fn insert_generated(
         return Err(EditError::TrackKindMismatch);
     }
     let spec = EventSpec { name: name.to_owned(), media: None, start, length, source_offset: Time::ZERO };
-    let id = insert_event(project, track, spec)?;
+    let id = project.add_event(track, spec)?;
     project.event_mut(id)?.content = content;
     Ok(id)
 }
 
 /// Insert a generated event over the picture: on the nearest video track above
-/// all that shows meanwhile, or on a new one called `new_track`. Nothing else
-/// moves, even with auto-ripple on.
+/// all that shows meanwhile, or on a new one called `new_track`.
 pub fn insert_over_picture(
     project: &mut Project,
     new_track: &str,
@@ -60,10 +60,7 @@ pub fn insert_over_picture(
         Some((track, _)) => *track,
         None => project.add_track_in_front(TrackKind::Video, new_track),
     };
-    let rippling = std::mem::take(&mut project.auto_ripple);
-    let inserted = insert_generated(project, track, name, start, length, content);
-    project.auto_ripple = rippling;
-    inserted
+    insert_generated(project, track, name, start, length, content)
 }
 
 /// Change the properties of a generated event (colour, text...).
@@ -296,7 +293,10 @@ mod tests {
         let track = |id| project.find_event(id).unwrap().0;
         assert_eq!(ids.map(|id| project.track_index(track(id).id).unwrap()), [1, 1, 0]);
         assert_eq!((project.tracks.len(), track(ids[0]).name.as_str()), (3, "Titres"));
-        assert!(project.auto_ripple);
+        assert_eq!([ids[0], after].map(|id| span(&project, id)), [(2.0, 7.0), (20.0, 25.0)]);
+        // The same on a track that was chosen.
+        let titles = project.tracks[1].id;
+        insert_generated(&mut project, titles, "Titre", secs(16.0), secs(2.0), solid()).unwrap();
         assert_eq!([ids[0], after].map(|id| span(&project, id)), [(2.0, 7.0), (20.0, 25.0)]);
     }
 }
