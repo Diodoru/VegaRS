@@ -545,6 +545,22 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_is_dragged_to_another_track_without_its_sound() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let ids = [1, 2].map(|track| add(&mut editor, track, 10.0, 10.0));
+        // The sound was selected first: the picture is what is held.
+        editor.set_selection(vec![ids[1], ids[0]]);
+        editor.group_selection();
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (15.0, 1, 40.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (17.0, 0, 40.0), NONE);
+        interaction.finish(&mut editor);
+        assert_eq!(ids.map(|id| editor.project.track_index_of_event(id).unwrap()), [0, 2]);
+        assert_eq!(ids.map(|id| span(&editor.project, id)), [(12.0, 22.0); 2]);
+    }
+
+    #[test]
     fn dragging_a_body_moves_the_event_on_release_only() {
         let (mut editor, layout) = fixture();
         editor.snapping = false;
@@ -796,22 +812,6 @@ mod tests {
         begin(&mut interaction, &mut editor, &layout, (25.0, 0, 40.0), NONE);
         update(&mut interaction, &mut editor, &layout, (30.0, 0, 40.0), NONE);
         assert!(interaction.peek().is_none());
-    }
-
-    #[test]
-    fn a_clip_is_dragged_to_another_track_without_its_sound() {
-        let (mut editor, layout) = fixture();
-        editor.snapping = false;
-        let ids = [1, 2].map(|track| add(&mut editor, track, 10.0, 10.0));
-        // The sound was selected first: the picture is what is held.
-        editor.set_selection(vec![ids[1], ids[0]]);
-        editor.group_selection();
-        let mut interaction = Interaction::default();
-        begin(&mut interaction, &mut editor, &layout, (15.0, 1, 40.0), NONE);
-        update(&mut interaction, &mut editor, &layout, (17.0, 0, 40.0), NONE);
-        interaction.finish(&mut editor);
-        assert_eq!(ids.map(|id| editor.project.track_index_of_event(id).unwrap()), [0, 2]);
-        assert_eq!(ids.map(|id| span(&editor.project, id)), [(12.0, 22.0); 2]);
     }
 
     #[test]
