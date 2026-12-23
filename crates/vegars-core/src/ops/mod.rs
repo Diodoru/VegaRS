@@ -30,8 +30,8 @@ pub use envelope::{
     remove_track_envelope_point, reset_level, set_envelope_point, set_event_gain, set_track_envelope_point,
 };
 pub use generated::{
-    insert_generated, remove_fx_key, remove_transform_key, set_event_content, set_event_fx, set_event_transform,
-    set_fx_key, set_transform_key,
+    insert_generated, insert_over_picture, remove_fx_key, remove_transform_key, set_event_content, set_event_fx,
+    set_event_transform, set_fx_key, set_transform_key,
 };
 pub use group::{group_events, ungroup_events};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
@@ -40,5 +40,5 @@ pub use ripple::{delete_events, insert_event, insert_events, merge_spans};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
 pub use subtitles::{insert_subtitles, set_title_look, subtitles_of};
-pub use track::{duplicate_track, rename_track, set_track_audio_fx, set_track_color};
+pub use track::{duplicate_track, move_track, rename_track, set_track_audio_fx, set_track_color};
 pub use velocity::freeze_frame;

@@ -123,9 +123,9 @@ mod tests {
             let events = editor.project.tracks[track].events.iter();
             events.filter(|event| wanted(&event.content)).map(|event| event.id).collect::<Vec<_>>()
         };
-        let pictures = ids(&editor, 0, |content| !content.is_generated());
+        let pictures = ids(&editor, 1, |content| !content.is_generated());
         let titles = ids(&editor, 0, EventContent::is_generated);
-        let sounds = ids(&editor, 1, |_| true);
+        let sounds = ids(&editor, 2, |_| true);
         assert_eq!(available(&editor), nothing);
 
         // A picture and its sound were copied.
