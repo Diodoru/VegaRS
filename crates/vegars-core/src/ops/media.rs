@@ -53,7 +53,9 @@ pub fn relink_media(project: &mut Project, source: MediaSource) -> EditResult<()
         }
     }
     let mut source = source;
-    if let (Some(old), Some(new)) = (old.video, &mut source.video) {
+    // Photos have no length to tell them apart.
+    let same = old.duration == source.duration && (old.duration > crate::Time::ZERO || old.name == source.name);
+    if let (Some(old), Some(new), true) = (old.video, &mut source.video, same) {
         // The same video in another place keeps the turn it has here: clips may
         // have been framed for it.
         let kept = new.turned(old.turns);
@@ -205,11 +207,11 @@ mod tests {
         assert!(turn_media(&mut project, id, 7).is_err(), "the same turn");
         turn_media(&mut project, id, 2).unwrap();
         assert_eq!(shown(&project), (1920, 1080, 2));
-        // Another video comes with its own.
+        // Another video comes with its own, be it of the same size.
         moved.path = "c.mp4".into();
-        moved.video = Some(VideoStreamInfo { width: 720, height: 1280, turns: 1, ..video });
+        moved.duration = crate::Time::from_secs(6);
         relink_media(&mut project, moved).unwrap();
-        assert_eq!(shown(&project), (720, 1280, 1));
+        assert_eq!(shown(&project), (1080, 1920, 1));
 
         // Clockwise: the top left corner of the file goes to the top right.
         assert_eq!(turned_uv(1, [1.0, 0.0]), [0.0, 0.0]);
