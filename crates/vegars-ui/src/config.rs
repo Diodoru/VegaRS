@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use vegars_media::ProxySize;
+use vegars_media::{OutputDevice, ProxySize};
 
 use crate::panels::explorer::ExplorerView;
 use crate::panels::media::ViewMode;
@@ -44,6 +44,8 @@ pub struct UserConfig {
     pub proxy_size: ProxySize,
     /// Never offer to adapt a project to its first video.
     pub keep_project_settings: bool,
+    /// Where the sound goes; `None` for the default output of the system.
+    pub audio_output: Option<OutputDevice>,
     /// The project being worked on, to find its backup after a crash.
     pub last_project: Option<PathBuf>,
     /// Shortcuts that are not the default ones, by command.
@@ -172,6 +174,7 @@ mod tests {
             use_proxies: true,
             proxy_size: ProxySize::P720,
             keep_project_settings: true,
+            audio_output: Some(OutputDevice { id: "wasapi:{1}".to_owned(), name: "Casque".to_owned() }),
             last_project: Some(PathBuf::from("D:/films/voyage.vrs")),
             shortcuts: [("split".to_owned(), vec!["Ctrl+B".to_owned()])].into(),
         }

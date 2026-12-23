@@ -11,7 +11,7 @@
 use std::time::Instant;
 
 use vegars_core::{Project, Time};
-use vegars_media::MediaLibrary;
+use vegars_media::{MediaLibrary, OutputDevice};
 
 /// Fastest shuttle speed reachable with repeated `J` / `L` presses.
 pub const MAX_SHUTTLE_SPEED: f64 = 4.0;
@@ -72,7 +72,20 @@ pub trait Clock {
     }
 
     /// Called once per frame with the current project, for clocks that play it.
-    fn sync(&mut self, _project: &Project, _library: &MediaLibrary) {}
+    fn sync(&mut self, _now: Instant, _project: &Project, _library: &MediaLibrary) {}
+
+    /// Whether the device behind the clock has gone: it does not advance any more.
+    fn is_lost(&self) -> bool {
+        false
+    }
+
+    /// Play on `device`, or on the default one of the system.
+    fn choose_output(&mut self, _now: Instant, _device: Option<OutputDevice>) {}
+
+    /// What there is to tell the user about the device, once.
+    fn take_notice(&mut self) -> Option<String> {
+        None
+    }
 }
 
 impl Clock for PlaybackClock {

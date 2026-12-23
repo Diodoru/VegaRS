@@ -7,10 +7,11 @@ use egui::{Align, RichText, Ui};
 use egui_dock::DockState;
 use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::{RippleScope, TrackKind};
-use vegars_media::{media_cache, MediaCache, MediaLibrary, ProxyLibrary, ProxySize};
+use vegars_media::engine::output_devices;
+use vegars_media::{media_cache, MediaCache, MediaLibrary, OutputDevice, ProxyLibrary, ProxySize};
 
 use crate::attributes_dialog::AttributesDialog;
-use crate::audio::AudioClock;
+use crate::audio_output::OutputClock;
 use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::cleanup::CleanupDialog;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
@@ -67,6 +68,8 @@ pub struct VegarsApp {
     properties: ProjectDialog,
     /// The question about the backups left by a crash.
     recovery: RecoveryDialog,
+    /// The audio outputs, listed when their menu opens.
+    outputs: Option<Vec<OutputDevice>>,
     /// Tells other VegaRS windows that this one is running.
     _instance: Option<InstanceLock>,
 }
@@ -79,15 +82,6 @@ impl VegarsApp {
             let cache = Arc::new(MediaCache::new(dir, media_cache::DEFAULT_BUDGET));
             editor.library = Arc::new(MediaLibrary::with_cache(Arc::clone(&cache)));
             editor.proxies = Some(ProxyLibrary::new(cache, ProxySize::default()));
-        }
-        // The audio engine is the master clock. Without an output device,
-        // playback falls back to a silent monotonic clock.
-        match AudioClock::new() {
-            Ok(clock) => editor.set_clock(Box::new(clock)),
-            Err(error) => {
-                tracing::warn!(%error, "no sound");
-                editor.status = format!("Lecture sans son : {error}");
-            }
         }
         let ctx = creation.egui_ctx.clone();
         editor.library.set_waker(move || ctx.request_repaint());
@@ -104,6 +98,9 @@ impl VegarsApp {
             preview.set_waker(move || ctx.request_repaint());
         }
         let (config_store, config) = ConfigStore::open(config::config_path(), Instant::now());
+        // The audio engine is the master clock. Without an output device,
+        // playback falls back to a silent monotonic clock.
+        editor.set_clock(Box::new(OutputClock::new(Instant::now(), config.audio_output.clone())));
         let mut panels = panels;
         panels.explorer = ExplorerState::starting_in(config.default_dir.clone());
         panels.explorer.view = config.explorer_view;
@@ -145,6 +142,7 @@ impl VegarsApp {
             allow_close: false,
             properties: ProjectDialog::default(),
             recovery,
+            outputs: None,
             _instance: instance,
         }
     }
@@ -476,6 +474,25 @@ impl VegarsApp {
                     self.shortcuts.show_window();
                     ui.close();
                 }
+                let mut chosen = self.config.audio_output.clone();
+                let menu = ui.menu_button("Sortie audio", |ui| {
+                    let outputs = self.outputs.get_or_insert_with(output_devices);
+                    ui.radio_value(&mut chosen, None, "Sortie par défaut de Windows");
+                    for output in outputs.iter() {
+                        ui.radio_value(&mut chosen, Some(output.clone()), &output.name);
+                    }
+                    if let Some(absent) = self.config.audio_output.as_ref().filter(|output| !outputs.contains(output)) {
+                        ui.add_enabled(false, egui::RadioButton::new(true, format!("{} (absente)", absent.name)));
+                    }
+                });
+                if menu.inner.is_none() {
+                    self.outputs = None;
+                }
+                if chosen != self.config.audio_output {
+                    editor.choose_output(now, chosen.clone());
+                    self.panels.trimmer.editor.choose_output(now, chosen.clone());
+                    self.config.audio_output = chosen;
+                }
                 ui.separator();
                 let mut snapping = editor.snapping;
                 let text = editor.keymap.hint("Aimantation", Action::ToggleSnapping);
@@ -573,10 +590,7 @@ impl VegarsApp {
         }
         // It plays through a sound output of its own, opened when first needed.
         if !std::mem::replace(&mut trimmer.has_output, true) {
-            match AudioClock::new() {
-                Ok(clock) => trimmer.editor.set_clock(Box::new(clock)),
-                Err(error) => tracing::warn!(%error, "no sound in the trimmer"),
-            }
+            trimmer.editor.set_clock(Box::new(OutputClock::new(now, self.config.audio_output.clone())));
         }
     }
 
