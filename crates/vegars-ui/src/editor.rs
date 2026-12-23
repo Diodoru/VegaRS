@@ -321,25 +321,38 @@ impl Editor {
         self.history.redo_label().map(|label| label_fr(&label).to_owned())
     }
 
-    /// `S`: split the selection, or every event under the cursor.
+    /// The selection, if it holds something that `at` cuts. Otherwise the user
+    /// has moved on: what is under the cursor counts.
+    fn selection_at(&self, at: Time) -> Vec<EventId> {
+        let cut = |id: &EventId| self.project.event(*id).is_some_and(|event| event.start < at && at < event.end());
+        if self.project.expand_groups(&self.selection).iter().any(cut) {
+            return self.selection.clone();
+        }
+        self.project.all_events().map(|event| event.id).filter(cut).collect()
+    }
+
+    /// `S`: split the selection, or every event under the cursor. The selection
+    /// goes on to the right parts, for the next cut to act on the same tracks.
     pub fn split(&mut self, now: Instant) {
         let at = self.quantize(self.playhead(now));
-        self.apply(Edit::Split { at, selection: self.selection.clone() });
+        let selection = self.selection_at(at);
+        if !self.apply(Edit::Split { at, selection }) {
+            return;
+        }
+        for id in &mut self.selection {
+            let Some((track, event)) = self.project.find_event(*id) else { continue };
+            if event.end() == at {
+                let right = track.events.iter().find(|other| other.start == at && other.name == event.name);
+                *id = right.map_or(*id, |right| right.id);
+            }
+        }
     }
 
     /// `Alt+[` / `Alt+]`: trim the start (or the end) of the selected events
     /// to the cursor. Without a selection, the events under the cursor.
     pub fn trim_to_cursor(&mut self, now: Instant, start: bool) {
         let at = self.quantize(self.playhead(now));
-        let ids = if self.selection.is_empty() {
-            self.project
-                .all_events()
-                .filter(|event| event.start < at && at < event.end())
-                .map(|event| event.id)
-                .collect()
-        } else {
-            self.selection.clone()
-        };
+        let ids = self.selection_at(at);
         if ids.is_empty() {
             self.status = "Aucun événement sous le curseur".to_owned();
             return;
@@ -1310,6 +1323,33 @@ mod tests {
         editor.cursor = secs(500.0);
         editor.freeze_frame(Instant::now());
         assert!(editor.status.contains("placez le curseur"), "{}", editor.status);
+    }
+
+    #[test]
+    fn cutting_again_goes_on_along_the_same_clip() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let [picture, _] = [0, 1].map(|track| editor.project.tracks[track].events[0].id);
+        editor.select_only(picture);
+        for cut in [2.0, 4.0] {
+            editor.cursor = secs(cut);
+            editor.split(Instant::now());
+        }
+        // Three parts of the picture and of its sound; the last one is selected.
+        let ends = |editor: &Editor, track: usize| -> Vec<Time> {
+            editor.project.tracks[track].events[..3].iter().map(|event| event.end()).collect()
+        };
+        assert_eq!([ends(&editor, 0), ends(&editor, 1)], [[2.0, 4.0, 6.0].map(secs), [2.0, 4.0, 6.0].map(secs)]);
+        assert_eq!(editor.selection(), [editor.project.tracks[0].events[2].id]);
+
+        // Somewhere else, what is under the cursor counts; the selection stays.
+        let before = editor.selection().to_vec();
+        editor.cursor = secs(8.0);
+        editor.split(Instant::now());
+        assert_eq!(editor.project.all_events().count(), 8 + 6);
+        assert_eq!(editor.selection(), before);
+        editor.trim_to_cursor(Instant::now(), false);
+        assert!(editor.status.contains("Aucun") || editor.status.contains("Rogner"), "{}", editor.status);
     }
 
     #[test]
