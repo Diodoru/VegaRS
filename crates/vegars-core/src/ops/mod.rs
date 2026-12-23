@@ -2,6 +2,7 @@
 //! and validates its input; wrap them in [`crate::history`] commands to make
 //! them undoable.
 
+pub mod changes;
 pub mod clipboard;
 pub mod cut;
 pub mod edit;
@@ -20,6 +21,7 @@ pub mod track;
 pub mod transition;
 pub mod velocity;
 
+pub use changes::{change_event_fx, change_event_transform, change_title_look};
 pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
 pub use cut::{cut_ranges, remove_range};
 pub use edit::{
