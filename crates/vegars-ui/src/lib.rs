@@ -8,6 +8,7 @@
 pub mod app;
 pub mod attributes_dialog;
 pub mod audio;
+pub mod audio_output;
 pub mod autosave;
 pub mod cleanup;
 pub mod clipboard;
