@@ -3,7 +3,8 @@
 
 use vegars_core::Time;
 
-pub const MIN_PIXELS_PER_SECOND: f64 = 0.5;
+/// Five hours in the width of a screen.
+pub const MIN_PIXELS_PER_SECOND: f64 = 0.1;
 pub const MAX_PIXELS_PER_SECOND: f64 = 4000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -44,6 +45,16 @@ impl TimelineView {
         let anchor = self.scroll + f64::from(x) / self.pixels_per_second;
         self.pixels_per_second = (self.pixels_per_second * factor).clamp(MIN_PIXELS_PER_SECOND, MAX_PIXELS_PER_SECOND);
         self.scroll = (anchor - f64::from(x) / self.pixels_per_second).max(0.0);
+    }
+
+    /// Show everything up to `end`, and a little more, in `width` pixels.
+    pub fn fit(&mut self, end: Time, width: f32) {
+        self.scroll = 0.0;
+        if end > Time::ZERO {
+            let scale = f64::from(width) * 0.95 / end.as_secs_f64();
+            // A very short project does not need to fill the screen.
+            self.pixels_per_second = scale.clamp(MIN_PIXELS_PER_SECOND, 200.0);
+        }
     }
 
     pub fn scroll_by_pixels(&mut self, pixels: f32) {

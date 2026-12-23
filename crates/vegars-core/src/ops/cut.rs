@@ -46,6 +46,33 @@ pub fn cut_ranges(
     Ok(())
 }
 
+/// Remove what every track shows between two instants. With `close`, all that
+/// follows is brought back, markers and regions included: the time itself is
+/// removed. Otherwise a hole is left.
+pub fn remove_range(project: &mut Project, from: Time, to: Time, close: bool) -> EditResult<()> {
+    let overlaps = |project: &Project| project.all_events().any(|event| event.start < to && event.end() > from);
+    let follows = |project: &Project| project.all_events().any(|event| event.start >= to);
+    if from >= to || !overlaps(project) && !(close && follows(project)) {
+        return Err(EditError::NothingToDo("nothing in this range"));
+    }
+    for at in [to, from] {
+        if project.all_events().any(|event| event.start < at && at < event.end()) {
+            split_at(project, at, &[])?;
+        }
+    }
+    for track in &mut project.tracks {
+        let inside = |event: &crate::event::Event| from <= event.start && event.end() <= to;
+        if track.events.iter().any(inside) {
+            Arc::make_mut(track).events.retain(|event| !inside(event));
+        }
+    }
+    if close {
+        let tracks = project.tracks.iter().map(|track| track.id).collect();
+        close_gap(project, &tracks, from, to, true);
+    }
+    Ok(())
+}
+
 /// Remove what the events of `track`, and those grouped with them, show
 /// between two instants.
 fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: Time) -> EditResult<()> {
@@ -192,5 +219,31 @@ mod tests {
         println!("1500 cuts in {:?}", start.elapsed());
         assert_eq!(project.track(voice).unwrap().events.len(), 1501);
         assert_eq!(project.track(video).unwrap().end(), secs(5700.0));
+    }
+
+    #[test]
+    fn a_range_is_removed_from_every_track() {
+        let (project, [video, voice, _, titles]) = fixture();
+        let mut hole = project.clone();
+        remove_range(&mut hole, secs(8.0), secs(10.0), false).unwrap();
+        assert_eq!(parts(&hole, video), [(0.0, 8.0, 5.0), (10.0, 20.0, 15.0)]);
+        assert_eq!(parts(&hole, titles), [(10.0, 12.0, 1.0)]);
+        assert!(remove_range(&mut hole, secs(8.0), secs(10.0), false).is_err(), "nothing is left there");
+
+        // The hole itself, or everything at once: the same result.
+        add_marker(&mut hole, secs(15.0), "").unwrap();
+        remove_range(&mut hole, secs(8.0), secs(10.0), true).unwrap();
+        let mut closed = project.clone();
+        remove_range(&mut closed, secs(8.0), secs(10.0), true).unwrap();
+        for project in [&hole, &closed] {
+            assert_eq!(parts(project, video), [(0.0, 8.0, 5.0), (8.0, 18.0, 15.0)]);
+            assert_eq!(parts(project, video), parts(project, voice));
+            assert_eq!(parts(project, titles), [(8.0, 10.0, 1.0)]);
+        }
+        assert_eq!(hole.markers[0].time, secs(13.0));
+        // Both sides are still a picture and its sounds.
+        let last = closed.track(video).unwrap().events[1].id;
+        assert_eq!(closed.expand_groups(&[last]).len(), 3);
+        assert!(remove_range(&mut closed, secs(30.0), secs(40.0), true).is_err());
     }
 }

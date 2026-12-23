@@ -418,7 +418,9 @@ impl VegarsApp {
                 item(ui, "Rogner la fin au curseur", Action::TrimEnd);
                 item(ui, "Figer l'image au curseur", Action::FreezeFrame);
                 item(ui, "Supprimer", Action::Delete);
+                item(ui, "Supprimer et refermer", Action::DeleteAndClose);
                 item(ui, "Tout sélectionner", Action::SelectAll);
+                item(ui, "Sélectionner jusqu'à la fin", Action::SelectToEnd);
                 ui.separator();
                 item(ui, "Grouper", Action::Group);
                 item(ui, "Dégrouper", Action::Ungroup);
@@ -535,6 +537,12 @@ impl VegarsApp {
             });
 
             ui.menu_button("Affichage", |ui| {
+                let shortcut = editor.keymap.text(Action::ZoomToFit);
+                if ui.add(egui::Button::new("Tout afficher dans la timeline").shortcut_text(shortcut)).clicked() {
+                    editor.fit_timeline = true;
+                    ui.close();
+                }
+                ui.separator();
                 // Three layouts of the user's own, like the Vegas window layouts.
                 for slot in 0..LAYOUT_SLOTS {
                     if ui.button(format!("Enregistrer la disposition {}", slot + 1)).clicked() {

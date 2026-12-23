@@ -63,6 +63,8 @@ pub struct Editor {
     /// Time selection (loop region), `start < end`.
     pub time_selection: Option<(Time, Time)>,
     clock: Box<dyn Clock>,
+    /// Show the whole project in the timeline, at its next frame.
+    pub fit_timeline: bool,
     /// Imported media: decoded audio and waveform peaks.
     pub library: Arc<MediaLibrary>,
     /// Small copies of the heavy videos; `None` without a cache folder.
@@ -140,6 +142,7 @@ impl Editor {
             cursor: Time::ZERO,
             time_selection: None,
             clock: Box::new(PlaybackClock::default()),
+            fit_timeline: false,
             library: Arc::new(MediaLibrary::new()),
             proxies: None,
             use_proxies: false,
@@ -438,10 +441,10 @@ impl Editor {
         }
     }
 
-    /// `Delete`.
+    /// `Delete`: the selected events, or else what the time selection holds.
     pub fn delete_selection(&mut self) {
         if self.selection.is_empty() {
-            self.status = "Aucun événement sélectionné".to_owned();
+            self.remove_time_selection(self.project.auto_ripple);
             return;
         }
         self.apply(Edit::DeleteEvents { ids: self.selection.clone() });
@@ -515,6 +518,8 @@ impl Editor {
     fn select_time(&mut self, start: Time, end: Time) {
         if start < end {
             self.time_selection = Some((start, end));
+            // What `Delete` acts on is the last thing chosen.
+            self.selection.clear();
             self.status = "Sélection temporelle".to_owned();
         } else {
             self.status = "Sélection temporelle : rien à sélectionner de ce côté du curseur".to_owned();

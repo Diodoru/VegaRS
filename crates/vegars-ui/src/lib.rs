@@ -18,6 +18,7 @@ pub mod dock;
 pub mod editor;
 pub mod icons;
 pub mod import;
+pub mod keyboard_edits;
 pub mod logs;
 pub mod panels;
 pub mod placeholder;
