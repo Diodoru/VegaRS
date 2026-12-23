@@ -74,13 +74,24 @@ impl Autosave {
     }
 
     /// The current project needs no backup any more: it was saved, or left
-    /// properly. Delete the one of this session.
+    /// properly. Delete the one of this session, once written if it is being:
+    /// a file deleted before that would come back.
     pub fn discard(&mut self) {
-        self.wait();
         (self.backed_up, self.problem) = (None, None);
-        if let Some(file) = self.file.take() {
+        let file = self.file.take();
+        let delete = move || {
             // Already gone, or on a drive that is: nothing more to do.
-            let _ = std::fs::remove_file(file);
+            let _ = file.map(std::fs::remove_file);
+        };
+        match self.writer.take().filter(|writer| !writer.is_finished()) {
+            Some(writer) => {
+                self.writer = Some(thread::spawn(move || {
+                    let _ = writer.join();
+                    delete();
+                    Ok(())
+                }));
+            }
+            None => delete(),
         }
     }
 
@@ -96,9 +107,8 @@ impl Autosave {
         self.problem.as_deref()
     }
 
-    /// Wait for the backup being written, a matter of milliseconds: a file
-    /// deleted before that would come back.
-    fn wait(&mut self) {
+    /// Wait for the disk to be done, before quitting for instance.
+    pub fn wait(&mut self) {
         let Some(writer) = self.writer.take() else { return };
         let written = writer.join().unwrap_or_else(|_| Err(io::Error::other("arrêt inattendu")));
         self.problem = written.err().map(|error| error.to_string());
@@ -117,9 +127,11 @@ impl Autosave {
     /// changed since the last backup. The file is written on another thread;
     /// its path is returned.
     pub fn tick(&mut self, editor: &Editor, fallback_dir: Option<&Path>, now: Instant) -> Option<PathBuf> {
-        if !self.is_writing() {
-            self.wait();
+        if self.is_writing() {
+            // A slow disk must not hold the interface: later.
+            return None;
         }
+        self.wait();
         if now.saturating_duration_since(self.last_check) < self.interval {
             return None;
         }
@@ -127,10 +139,6 @@ impl Autosave {
         if !editor.is_dirty() {
             // Undone back to the saved state: there is nothing to protect.
             self.discard();
-            return None;
-        }
-        if self.is_writing() {
-            // A slow disk must not hold the interface: next time.
             return None;
         }
         if self.backed_up.as_ref().is_some_and(|backed_up| same_content(backed_up, &editor.project)) {
@@ -203,6 +211,7 @@ mod tests {
         editor.generate_test_clips();
         let unsaved = autosave.tick(&editor, Some(&dir), start).unwrap();
         autosave.discard();
+        autosave.wait();
         assert!(!unsaved.exists(), "the backup being written must not come back");
 
         // Never saved, then saved.
@@ -211,6 +220,7 @@ mod tests {
         write_atomically(&backup_of(&film), "left by an earlier session").unwrap();
         assert!(editor.save_project(film.clone()));
         autosave.saved(&film);
+        autosave.wait();
         assert!(!unsaved.exists() && !backup_of(&film).exists());
         assert!(film.exists());
 
@@ -218,6 +228,7 @@ mod tests {
         editor.add_track(vegars_core::TrackKind::Audio);
         let backup = autosave.tick(&editor, Some(&dir), start).unwrap();
         wait_for(&backup);
+        autosave.wait();
         editor.undo();
         assert_eq!(autosave.tick(&editor, Some(&dir), start), None);
         assert!(!backup.exists());
@@ -238,6 +249,7 @@ mod tests {
         assert!(file.exists());
         assert_eq!(autosave.tick(&editor, Some(&dir), start), Some(file.clone()));
         autosave.discard();
+        autosave.wait();
         assert!(!file.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -314,6 +326,34 @@ mod tests {
         autosave.wait();
         assert_eq!(autosave.problem(), None);
         assert_eq!(persist::load(&path).unwrap(), editor.project);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_holds_nothing_back() {
+        let dir = temp_dir("slow");
+        let start = Instant::now();
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let mut autosave = Autosave::new(Duration::ZERO, start);
+        let file = free_backup_path("Sans titre", &dir);
+        let (answer, disk) = std::sync::mpsc::channel::<()>();
+        let target = file.clone();
+        autosave.file = Some(file.clone());
+        autosave.writer = Some(thread::spawn(move || {
+            let _ = disk.recv();
+            write_atomically(&target, "late")
+        }));
+
+        // None of these waits, or the test would never end.
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), None);
+        autosave.discard();
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), None);
+        answer.send(()).unwrap();
+        autosave.wait();
+        assert!(!file.exists());
+        assert!(autosave.tick(&editor, Some(&dir), start).is_some());
+        autosave.wait();
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

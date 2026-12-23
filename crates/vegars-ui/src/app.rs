@@ -764,6 +764,7 @@ impl VegarsApp {
         if self.allow_close || !self.editor.is_dirty() {
             self.autosave.discard();
         }
+        self.autosave.wait();
     }
 }
 

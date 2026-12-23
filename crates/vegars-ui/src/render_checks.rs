@@ -5,7 +5,7 @@ use std::path::Path;
 use vegars_core::{Project, Time, TrackKind};
 use vegars_render::Cube;
 
-use crate::editor::Editor;
+use crate::editor::{active_tracks, Editor};
 
 /// Files named in a message.
 const NAMES_SHOWN: usize = 3;
@@ -13,7 +13,8 @@ const NAMES_SHOWN: usize = 3;
 /// Files `project` needs from `range.0` to `range.1` that cannot be read, in words.
 pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) -> Vec<String> {
     let (mut media, mut luts): (Vec<&Path>, Vec<&Path>) = (Vec::new(), Vec::new());
-    for track in project.tracks.iter().filter(|track| !track.mute) {
+    let tracks = [TrackKind::Video, TrackKind::Audio].into_iter().flat_map(|kind| active_tracks(project, kind));
+    for track in tracks {
         for event in track.events.iter().filter(|event| event.start < range.1 && range.0 < event.end()) {
             media.extend(event.media.and_then(|id| project.media(id)).map(|media| media.path.as_path()));
             if track.kind == TrackKind::Video {
