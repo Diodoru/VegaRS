@@ -32,6 +32,10 @@ const fn alt(key: Key) -> Shortcut {
     Shortcut { alt: true, ..plain(key) }
 }
 
+const fn alt_shift(key: Key) -> Shortcut {
+    Shortcut { alt: true, shift: true, ..plain(key) }
+}
+
 impl Shortcut {
     /// The combination of a key event.
     pub fn new(modifiers: Modifiers, key: Key) -> Self {
@@ -135,6 +139,12 @@ pub const COMMANDS: &[Command] = &[
     command("duplicate", "Dupliquer", Action::Duplicate, &[ctrl(Key::D)]),
     command("select_all", "Tout sélectionner", Action::SelectAll, &[ctrl(Key::A)]),
     command("delete", "Supprimer", Action::Delete, &[plain(Key::Delete)]),
+    command("delete_close", "Supprimer et refermer", Action::DeleteAndClose, &[ctrl(Key::Delete)]),
+    command("select_to_end", "Sélectionner jusqu'à la fin", Action::SelectToEnd, &[ctrl_shift(Key::A)]),
+    command("nudge_left", "Décaler d'une image à gauche", Action::Nudge(-1), &[alt(Key::ArrowLeft)]),
+    command("nudge_right", "Décaler d'une image à droite", Action::Nudge(1), &[alt(Key::ArrowRight)]),
+    command("nudge_left_10", "Décaler de dix images à gauche", Action::Nudge(-10), &[alt_shift(Key::ArrowLeft)]),
+    command("nudge_right_10", "Décaler de dix images à droite", Action::Nudge(10), &[alt_shift(Key::ArrowRight)]),
     command("split", "Découper au curseur", Action::Split, &[plain(Key::S)]),
     command("trim_start", "Rogner le début au curseur", Action::TrimStart, &[alt(Key::OpenBracket)]),
     command("trim_end", "Rogner la fin au curseur", Action::TrimEnd, &[alt(Key::CloseBracket)]),
@@ -153,6 +163,9 @@ pub const COMMANDS: &[Command] = &[
     command("next_frame", "Image suivante", Action::StepFrames(1), &[plain(Key::ArrowRight)]),
     command("go_to_start", "Aller au début", Action::GoToStart, &[plain(Key::Home)]),
     command("go_to_end", "Aller à la fin", Action::GoToEnd, &[plain(Key::End)]),
+    command("previous_cut", "Coupe précédente", Action::PreviousCut, &[ctrl(Key::ArrowLeft)]),
+    command("next_cut", "Coupe suivante", Action::NextCut, &[ctrl(Key::ArrowRight)]),
+    command("zoom_fit", "Tout afficher dans la timeline", Action::ZoomToFit, &[plain(Key::F)]),
     command("zoom_in", "Zoom avant", Action::Zoom(1.25), &[plain(Key::ArrowUp)]),
     command("zoom_out", "Zoom arrière", Action::Zoom(0.8), &[plain(Key::ArrowDown)]),
     command("loop", "Lecture en boucle", Action::ToggleLoop, &[plain(Key::Q)]),
