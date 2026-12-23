@@ -12,6 +12,7 @@ use crate::event::{Event, EventContent};
 use crate::ids::{EventId, GroupId, MediaId, TrackId};
 use crate::lut::Lut;
 use crate::media::MediaSource;
+use crate::ops::edit::follow_in_groups;
 use crate::ops::ripple;
 use crate::project::Project;
 use crate::time::Time;
@@ -200,9 +201,11 @@ fn target_tracks(project: &mut Project, clipboard: &Clipboard, onto: Option<Trac
 /// (the events come from another project).
 fn adopt_media(project: &mut Project, copied: &Arc<MediaSource>) -> MediaId {
     // The path may have changed since the copy; ids alone could be those of
-    // another file in another project.
-    let same = |media: &&Arc<MediaSource>| media.id == copied.id && media.name == copied.name;
-    let known = project.media.iter().find(same).or(project.media.iter().find(|media| media.path == copied.path));
+    // another file in another project, cameras giving the same names again.
+    let same = |media: &&Arc<MediaSource>| {
+        media.id == copied.id && media.name == copied.name && media.duration == copied.duration
+    };
+    let known = project.media.iter().find(|media| media.path == copied.path).or(project.media.iter().find(same));
     if let Some(known) = known {
         return known.id;
     }
@@ -270,6 +273,15 @@ pub fn paste_attributes(
             *project.event_mut(*id)? = updated;
             changed = true;
         }
+    }
+    if attributes.speed {
+        // The sounds of a clip whose picture gets another speed, or the reverse.
+        let footage: Vec<EventId> = ids
+            .iter()
+            .copied()
+            .filter(|id| project.event(*id).is_some_and(|event| !event.content.is_generated()))
+            .collect();
+        follow_in_groups(project, &footage, |event, model| event.rate = model.rate);
     }
     if !changed {
         return Err(EditError::NothingToDo("no attribute to paste on these events"));
@@ -578,5 +590,44 @@ mod tests {
             paste_attributes(&mut project, &[EventId(999)], &clipboard, all),
             Err(EditError::EventNotFound(EventId(999)))
         );
+    }
+
+    #[test]
+    fn a_pasted_speed_goes_to_the_whole_clip() {
+        let (mut project, v1, _, a1) = three_tracks();
+        let model = add(&mut project, v1, 0.0, 5.0);
+        project.event_mut(model).unwrap().rate = 2.0;
+        let clip = [v1, a1].map(|track| add(&mut project, track, 10.0, 5.0));
+        group_events(&mut project, &clip).unwrap();
+        let clipboard = Clipboard::copy(&project, &[model]).unwrap();
+        paste_attributes(&mut project, &clip[..1], &clipboard, AttributeSet::default()).unwrap();
+        assert_eq!(clip.map(|id| project.event(id).unwrap().rate), [2.0, 2.0]);
+    }
+
+    #[test]
+    fn a_file_of_the_same_name_elsewhere_is_another_file() {
+        let clip = |folder: &str| {
+            let (mut project, track) = project_with_track();
+            let media = project.add_media(
+                format!("D:/{folder}/MVI_0001.mp4"),
+                secs(if folder == "a" { 10.0 } else { 99.0 }),
+                None,
+                None,
+            );
+            let id = add(&mut project, track, 0.0, 5.0);
+            project.event_mut(id).unwrap().media = Some(media);
+            (project, id)
+        };
+        let ((from, id), (mut to, _)) = (clip("a"), clip("b"));
+        let clipboard = Clipboard::copy(&from, &[id]).unwrap();
+        let pasted = paste_events(&mut to, &clipboard, secs(20.0), None).unwrap()[0];
+        let path =
+            |project: &Project, id| project.media(project.event(id).unwrap().media.unwrap()).unwrap().path.clone();
+        assert_eq!(path(&to, pasted), path(&from, id));
+        // In its own project, even renamed on the way, it is the same entry.
+        let mut same = from.clone();
+        std::sync::Arc::make_mut(&mut same.media[0]).path = "E:/a/MVI_0001.mp4".into();
+        let pasted = paste_events(&mut same, &clipboard, secs(20.0), None).unwrap()[0];
+        assert_eq!((same.media.len(), path(&same, pasted)), (1, "E:/a/MVI_0001.mp4".into()));
     }
 }
