@@ -19,7 +19,7 @@ use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
 use crate::master::MasterBus;
 use crate::media::MediaSource;
-use crate::ops;
+use crate::ops::{self, Edge};
 use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
 use crate::track::TrackKind;
@@ -463,16 +463,14 @@ impl Edit {
             Edit::MoveEvents { ids, delta, track_delta } => {
                 ops::move_events(project, ids, *delta, *track_delta)?;
             }
-            Edit::TrimStart { id, new_start } => ops::trim_event_start(project, *id, *new_start)?,
-            Edit::TrimEnd { id, new_end } => ops::trim_event_end(project, *id, *new_end)?,
+            Edit::TrimStart { id, new_start } => ops::trim_group_start(project, *id, *new_start)?,
+            Edit::TrimEnd { id, new_end } => ops::trim_group_end(project, *id, *new_end)?,
             Edit::TrimStartTo { ids, at } => ops::trim_start_to(project, ids, *at)?,
             Edit::TrimEndTo { ids, at } => ops::trim_end_to(project, ids, *at)?,
-            Edit::Stretch { id, new_end } => ops::stretch_event_end(project, *id, *new_end)?,
-            Edit::StretchStart { id, new_start } => {
-                ops::stretch_event_start(project, *id, *new_start)?;
-            }
-            Edit::SetFadeIn { id, length } => ops::set_fade_in(project, *id, *length)?,
-            Edit::SetFadeOut { id, length } => ops::set_fade_out(project, *id, *length)?,
+            Edit::Stretch { id, new_end } => ops::stretch_group(project, *id, Edge::End, *new_end)?,
+            Edit::StretchStart { id, new_start } => ops::stretch_group(project, *id, Edge::Start, *new_start)?,
+            Edit::SetFadeIn { id, length } => ops::set_group_fade(project, *id, Edge::Start, *length)?,
+            Edit::SetFadeOut { id, length } => ops::set_group_fade(project, *id, Edge::End, *length)?,
             Edit::SetFadeCurves { ids, curve } => ops::set_fade_curves(project, ids, *curve)?,
             Edit::SetTransition { ids, transition } => ops::transition::set_transition(project, ids, *transition)?,
             Edit::SetTrackBlend { track, blend } => ops::transition::set_track_blend(project, *track, *blend)?,
@@ -525,6 +523,7 @@ fn swap_states(project: &mut Project, other: &mut Project) {
     std::mem::swap(project, other);
     std::mem::swap(&mut project.auto_ripple, &mut other.auto_ripple);
     std::mem::swap(&mut project.ripple_scope, &mut other.ripple_scope);
+    std::mem::swap(&mut project.ignore_groups, &mut other.ignore_groups);
     std::mem::swap(&mut project.name, &mut other.name);
 }
 

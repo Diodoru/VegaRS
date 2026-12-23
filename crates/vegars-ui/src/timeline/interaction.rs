@@ -357,7 +357,9 @@ impl Interaction {
                 hit.place_at(moved.0, moved.1)
             }
             Drag::Edge { id, left } => {
-                let targets = editor.snap_targets(&HashSet::from([id]), true);
+                // The events that follow the edge must not hold it back.
+                let moving = editor.project.expand_groups(&[id]).into_iter().collect();
+                let targets = editor.snap_targets(&moving, true);
                 let (time, snapped) = editor.snap_time(pointer_time, &targets);
                 self.snap_line = snapped;
                 match (left, modifiers.command) {
@@ -692,6 +694,33 @@ mod tests {
         interaction.finish(&mut editor);
         assert_eq!(span(&editor.project, id), (11.0, 13.0));
         assert_eq!(editor.project.event(id).unwrap().source_offset, secs(2.0));
+    }
+
+    #[test]
+    fn an_edge_takes_the_group_along_unless_groups_are_ignored() {
+        let (mut editor, layout) = fixture();
+        let ids = [0, 2].map(|track| add(&mut editor, track, 10.0, 10.0));
+        editor.set_selection(ids.to_vec());
+        editor.group_selection();
+        let drag = |editor: &mut Editor, from: f64, to: f64| {
+            let mut interaction = Interaction::default();
+            begin(&mut interaction, editor, &layout, (from, 0, 40.0), NONE);
+            update(&mut interaction, editor, &layout, (to, 0, 40.0), NONE);
+            interaction.finish(editor);
+            ids.map(|id| span(&editor.project, id))
+        };
+        // Snapping is on: the sound must not hold the picture back.
+        assert_eq!(drag(&mut editor, 19.8, 19.2), [(10.0, 19.2); 2]);
+        editor.undo();
+        assert_eq!(ids.map(|id| span(&editor.project, id)), [(10.0, 20.0); 2]);
+        editor.toggle_ignore_groups();
+        assert_eq!(drag(&mut editor, 19.8, 16.0), [(10.0, 16.0), (10.0, 20.0)]);
+        // Undo leaves the switch alone.
+        editor.undo();
+        assert!(editor.project.ignore_groups);
+        // Now the sound is a mark to stick to.
+        assert_eq!(drag(&mut editor, 10.2, 14.0), [(14.0, 20.0), (10.0, 20.0)]);
+        assert_eq!(drag(&mut editor, 14.2, 10.3), [(10.0, 20.0); 2]);
     }
 
     #[test]

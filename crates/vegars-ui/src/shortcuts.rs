@@ -36,6 +36,8 @@ pub enum Action {
     PasteAttributes,
     Duplicate,
     ToggleAutoRipple,
+    /// `Ctrl+Shift+U`: edit the events of a group one by one.
+    ToggleIgnoreGroups,
     ToggleSnapping,
     ToggleEnvelopes,
     ToggleLoop,
@@ -133,6 +135,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::PasteAttributes => editor.ask_attributes(),
         Action::Duplicate => editor.duplicate_selection(),
         Action::ToggleAutoRipple => editor.toggle_auto_ripple(),
+        Action::ToggleIgnoreGroups => editor.toggle_ignore_groups(),
         Action::ToggleSnapping => editor.toggle_snapping(),
         Action::ToggleEnvelopes => editor.toggle_envelopes(),
         Action::ToggleLoop => editor.toggle_loop(),
