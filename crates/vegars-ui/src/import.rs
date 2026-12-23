@@ -81,12 +81,15 @@ fn of_kind(project: &Project, track: Option<TrackId>, kind: TrackKind) -> Option
 }
 
 /// The track of `kind` to place an event on: `preferred` if it has the right
-/// kind, else the first one of that kind, else a new one.
+/// kind, else the main one of that kind, else a new one. The main video track is
+/// the lowest: titles and overlays go above it.
 fn target_track(project: &mut Project, kind: TrackKind, preferred: Option<TrackId>) -> TrackId {
     if let Some(id) = of_kind(project, preferred, kind) {
         return id;
     }
-    if let Some(track) = project.tracks.iter().find(|track| track.kind == kind) {
+    let mut tracks = project.tracks.iter().filter(|track| track.kind == kind);
+    let main = if kind == TrackKind::Video { tracks.next_back() } else { tracks.next() };
+    if let Some(track) = main {
         return track.id;
     }
     let name = match kind {
@@ -361,5 +364,15 @@ mod tests {
         let still = MediaInfo { duration: Time::ZERO, ..info(true, false) };
         let created = place_media(&mut project, Path::new("photo.png"), &still, at(0)).unwrap();
         assert_eq!(project.event(created[0]).unwrap().length, STILL_LENGTH);
+    }
+
+    #[test]
+    fn footage_goes_under_the_tracks_added_for_titles() {
+        let mut project = Project::new("test");
+        let main = project.add_track(TrackKind::Video, "Vidéo 1");
+        project.add_track_in_front(TrackKind::Video, "Titres");
+        let anywhere = Placement { at: Time::ZERO, track_index: None };
+        place_media(&mut project, Path::new("clip.mp4"), &info(true, false), anywhere).unwrap();
+        assert_eq!(project.track(main).unwrap().events.len(), 1);
     }
 }

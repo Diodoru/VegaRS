@@ -409,7 +409,7 @@ impl Edit {
     pub fn apply(&self, project: &mut Project) -> EditResult<()> {
         match self {
             Edit::AddTrack { kind, name } => {
-                project.add_track(*kind, name.clone());
+                project.add_track_in_front(*kind, name.clone());
             }
             Edit::RemoveTrack { track } => {
                 project.remove_track(*track)?;

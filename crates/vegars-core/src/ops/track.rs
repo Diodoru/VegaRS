@@ -25,6 +25,19 @@ pub fn duplicate_track(project: &mut Project, id: TrackId) -> EditResult<TrackId
     Ok(new_id)
 }
 
+/// Put a track at position `to` of the list. Video tracks are laid over those
+/// below them.
+pub fn move_track(project: &mut Project, id: TrackId, to: usize) -> EditResult<()> {
+    let from = project.track_index(id).ok_or(EditError::TrackNotFound(id))?;
+    let to = to.min(project.tracks.len() - 1);
+    if from == to {
+        return Err(EditError::NothingToDo("the track is already there"));
+    }
+    let track = project.tracks.remove(from);
+    project.tracks.insert(to, track);
+    Ok(())
+}
+
 pub fn rename_track(project: &mut Project, id: TrackId, name: &str) -> EditResult<()> {
     let name = name.trim();
     if name.is_empty() {
@@ -132,5 +145,21 @@ mod tests {
         // The track listened to may have been deleted since.
         project.remove_track(voice).unwrap();
         assert!(set_track_audio_fx(&mut project, music, set).is_ok());
+    }
+
+    #[test]
+    fn tracks_can_be_put_anywhere() {
+        let mut project = Project::new("test");
+        let ids = ["A", "B", "C"].map(|name| project.add_track(TrackKind::Video, name));
+        let order = |project: &Project| project.tracks.iter().map(|track| track.name.clone()).collect::<String>();
+        move_track(&mut project, ids[2], 0).unwrap();
+        assert_eq!(order(&project), "CAB");
+        // Beyond the end: last.
+        move_track(&mut project, ids[2], 9).unwrap();
+        assert_eq!(order(&project), "ABC");
+        assert!(move_track(&mut project, ids[1], 1).is_err());
+        project.add_track_in_front(TrackKind::Audio, "S");
+        project.add_track_in_front(TrackKind::Video, "V");
+        assert_eq!(order(&project), "VABCS");
     }
 }
