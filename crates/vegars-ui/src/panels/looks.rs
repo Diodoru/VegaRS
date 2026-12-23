@@ -180,7 +180,7 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                         let mut changed = wheel(ui, editor, value, reach);
                         let (mut level, point) = to_wheel(value);
                         ui.spacing_mut().slider_width = 60.0;
-                        let control = edit_slider(&mut level, range.0..=range.1).max_decimals(2).logarithmic(index > 0);
+                        let control = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index > 0);
                         match moved(ui, editor, control) {
                             Moved::To => changed = Some(from_wheel(level, point)),
                             Moved::Reset => changed = Some(from_wheel(neutral, point)),
@@ -323,7 +323,7 @@ pub fn chroma_key(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 let mut row = |ui: &mut Ui, name: &str, value: &mut f32, range: (f32, f32), neutral: f32| {
                     ui.label(name);
                     let mut shown = *value;
-                    let control = edit_slider(&mut shown, range.0..=range.1).max_decimals(3);
+                    let control = edit_slider(&mut shown, range.0..=range.1, 3);
                     match moved(ui, editor, control) {
                         Moved::To => *value = shown,
                         Moved::Reset => *value = neutral,
@@ -376,8 +376,8 @@ pub fn mask(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 ui.label(name);
                 let factor = if unit == "°" { 1.0 } else { 100.0 };
                 let mut shown = *value * factor;
-                let control = edit_slider(&mut shown, range.0 * factor..=range.1 * factor);
-                match moved(ui, editor, control.suffix(unit).max_decimals(1)) {
+                let control = edit_slider(&mut shown, range.0 * factor..=range.1 * factor, 1);
+                match moved(ui, editor, control.suffix(unit)) {
                     Moved::To => *value = shown / factor,
                     Moved::Reset => *value = neutral,
                     Moved::No => {}

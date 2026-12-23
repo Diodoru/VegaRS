@@ -31,21 +31,22 @@ impl Row<'_> {
         &mut self,
         name: &str,
         value: &mut f32,
+        decimals: i32,
         slider: impl FnOnce(egui::Slider<'_>) -> egui::Slider<'_>,
         range: std::ops::RangeInclusive<f32>,
     ) {
         self.ui.label(name);
-        let response = self.ui.add(slider(edit_slider(value, range)));
+        let response = self.ui.add(slider(edit_slider(value, range, decimals)));
         self.ended |= response.drag_stopped() || response.lost_focus();
         self.ui.end_row();
     }
 
     fn decibels(&mut self, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
-        self.slider(name, value, |slider| slider.suffix(" dB").fixed_decimals(1), range);
+        self.slider(name, value, 1, |slider| slider.suffix(" dB").fixed_decimals(1), range);
     }
 
     fn time(&mut self, name: &str, value: &mut f32, range: std::ops::RangeInclusive<f32>) {
-        self.slider(name, value, |slider| slider.suffix(" ms").logarithmic(true).fixed_decimals(0), range);
+        self.slider(name, value, 0, |slider| slider.suffix(" ms").logarithmic(true).fixed_decimals(0), range);
     }
 }
 
@@ -85,8 +86,8 @@ fn contents(ui: &mut Ui, fx: &mut AudioFx, others: &[(TrackId, String)]) -> bool
                 row.ui.label(name);
                 row.ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 90.0;
-                    let gain = ui.add(edit_slider(gain_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1));
-                    let place = edit_slider(frequency, frequencies).logarithmic(true);
+                    let gain = ui.add(edit_slider(gain_db, -18.0..=18.0, 1).suffix(" dB").fixed_decimals(1));
+                    let place = edit_slider(frequency, frequencies, 0).logarithmic(true);
                     let place = ui.add(place.suffix(" Hz").fixed_decimals(0));
                     row.ended |= [gain, place].iter().any(|response| response.drag_stopped() || response.lost_focus());
                 });
@@ -101,7 +102,7 @@ fn contents(ui: &mut Ui, fx: &mut AudioFx, others: &[(TrackId, String)]) -> bool
         &mut compressor.enabled,
         |row| {
             row.decibels("Seuil", &mut compressor.threshold_db, -60.0..=0.0);
-            row.slider("Taux", &mut compressor.ratio, |slider| slider.suffix(" : 1").fixed_decimals(1), 1.0..=20.0);
+            row.slider("Taux", &mut compressor.ratio, 1, |slider| slider.suffix(" : 1").fixed_decimals(1), 1.0..=20.0);
             row.time("Attaque", &mut compressor.attack_ms, 0.1..=200.0);
             row.time("Relâchement", &mut compressor.release_ms, 10.0..=2000.0);
             row.decibels("Gain de sortie", &mut compressor.makeup_db, 0.0..=24.0);
