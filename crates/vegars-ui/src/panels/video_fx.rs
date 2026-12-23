@@ -366,10 +366,13 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
 /// Apply what was asked for in a row of keyframes. Drawing a curve is a single
 /// gesture.
 fn apply_key_edit(ui: &Ui, editor: &mut Editor, edit: Option<Edit>, gesture: u64) {
+    let edited = edit.is_some();
     if let Some(edit) = edit {
         editor.apply_live(edit, gesture);
     }
-    if !ui.input(|input| input.pointer.any_down()) {
+    // Only its own gesture: another one may be going on, without the mouse.
+    let (down, released) = ui.input(|input| (input.pointer.any_down(), input.pointer.any_released()));
+    if released || edited && !down {
         editor.end_live();
     }
 }

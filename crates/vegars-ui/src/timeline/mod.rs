@@ -5,6 +5,7 @@ pub mod audio_fx;
 pub mod curves;
 pub mod envelope;
 pub mod events;
+pub mod follow;
 pub mod headers;
 pub mod hit;
 pub mod interaction;
@@ -41,6 +42,7 @@ const ZOOM_SPEED: f32 = 0.004;
 pub struct TimelinePanel {
     interaction: Interaction,
     headers: HeaderState,
+    follow: follow::Follow,
     /// What the open context menu is about.
     context: Option<ContextTarget>,
     /// The marker or region being renamed.
@@ -59,9 +61,12 @@ impl TimelinePanel {
         ui.allocate_rect(rect, Sense::hover());
         let layout = Layout::for_project(rect, &editor.project);
 
-        if editor.is_playing() && !self.interaction.is_dragging() {
-            editor.view.follow(editor.playhead(now), layout.tracks.width());
+        let width = layout.tracks.width();
+        if std::mem::take(&mut editor.fit_timeline) {
+            editor.view.fit(editor.project.duration(), width);
         }
+        let playhead = editor.is_playing().then(|| editor.playhead(now));
+        self.follow.update(&mut editor.view, width, editor.cursor, playhead, self.interaction.is_dragging());
         let overflow = (layout.content_height() - layout.tracks.height()).max(0.0);
         editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, overflow);
 

@@ -21,7 +21,7 @@ pub mod transition;
 pub mod velocity;
 
 pub use clipboard::{paste_attributes, paste_events, AttributeSet, Clipboard};
-pub use cut::cut_ranges;
+pub use cut::{cut_ranges, remove_range};
 pub use edit::{
     move_events, reset_rate, reverse_events, set_fade_curves, set_fade_in, set_fade_out, set_preserve_pitch,
     slip_events, stretch_event_end, stretch_event_start, trim_end_to, trim_event_end, trim_event_start, trim_start_to,
