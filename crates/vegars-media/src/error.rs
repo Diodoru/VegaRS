@@ -12,6 +12,13 @@ pub enum MediaError {
         #[source]
         source: ffmpeg_next::Error,
     },
+    /// The drive stopped answering: what was read is only a part of the file.
+    #[error("cannot read {path} to its end: {source}")]
+    Cut {
+        path: PathBuf,
+        #[source]
+        source: ffmpeg_next::Error,
+    },
     #[error("{0} contains no video or audio stream")]
     NoStreams(PathBuf),
     #[error("{0} contains no audio stream")]

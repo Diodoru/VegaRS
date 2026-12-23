@@ -22,6 +22,7 @@ use std::thread;
 
 use vegars_core::Time;
 
+use crate::error::MediaError;
 use crate::video::{VideoFrame, VideoReader};
 
 /// Frames kept ready past the playhead in the direction of playback.
@@ -380,7 +381,15 @@ fn decode_loop(
             };
             let reached = match reader.read_to(index, &mut store_frame) {
                 Ok(Some(frame)) => frame.index,
-                _ => break,
+                Ok(None) => break,
+                Err(error) => {
+                    tracing::warn!(%error, "video not read");
+                    // The drive may be back: the next request will tell.
+                    if let Ok(again) = VideoReader::open_accelerated(path) {
+                        reader = again;
+                    }
+                    break;
+                }
             };
             if stream.hardware != reader.hardware() {
                 // Decoding turned out to be done in software after all.
@@ -430,6 +439,8 @@ pub struct FramePool {
     readers: Vec<OpenReader>,
     /// Files that cannot be read.
     failed: HashSet<PathBuf>,
+    /// The first file that could not be read, or no longer.
+    cut: Option<MediaError>,
     picture: u64,
 }
 
@@ -442,7 +453,7 @@ impl Default for FramePool {
 impl FramePool {
     /// A pool keeping at most `budget` bytes of decoded frames.
     pub fn with_budget(budget: usize) -> Self {
-        Self { store: Store::new(budget), readers: Vec::new(), failed: HashSet::new(), picture: 0 }
+        Self { store: Store::new(budget), readers: Vec::new(), failed: HashSet::new(), cut: None, picture: 0 }
     }
 
     /// See [`FrameCache::next_picture`].
@@ -462,10 +473,23 @@ impl FramePool {
         let frame = cached.or_else(|| {
             let (store, path) = (&mut self.store, &open.path);
             let mut keep = |frame: &Arc<VideoFrame>| store.insert((Arc::clone(path), frame.index), Arc::clone(frame));
-            open.reader.read_to(target, &mut keep).ok().flatten()
+            open.reader.read_to(target, &mut keep).unwrap_or_else(|error| {
+                self.cut.get_or_insert(error);
+                None
+            })
         });
         self.readers.push(open);
         frame
+    }
+
+    /// Do without the pictures of `path`: it is known to be missing.
+    pub fn do_without(&mut self, path: &Path) {
+        self.failed.insert(path.to_owned());
+    }
+
+    /// Why pictures are missing, when a file stopped being readable or is gone.
+    pub fn take_failure(&mut self) -> Option<MediaError> {
+        self.cut.take()
     }
 
     /// Index of the reader of `path` to use for `source`, opened if needed.
@@ -486,9 +510,15 @@ impl FramePool {
         if self.failed.contains(path) {
             return None;
         }
-        let Ok(reader) = VideoReader::open_accelerated(path) else {
-            self.failed.insert(path.to_owned());
-            return None;
+        let reader = match VideoReader::open_accelerated(path) {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.failed.insert(path.to_owned());
+                if !path.is_file() {
+                    self.cut.get_or_insert(error);
+                }
+                return None;
+            }
         };
         if self.readers.len() >= OPEN_READERS {
             self.readers.remove(0);

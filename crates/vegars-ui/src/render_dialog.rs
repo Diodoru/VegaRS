@@ -372,6 +372,8 @@ impl RenderDialog {
             Some("Ce fichier est un média du projet : le rendu l'effacerait")
         } else if editor.library.is_busy() {
             Some("Analyse audio des médias en cours, patientez")
+        } else if editor.project.media.iter().any(|media| editor.library.is_incomplete(&media.path)) {
+            Some("Un son n'a pas pu être lu jusqu'au bout : rouvrez le projet pour réessayer")
         } else {
             None
         }
