@@ -225,6 +225,10 @@ fn render_to_file(
             let time = start + Time::from_frames(drawn as i64, settings.frame_rate);
             compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
             readback.push(&mut compositor);
+            if let Some(failure) = frames.pool.take_failure() {
+                // Hours of black pictures would be worse than no file.
+                return Err(failure.to_string());
+            }
             drawn += 1;
         }
         readback

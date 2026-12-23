@@ -92,6 +92,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Shared {
     assets: Mutex<HashMap<PathBuf, Arc<MediaAsset>>>,
     in_flight: Mutex<HashSet<PathBuf>>,
+    /// Files whose sound could not be read to the end.
+    incomplete: Mutex<HashSet<PathBuf>>,
     waker: Mutex<Option<Waker>>,
     sender: Sender<LibraryEvent>,
     /// Where decoded audio is kept; `None` to keep it in memory.
@@ -143,6 +145,7 @@ impl MediaLibrary {
         let shared = Shared {
             assets: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
+            incomplete: Mutex::new(HashSet::new()),
             waker: Mutex::new(None),
             sender,
             cache,
@@ -173,10 +176,12 @@ impl MediaLibrary {
 
     /// Start importing `path`. A [`LibraryEvent::Probed`] or
     /// [`LibraryEvent::Failed`] always follows, even for a file that is
-    /// already known (in which case nothing is decoded again).
+    /// already known (in which case nothing is decoded again, unless it could
+    /// not be read to the end).
     pub fn import(&self, path: impl Into<PathBuf>) {
         let path = path.into();
-        if let Some(asset) = self.get(&path) {
+        let known = self.get(&path).filter(|_| !lock(&self.shared.incomplete).contains(&path));
+        if let Some(asset) = known {
             self.shared.send(LibraryEvent::Probed(asset));
             return;
         }
@@ -250,6 +255,7 @@ fn import_file(shared: &Shared, path: &Path) {
     let decoded: Vec<&AudioAsset> = missing.iter().map(|index| &asset.audio[*index]).collect();
     let streams: Vec<usize> = decoded.iter().map(|audio| audio.stream).collect();
     let mut writers: Vec<PcmWriter> = decoded.iter().map(|audio| PcmWriter::new(&audio.pcm)).collect();
+    lock(&shared.incomplete).remove(path);
     let result = decode_audio_streams(path, &streams, |position, samples| {
         let audio = decoded[position];
         let before = audio.pcm.frames();
@@ -274,7 +280,10 @@ fn import_file(shared: &Shared, path: &Path) {
     }
     match result {
         Ok(()) => shared.send(LibraryEvent::AudioReady(path.to_owned())),
-        Err(error) => shared.send(LibraryEvent::Failed { path: path.to_owned(), error: error.to_string() }),
+        Err(error) => {
+            lock(&shared.incomplete).insert(path.to_owned());
+            shared.send(LibraryEvent::Failed { path: path.to_owned(), error: error.to_string() });
+        }
     }
 }
 
@@ -379,6 +388,46 @@ mod tests {
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
 
         std::fs::remove_file(&moved).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Windows refuses to read a locked file, as it does one on a lost drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_sound_read_in_part_is_not_kept_and_is_read_again() {
+        let (path, folder) = (testutil::temp_path("cut.wav"), testutil::temp_path("cut"));
+        testutil::write_wav(&path, PCM_RATE, 2, &testutil::sine(PCM_RATE, 2, 20.0, 440.0));
+        let library = MediaLibrary::with_cache(MediaCache::new(&folder, u64::MAX));
+        // Locked from the decoding thread, as soon as it has read something.
+        let lock = Arc::new(Mutex::new(None));
+        let (held, locked) = (Arc::clone(&lock), path.clone());
+        let probed = AtomicUsize::new(0);
+        library.set_waker(move || {
+            if probed.fetch_add(1, Ordering::Relaxed) == 1 {
+                let file = std::fs::File::open(&locked).unwrap();
+                file.lock().unwrap();
+                *held.lock().unwrap() = Some(file);
+            }
+        });
+        library.import(&path);
+        let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::Failed { .. })));
+        let frames = asset.audio[0].pcm.frames();
+        assert!(frames > 0 && frames < 20 * u64::from(PCM_RATE), "{frames} frames");
+        assert!(std::fs::read_dir(&folder).unwrap().next().is_none(), "nothing is kept");
+
+        // The drive is back.
+        lock.lock().unwrap().take();
+        while library.is_busy() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        library.import(&path);
+        let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
+        assert_eq!(asset.audio[0].pcm.frames(), 20 * u64::from(PCM_RATE));
+        assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+        drop((asset, library));
+        std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

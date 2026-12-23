@@ -1,7 +1,7 @@
 //! Video decoding: frames of any file FFmpeg can read, in a layout the GPU
 //! converts itself (planar YUV 4:2:0 or NV12), or RGBA for still images.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use ffmpeg_next as ffmpeg;
@@ -15,6 +15,7 @@ use vegars_core::{FrameRate, Time};
 use crate::color::{yuv_to_rgb, ColorMatrix};
 use crate::error::MediaError;
 use crate::hwaccel::{self, HwDevice};
+use crate::packets::next_packet;
 use crate::probe;
 
 /// File extensions imported as still images.
@@ -127,6 +128,7 @@ const SEEK_AHEAD: i64 = 64;
 
 /// Sequential and random access to the frames of the main video stream of a file.
 pub struct VideoReader {
+    path: PathBuf,
     input: ffmpeg::format::context::Input,
     stream: usize,
     decoder: ffmpeg::decoder::Video,
@@ -208,6 +210,7 @@ impl VideoReader {
             _ => (open_decoder(&parameters, None).map_err(&on_error)?, None),
         };
         Ok(Self {
+            path: path.to_owned(),
             input,
             stream,
             decoder,
@@ -280,6 +283,9 @@ impl VideoReader {
     /// stream. Every frame decoded on the way, from the preceding key frame
     /// when a seek was needed, is passed to `decoded`: a cache can keep them
     /// all, which is what makes reverse playback cheap.
+    ///
+    /// Once the file could not be read, it is an error for good: only opening
+    /// it again tells whether it can be.
     pub fn read_to(
         &mut self,
         target: i64,
@@ -293,7 +299,7 @@ impl VideoReader {
         if !self.still && (target < position || target > position + SEEK_AHEAD) {
             self.seek(target);
         }
-        while let Some(frame) = self.decode_next() {
+        while let Some(frame) = self.decode_next()? {
             let frame = Arc::new(frame);
             decoded(&frame);
             let reached = frame.index >= target;
@@ -323,8 +329,8 @@ impl VideoReader {
         }
     }
 
-    /// Decode the next frame in presentation order.
-    fn decode_next(&mut self) -> Option<VideoFrame> {
+    /// Decode the next frame in presentation order. `None` at the end.
+    fn decode_next(&mut self) -> Result<Option<VideoFrame>, MediaError> {
         loop {
             if self.decoder.receive_frame(&mut self.raw).is_ok() {
                 self.use_downloaded = hwaccel::is_hardware_frame(&self.raw);
@@ -338,16 +344,16 @@ impl VideoReader {
                     if self.fall_back_to_software() {
                         continue;
                     }
-                    return None;
+                    return Ok(None);
                 }
-                return self.convert();
+                return Ok(self.convert());
             }
             if self.draining {
-                return None;
+                return Ok(None);
             }
-            match self.input.packets().next() {
-                Some((stream, packet)) => {
-                    if stream.index() == self.stream {
+            match next_packet(&mut self.input).map_err(MediaError::ffmpeg(&self.path))? {
+                Some(packet) => {
+                    if packet.stream() == self.stream {
                         // A damaged packet is skipped.
                         let _ = self.decoder.send_packet(&packet);
                     }
