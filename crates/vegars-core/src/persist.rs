@@ -49,6 +49,9 @@ struct Way {
     /// As it is called in the project.
     file: PathBuf,
     way: String,
+    /// Its size when the project was saved: cameras give the same names again
+    /// and again, and another file must not take its place.
+    size: u64,
 }
 
 /// Read first without the payload, so that format and version problems are
@@ -94,10 +97,14 @@ fn read_json(json: &str) -> Result<File, PersistError> {
 pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<(), PersistError> {
     let path = path.as_ref();
     let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
-    let way = |file: &Path| Some(Way { file: file.to_owned(), way: way_to(&folder, file)? });
+    let way = |file: &Path| Some(Way { file: file.to_owned(), way: way_to(&folder, file)?, size: size_of(file)? });
     let ways = project.files().into_iter().filter_map(way).collect();
     write_durably(path, &write_json(project, ways)?)?;
     Ok(())
+}
+
+fn size_of(file: &Path) -> Option<u64> {
+    fs::metadata(file).ok().filter(fs::Metadata::is_file).map(|metadata| metadata.len())
 }
 
 /// Write `contents` next to `path`, wait for the disk to have them, then take
@@ -120,16 +127,16 @@ pub fn write_durably(path: &Path, contents: &str) -> io::Result<()> {
 
 /// Read a project. Files that are no longer where they were are looked for from
 /// the project file; those below its folder are taken there first, for a copy of
-/// the whole folder to use its own.
+/// the whole folder to use its own. Only a file of the same size will do.
 pub fn load(path: impl AsRef<Path>) -> Result<Project, PersistError> {
     let path = path.as_ref();
     let File { mut project, ways } = read_json(&fs::read_to_string(path)?)?;
     let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
     project.move_files(|file| {
-        let way = &ways.iter().find(|way| way.file == file)?.way;
+        let Way { way, size, .. } = ways.iter().find(|way| way.file == file)?;
         let found = follow(&folder, way);
         let wanted = !way.starts_with("..") || !file.exists();
-        (wanted && found != file && found.exists()).then_some(found)
+        (wanted && found != file && size_of(&found) == Some(*size)).then_some(found)
     });
     Ok(project)
 }
@@ -290,6 +297,15 @@ mod tests {
         fs::rename(old.join("b.mp4"), new.join("b.mp4")).unwrap();
         let moved = files(&load(new.join("projet/film.vrs")).unwrap());
         assert!(same(&moved[1], &new.join("b.mp4")), "{moved:?}");
+
+        // Another take of the same name is not it, whether the original is there
+        // or not.
+        fs::write(new.join("projet/medias/a.mp4"), "another take").unwrap();
+        for _ in 0..2 {
+            let kept = files(&load(new.join("projet/film.vrs")).unwrap());
+            assert!(same(&kept[0], &old.join("projet/medias/a.mp4")), "{kept:?}");
+            let _ = fs::remove_file(old.join("projet/medias/a.mp4"));
+        }
         fs::remove_dir_all(&root).unwrap();
     }
 }
