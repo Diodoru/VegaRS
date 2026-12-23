@@ -26,11 +26,13 @@ const OPEN_READERS: usize = 3;
 pub struct ThumbnailKey {
     pub path: PathBuf,
     pub millis: i64,
+    /// Quarter turns clockwise to give it; `None` for those the file asks for.
+    pub turns: Option<u8>,
 }
 
 impl ThumbnailKey {
-    pub fn new(path: &Path, time: Time) -> Self {
-        Self { path: path.to_owned(), millis: (time.as_secs_f64() * 1000.0).round() as i64 }
+    pub fn new(path: &Path, time: Time, turns: Option<u8>) -> Self {
+        Self { path: path.to_owned(), millis: (time.as_secs_f64() * 1000.0).round() as i64, turns }
     }
 }
 
@@ -108,10 +110,9 @@ impl ThumbnailCache {
         self.shared.lock().waker = Some(Arc::new(waker));
     }
 
-    /// The thumbnail of `path` at `time`, if it is ready. Otherwise its
-    /// extraction is queued and `None` is returned; ask again later.
-    pub fn get(&self, path: &Path, time: Time) -> Option<Arc<RgbaImage>> {
-        let key = ThumbnailKey::new(path, time);
+    /// A thumbnail, if it is ready. Otherwise its extraction is queued and
+    /// `None` is returned; ask again later.
+    pub fn get(&self, key: ThumbnailKey) -> Option<Arc<RgbaImage>> {
         let mut state = self.shared.lock();
         if let Some(found) = state.ready.get(&key).cloned() {
             state.touch(&key);
@@ -128,7 +129,7 @@ impl ThumbnailCache {
 
     /// Whether the extraction of `path` at `time` was tried and failed.
     pub fn has_failed(&self, path: &Path, time: Time) -> bool {
-        matches!(self.shared.lock().ready.get(&ThumbnailKey::new(path, time)), Some(None))
+        matches!(self.shared.lock().ready.get(&ThumbnailKey::new(path, time, None)), Some(None))
     }
 
     /// Try the failed extractions again the next time they are asked for.
@@ -207,7 +208,7 @@ fn extract(readers: &mut Vec<(PathBuf, VideoReader)>, key: &ThumbnailKey) -> Opt
     let reader = &mut readers.last_mut()?.1;
     let index = reader.frame_index_at(Time::from_millis(key.millis));
     let frame = reader.frame_at(index).ok()??;
-    Some(frame.to_rgba(THUMBNAIL_WIDTH))
+    Some(frame.to_rgba(THUMBNAIL_WIDTH).turned(key.turns.unwrap_or(reader.turns())))
 }
 
 #[cfg(test)]
@@ -222,7 +223,7 @@ mod tests {
     fn wait(cache: &ThumbnailCache, path: &Path, time: Time) -> Option<Arc<RgbaImage>> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
-            if let Some(image) = cache.get(path, time) {
+            if let Some(image) = cache.get(ThumbnailKey::new(path, time, None)) {
                 return Some(image);
             }
             if cache.has_failed(path, time) {
@@ -254,7 +255,7 @@ mod tests {
         });
 
         // The first call only queues the work.
-        assert!(cache.get(&path, Time::from_millis(200)).is_none());
+        assert!(cache.get(ThumbnailKey::new(&path, Time::from_millis(200), None)).is_none());
         let early = wait(&cache, &path, Time::from_millis(200)).unwrap();
         let late = wait(&cache, &path, Time::from_millis(1500)).unwrap();
         std::fs::remove_file(&path).ok();
@@ -264,7 +265,7 @@ mod tests {
         assert_ne!(early.pixels, late.pixels);
         assert!(wakes.load(Ordering::Relaxed) >= 2);
         // Served from memory from now on.
-        assert!(Arc::ptr_eq(&early, &cache.get(&path, Time::from_millis(200)).unwrap()));
+        assert!(Arc::ptr_eq(&early, &cache.get(ThumbnailKey::new(&path, Time::from_millis(200), None)).unwrap()));
         assert_eq!(cache.pending(), 0);
     }
 
@@ -282,7 +283,7 @@ mod tests {
         testutil::write_wav(&sound, 48_000, 2, &testutil::sine(48_000, 2, 0.1, 440.0));
         assert!(wait(&cache, &sound, Time::ZERO).is_none());
         // The failure is remembered: nothing is queued again.
-        assert!(cache.get(&sound, Time::ZERO).is_none());
+        assert!(cache.get(ThumbnailKey::new(&sound, Time::ZERO, None)).is_none());
         assert_eq!(cache.pending(), 0);
         // Until told that the files may have changed.
         cache.retry_failed();
@@ -294,7 +295,7 @@ mod tests {
     #[test]
     fn the_least_recently_used_thumbnails_are_dropped() {
         let mut state = State::default();
-        let key = |index: usize| ThumbnailKey { path: PathBuf::from("clip.mp4"), millis: index as i64 };
+        let key = |index: usize| ThumbnailKey { path: PathBuf::from("clip.mp4"), millis: index as i64, turns: None };
         for index in 0..CAPACITY + 10 {
             state.ready.insert(key(index), None);
             state.touch(&key(index));

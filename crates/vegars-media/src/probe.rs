@@ -9,7 +9,7 @@ use ffmpeg_next::media::Type;
 use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo, TICKS_PER_SECOND};
 
 use crate::error::MediaError;
-use crate::video::is_image_path;
+use crate::video::{is_image_path, VideoReader};
 
 /// What a media file contains.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +51,16 @@ fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
     Time::from_ticks((ticks / i128::from(time_base_den.max(1))) as i64)
 }
 
+/// Quarter turns clockwise the pictures of `path` ask for.
+fn turns(path: &Path) -> u8 {
+    let Ok(mut reader) = VideoReader::open(path) else { return 0 };
+    if reader.is_still() {
+        // Photos tell with their picture. One that cannot be read will be told later.
+        let _ = reader.frame_at(0);
+    }
+    reader.turns()
+}
+
 /// Read the duration and the properties of the main video stream and of
 /// every audio stream.
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
@@ -73,8 +83,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
                 width: video.width(),
                 height: video.height(),
                 frame_rate: FrameRate::new(rate.numerator() as u32, rate.denominator() as u32),
+                turns: 0,
             })
         });
+    let video = video.map(|video| video.turned(turns(path)));
 
     let audio: Vec<AudioStreamInfo> = input
         .streams()

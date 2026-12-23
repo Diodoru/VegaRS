@@ -736,10 +736,10 @@ impl Editor {
         source: Time,
     ) -> Option<egui::TextureHandle> {
         let media = self.project.media(event.media?)?;
-        media.video?;
+        let turns = media.video?.turns;
         // A still image has a single picture, whatever the position.
         let source = if media.duration == Time::ZERO { Time::ZERO } else { source };
-        self.thumbnails.texture(ctx, &media.path, source)
+        self.thumbnails.texture(ctx, &media.path, source, Some(turns))
     }
 
     /// Waveform peaks of the media of `event`, if it has been imported.
@@ -991,7 +991,10 @@ pub fn same_content(a: &Project, b: &Project) -> bool {
         && a.regions == b.regions
         && a.settings == b.settings
         && a.master == b.master
-        && a.media.iter().map(|media| &media.path).eq(b.media.iter().map(|media| &media.path))
+        && a.media
+            .iter()
+            .map(|media| (&media.path, media.video))
+            .eq(b.media.iter().map(|media| (&media.path, media.video)))
 }
 
 /// Tracks of `kind` that are heard/seen once mute and solo are applied,
@@ -1130,7 +1133,7 @@ mod tests {
     }
 
     fn video_info(width: u32, height: u32, frame_rate: FrameRate) -> MediaInfo {
-        let video = Some(VideoStreamInfo { width, height, frame_rate });
+        let video = Some(VideoStreamInfo { turns: 0, width, height, frame_rate });
         MediaInfo { duration: secs(10.0), video, audio: Vec::new(), main_audio: None }
     }
 

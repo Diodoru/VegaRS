@@ -52,7 +52,29 @@ pub fn relink_media(project: &mut Project, source: MediaSource) -> EditResult<()
             }
         }
     }
+    let mut source = source;
+    if let (Some(old), Some(new)) = (old.video, &mut source.video) {
+        // The same video in another place keeps the turn it has here: clips may
+        // have been framed for it.
+        let kept = new.turned(old.turns);
+        if (kept.width, kept.height) == (old.width, old.height) {
+            *new = kept;
+        }
+    }
     project.media[position] = Arc::new(source);
+    Ok(())
+}
+
+/// Turn the pictures of a media: `turns` quarter turns clockwise from how they
+/// are in its file.
+pub fn turn_media(project: &mut Project, id: MediaId, turns: u8) -> EditResult<()> {
+    let media = project.media.iter_mut().find(|media| media.id == id).ok_or(EditError::MediaNotFound(id))?;
+    let video = media.video.ok_or(EditError::MediaKindMismatch)?;
+    let turned = video.turned(turns);
+    if turned == video {
+        return Err(EditError::NothingToDo("the media is already turned this way"));
+    }
+    Arc::make_mut(media).video = Some(turned);
     Ok(())
 }
 
@@ -92,7 +114,7 @@ mod tests {
     }
 
     const VIDEO: Option<VideoStreamInfo> =
-        Some(VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
 
     fn file(id: MediaId, path: &str, video: Option<VideoStreamInfo>, audio: Vec<AudioStreamInfo>) -> MediaSource {
         MediaSource { id, path: path.into(), name: path.into(), duration: Time::from_secs(60), video, audio }
@@ -163,5 +185,35 @@ mod tests {
 
         // The sound of a video will do for a sound.
         relink_media(&mut project, file(sound, "a.mp4", VIDEO, vec![stream(1, None)])).unwrap();
+    }
+
+    #[test]
+    fn a_media_is_turned_and_stays_so_when_it_moves() {
+        use crate::media::{turned_uv, VideoStreamInfo};
+        let mut project = Project::new("test");
+        let video = VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25, turns: 0 };
+        let id = project.add_media("a.mp4", crate::Time::from_secs(5), Some(video), []);
+        let shown = |project: &Project| project.media(id).unwrap().video.map(|v| (v.width, v.height, v.turns)).unwrap();
+        // An old project, whose file asks for a turn it never had.
+        let mut moved = project.media(id).unwrap().clone();
+        moved.path = "b.mp4".into();
+        moved.video = Some(video.turned(1));
+        relink_media(&mut project, moved.clone()).unwrap();
+        assert_eq!(shown(&project), (1920, 1080, 0));
+        turn_media(&mut project, id, 3).unwrap();
+        assert_eq!(shown(&project), (1080, 1920, 3));
+        assert!(turn_media(&mut project, id, 7).is_err(), "the same turn");
+        turn_media(&mut project, id, 2).unwrap();
+        assert_eq!(shown(&project), (1920, 1080, 2));
+        // Another video comes with its own.
+        moved.path = "c.mp4".into();
+        moved.video = Some(VideoStreamInfo { width: 720, height: 1280, turns: 1, ..video });
+        relink_media(&mut project, moved).unwrap();
+        assert_eq!(shown(&project), (720, 1280, 1));
+
+        // Clockwise: the top left corner of the file goes to the top right.
+        assert_eq!(turned_uv(1, [1.0, 0.0]), [0.0, 0.0]);
+        assert_eq!(turned_uv(2, [1.0, 1.0]), [0.0, 0.0]);
+        assert_eq!(turned_uv(3, [0.0, 1.0]), [0.0, 0.0]);
     }
 }

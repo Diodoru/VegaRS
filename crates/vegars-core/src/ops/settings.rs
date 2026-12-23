@@ -89,7 +89,7 @@ mod tests {
     fn settings_adapt_to_a_video() {
         let project = ProjectSettings { frame_rate: FrameRate::FPS_25, ..Default::default() };
         let adapted = |width, height, frame_rate| {
-            let settings = project.matching(&VideoStreamInfo { width, height, frame_rate });
+            let settings = project.matching(&VideoStreamInfo { turns: 0, width, height, frame_rate });
             settings.validate().unwrap();
             assert_eq!(settings.sample_rate, project.sample_rate);
             (settings.width, settings.height, settings.frame_rate)

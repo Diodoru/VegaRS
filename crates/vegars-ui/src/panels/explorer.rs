@@ -314,7 +314,7 @@ pub fn file_row(
     }
     let slot =
         Rect::from_min_max(pos2(rect.left() + 4.0, rect.top() + 2.0), pos2(rect.left() + 36.0, rect.bottom() - 2.0));
-    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster)).flatten();
+    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster, None)).flatten();
     match (texture, kind.icon()) {
         (Some(texture), _) => thumbs::paint_cover(painter, &texture, slot),
         (None, Some(icon)) => icons::paint(painter, slot, icon, icon_color(kind)),
@@ -362,7 +362,7 @@ pub fn grid_cell(ui: &mut Ui, thumbnails: &Thumbnails, item: FileItem<'_>, width
         rect.min + egui::vec2(4.0, 4.0),
         pos2(rect.right() - 4.0, rect.bottom() - CELL_TITLE_HEIGHT - 4.0),
     );
-    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster)).flatten();
+    let texture = kind.has_picture().then(|| thumbnails.texture(ui.ctx(), path, poster, None)).flatten();
     match (texture, kind.icon()) {
         (Some(texture), _) => {
             painter.rect_filled(picture, 2.0, Color32::BLACK);

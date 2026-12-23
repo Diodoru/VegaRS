@@ -114,6 +114,27 @@ impl VideoFrame {
     }
 }
 
+impl RgbaImage {
+    /// The picture after `turns` quarter turns clockwise.
+    pub fn turned(self, turns: u8) -> Self {
+        if turns.is_multiple_of(4) {
+            return self;
+        }
+        let (width, height) = if turns % 2 == 1 { (self.height, self.width) } else { (self.width, self.height) };
+        let mut pixels = Vec::with_capacity(self.pixels.len());
+        for (y, x) in (0..height).flat_map(|y| (0..width).map(move |x| (y, x))) {
+            let (from_x, from_y) = match turns % 4 {
+                1 => (y, self.height - 1 - x),
+                2 => (self.width - 1 - x, self.height - 1 - y),
+                _ => (self.width - 1 - y, x),
+            };
+            let at = ((from_y * self.width + from_x) * 4) as usize;
+            pixels.extend_from_slice(&self.pixels[at..at + 4]);
+        }
+        Self { width, height, pixels }
+    }
+}
+
 /// An 8-bit RGBA picture with straight alpha.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RgbaImage {
@@ -132,6 +153,38 @@ fn packed_plane(data: &[u8], stride: usize, row_bytes: usize, rows: usize) -> Ve
     packed
 }
 
+/// Quarter turns clockwise a display matrix asks for. Mirrored pictures and
+/// other angles are not supported: the closest turn is given.
+fn turns_of(matrix: &[u8]) -> u8 {
+    let (values, _) = matrix.as_chunks::<4>();
+    let Some([a, b, _, c, d]) =
+        values.first_chunk().map(|values| values.map(|value| f64::from(i32::from_ne_bytes(value))))
+    else {
+        return 0;
+    };
+    let scales = [a.hypot(c), b.hypot(d)];
+    if scales.contains(&0.0) {
+        return 0;
+    }
+    let angle = (b / scales[1]).atan2(a / scales[0]).to_degrees();
+    (angle / 90.0).round().rem_euclid(4.0) as u8
+}
+
+/// Quarter turns clockwise a stream asks for.
+fn stream_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
+    // SAFETY: the parameters live as long as the stream; the side data found
+    // among theirs holds `size` bytes.
+    unsafe {
+        let parameters = (*stream.as_ptr()).codecpar;
+        let (all, count) = ((*parameters).coded_side_data, (*parameters).nb_coded_side_data);
+        let kind = ffmpeg::ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX;
+        ffmpeg::ffi::av_packet_side_data_get(all, count, kind)
+            .as_ref()
+            .filter(|found| !found.data.is_null())
+            .map_or(0, |found| turns_of(std::slice::from_raw_parts(found.data, found.size)))
+    }
+}
+
 /// Frames further ahead than this are reached by seeking rather than by decoding.
 const SEEK_AHEAD: i64 = 64;
 /// Finest index rate for the files whose frames come at irregular times, per
@@ -141,6 +194,7 @@ const FINEST_RATE: i32 = 240;
 /// Sequential and random access to the frames of the main video stream of a file.
 pub struct VideoReader {
     path: PathBuf,
+    turns: u8,
     input: ffmpeg::format::context::Input,
     stream: usize,
     decoder: ffmpeg::decoder::Video,
@@ -232,14 +286,14 @@ impl VideoReader {
         probe::init();
         let on_error = MediaError::ffmpeg(path);
         let input = ffmpeg::format::input(path).map_err(&on_error)?;
-        let (stream, parameters, time_base, start, frame_rate, step) = {
+        let (stream, parameters, time_base, start, frame_rate, step, turns) = {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
             let average = stream.avg_frame_rate();
             let rate = index_rate(average, stream.rate());
             let step = (as_f64(rate) / as_f64(average).max(1.0)).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
             // `i64::MIN` is FFmpeg's "no timestamp".
             let start = if stream.start_time() == i64::MIN { 0 } else { stream.start_time() };
-            (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate, step)
+            (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate, step, stream_turns(&stream))
         };
         let still = is_image_path(path);
         // A device that opens but whose decoder does not is dropped: software then.
@@ -250,6 +304,7 @@ impl VideoReader {
         };
         Ok(Self {
             path: path.to_owned(),
+            turns,
             input,
             stream,
             decoder,
@@ -307,6 +362,12 @@ impl VideoReader {
     /// Index of the last frame read, if any.
     pub fn position(&self) -> Option<i64> {
         self.last.as_ref().map(|frame| frame.index)
+    }
+
+    /// Quarter turns clockwise the file asks for: its frames are given as they
+    /// are. That of a photo is only known once it was read.
+    pub fn turns(&self) -> u8 {
+        self.turns
     }
 
     /// Whether the file is a still image: it has a single frame.
@@ -448,6 +509,10 @@ impl VideoReader {
     /// Turn the raw decoded frame into a [`VideoFrame`].
     fn convert(&mut self) -> Option<VideoFrame> {
         let raw = if self.use_downloaded { &self.downloaded } else { &self.raw };
+        if self.still {
+            let matrix = raw.side_data(frame::side_data::Type::DisplayMatrix);
+            self.turns = matrix.map_or(self.turns, |matrix| turns_of(matrix.data()));
+        }
         let timestamp = raw.timestamp().or(raw.pts()).unwrap_or(self.start);
         let seconds = (timestamp - self.start) as f64 * self.time_base;
         let index = if self.still { 0 } else { (seconds * self.frame_rate()).round() as i64 };
@@ -725,6 +790,54 @@ mod tests {
             assert_eq!(seen, "rbrrbr", "uneven: {uneven}");
             drop(reader);
             std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    /// The colours near the four corners of a picture, from the top left.
+    fn corners(image: &RgbaImage) -> String {
+        let at = |x: u32, y: u32| {
+            let pixel = &image.pixels[((y * image.width + x) * 4) as usize..][..3];
+            ["r", "g", "b"][(0..3).max_by_key(|channel| pixel[*channel]).unwrap()]
+        };
+        let (right, bottom) = (image.width - 4, image.height - 4);
+        [at(3, 3), at(right, 3), at(3, bottom), at(right, bottom)].concat()
+    }
+
+    #[test]
+    fn turned_videos_are_shown_as_ffmpeg_shows_them() {
+        for (degrees, turns) in [(0, 0), (-90, 1), (180, 2), (90, 3)] {
+            let Some((video, shown)) = testutil::make_turned_video(degrees) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let first = |path: &Path| {
+                let mut reader = VideoReader::open(path).unwrap();
+                let image = reader.frame_at(0).unwrap().unwrap().to_rgba(1000);
+                image.turned(reader.turns())
+            };
+            let (ours, expected) = (first(&video), first(&shown));
+            let info = probe::probe(&video).unwrap().video.unwrap();
+            std::fs::remove_file(&video).unwrap();
+            std::fs::remove_file(&shown).unwrap();
+            assert_eq!(info.turns, turns, "{degrees} degrees");
+            assert_eq!((info.width, info.height), (expected.width, expected.height));
+            assert_eq!((ours.width, ours.height), (expected.width, expected.height));
+            assert_eq!(corners(&ours), corners(&expected), "{degrees} degrees");
+        }
+    }
+
+    #[test]
+    fn photos_are_turned_as_their_camera_says() {
+        for (orientation, turns) in [(1, 0), (6, 1), (3, 2), (8, 3)] {
+            let Some(path) = testutil::make_test_image("photo.jpg", "red") else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            testutil::set_exif_orientation(&path, orientation);
+            let info = probe::probe(&path).unwrap().video.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(info.turns, turns, "orientation {orientation}");
+            assert_eq!((info.width, info.height), if turns % 2 == 1 { (48, 64) } else { (64, 48) });
         }
     }
 }
