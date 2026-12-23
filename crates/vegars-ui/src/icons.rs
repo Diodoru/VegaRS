@@ -30,6 +30,8 @@ pub enum Icon {
     Project,
     /// Pan/crop: a frame with its corner handles.
     Transform,
+    /// A floppy disk: save the picture.
+    Disk,
 }
 
 /// A two-state button showing `icon`, highlighted while `selected`.
@@ -130,6 +132,14 @@ pub fn paint(painter: &Painter, rect: Rect, icon: Icon, color: Color32) {
                 let x = -0.9 + index as f32 * 0.3;
                 bar(at(x - 0.08, -height), at(x + 0.08, height));
             }
+        }
+        Icon::Disk => {
+            let stroke = Stroke::new(1.4, color);
+            let corners = [(-1.0, -1.0), (0.55, -1.0), (1.0, -0.55), (1.0, 1.0), (-1.0, 1.0)];
+            painter.add(Shape::closed_line(corners.map(|(x, y)| at(x, y)).to_vec(), stroke));
+            // The shutter, then the label.
+            bar(at(-0.5, -1.0), at(0.3, -0.4));
+            bar(at(-0.6, 0.15), at(0.6, 1.0));
         }
         Icon::Picture => {
             // A frame with a mountain and a sun.

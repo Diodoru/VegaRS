@@ -14,6 +14,7 @@ use crate::icons::{self, icon_button, icon_toggle, Icon};
 use crate::panels::overlay;
 use crate::preview_gpu::PreviewRenderer;
 use crate::shortcuts::Action;
+use crate::snapshot;
 use crate::theme;
 use crate::thumbs::fit_rect;
 use crate::transport::Direction;
@@ -36,7 +37,7 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&mu
     }
     ui.scope_builder(
         UiBuilder::new().max_rect(controls.shrink2(vec2(8.0, 4.0))).layout(egui::Layout::left_to_right(Align::Center)),
-        |ui| transport_controls(ui, editor, now),
+        |ui| transport_controls(ui, editor, now, renderer.as_deref()),
     );
 }
 
@@ -66,6 +67,7 @@ pub fn paint_monitor(
     let reverse = editor.playback_rate() < 0.0;
     let mut decoders = Vec::new();
     let texture = renderer.and_then(|renderer| {
+        renderer.without_effects = editor.without_effects;
         let playhead = editor.playhead(now);
         let (project, time) =
             editor.peek.as_ref().map_or((&editor.project, playhead), |peek| (&peek.project, peek.time));
@@ -101,7 +103,7 @@ pub fn paint_monitor(
     Some(frame)
 }
 
-fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
+fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant, renderer: Option<&PreviewRenderer>) {
     let size = icons::transport_size();
     let keymap = editor.keymap.clone();
     let hint = |text: &str, action: Action| keymap.hint(text, action);
@@ -138,6 +140,15 @@ fn transport_controls(ui: &mut Ui, editor: &mut Editor, now: Instant) {
     if ui.add_enabled(editor.proxies.is_some(), toggle).on_hover_text(proxy_hint).clicked() {
         editor.toggle_proxies();
     }
+    let compare_hint = "Maintenir pour voir l'image sans étalonnage, LUT, flou ni événements de réglage";
+    let held = ui.add(egui::Button::new("Avant").selected(editor.without_effects)).on_hover_text(compare_hint);
+    let held = held.is_pointer_button_down_on();
+    if held != editor.without_effects {
+        editor.without_effects = held;
+        // The picture was drawn before the button.
+        ui.ctx().request_repaint();
+    }
+    snapshot::button(ui, editor, size, now, renderer);
 
     ui.with_layout(egui::Layout::right_to_left(Align::Center), |ui| {
         let timecode = editor.playhead(now).to_timecode(editor.project.settings.frame_rate);

@@ -82,6 +82,8 @@ pub enum Action {
     SelectToEnd,
     /// Show the whole project in the timeline.
     ZoomToFit,
+    /// Save the picture on the monitor.
+    Snapshot,
     /// Render the selected events to a file that takes their place.
     Precompose,
     Zoom(f64),
@@ -185,6 +187,7 @@ pub fn run(editor: &mut Editor, action: Action, now: Instant) {
         Action::Nudge(frames) => editor.nudge(frames),
         Action::SelectToEnd => editor.select_to_end(now),
         Action::ZoomToFit => editor.fit_timeline = true,
+        Action::Snapshot => editor.snapshots.requested = true,
         // The application asks for the file.
         Action::Precompose => editor.precompositions.requested = true,
         Action::Zoom(factor) => {

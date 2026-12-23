@@ -121,6 +121,7 @@ impl VegarsApp {
         }
         editor.adapt_to_first_video = !config.keep_project_settings;
         editor.keymap = Keymap::from_saved(&config.shortcuts);
+        editor.snapshots.settings = config.snapshots.clone();
         let config_dir = config::config_dir();
         let instance = recovery::lock_instance(config_dir.as_deref());
         let mut recovery = RecoveryDialog::default();
@@ -165,6 +166,7 @@ impl VegarsApp {
         }
         self.config.keep_project_settings = !self.editor.adapt_to_first_video;
         self.config.shortcuts = self.editor.keymap.to_saved();
+        self.config.snapshots = self.editor.snapshots.settings.clone();
         if !self.recovery.is_open() {
             self.config.last_project = self.editor.project_path.clone();
         }
