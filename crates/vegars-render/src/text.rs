@@ -134,31 +134,55 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     field.iter().map(|squared| squared.sqrt()).collect()
 }
 
+/// Width of a line of text.
+fn line_width<F: Font>(font: &impl ScaleFont<F>, line: &str) -> f32 {
+    let mut width = 0.0;
+    let mut previous = None;
+    for character in line.chars() {
+        let glyph = font.glyph_id(character);
+        width += previous.map_or(0.0, |previous| font.kern(previous, glyph)) + font.h_advance(glyph);
+        previous = Some(glyph);
+    }
+    width
+}
+
+/// The font of a title, and the height of its text in pixels.
+fn font_of(spec: &TextSpec) -> Option<(FontArc, f32)> {
+    // A font that cannot be read (file moved, project opened elsewhere)
+    // falls back to the bundled one; that one always parses.
+    let chosen = spec.style.font.as_deref().and_then(font_file);
+    let height = spec.frame.1.max(1) as f32;
+    Some((chosen.or_else(default_font)?, (spec.size * height).clamp(4.0, 4096.0)))
+}
+
+/// The box around the lines of a title: its left, top, right and bottom edges,
+/// as fractions of the frame.
+pub fn title_box(spec: &TextSpec) -> [f32; 4] {
+    let (width, height) = (spec.frame.0.max(1) as f32, spec.frame.1.max(1) as f32);
+    let [x, y] = spec.position;
+    let Some((font, pixel_size)) = font_of(spec) else { return [x, y, x, y] };
+    let font = font.as_scaled(PxScale::from(pixel_size));
+    let widest = spec.text.split('\n').map(|line| line_width(&font, line)).fold(0.0, f32::max) / width;
+    let tall = (font.height() + font.line_gap()) * spec.text.split('\n').count() as f32 / height;
+    let left = match spec.style.align {
+        TextAlign::Left => x,
+        TextAlign::Center => x - widest / 2.0,
+        TextAlign::Right => x - widest,
+    };
+    [left, y - tall / 2.0, left + widest, y + tall / 2.0]
+}
+
 /// Rasterise a title into a transparent picture of the frame size. Lines are
 /// separated by `\n`.
 pub fn rasterize(spec: &TextSpec) -> RgbaImage {
     let (width, height) = (spec.frame.0.max(1) as usize, spec.frame.1.max(1) as usize);
     let mut pixels = vec![0_u8; width * height * 4];
     let image = |pixels| RgbaImage { width: width as u32, height: height as u32, pixels };
-    // A font that cannot be read (file moved, project opened elsewhere)
-    // falls back to the bundled one; that one always parses.
-    let chosen = spec.style.font.as_deref().and_then(font_file);
-    let Some(font) = chosen.or_else(default_font) else { return image(pixels) };
-    let pixel_size = (spec.size * height as f32).clamp(4.0, 4096.0);
+    let Some((font, pixel_size)) = font_of(spec) else { return image(pixels) };
     let scaled = font.as_scaled(PxScale::from(pixel_size));
     let line_height = scaled.height() + scaled.line_gap();
 
     let lines: Vec<&str> = spec.text.split('\n').collect();
-    let line_width = |line: &str| {
-        let mut width = 0.0;
-        let mut previous = None;
-        for character in line.chars() {
-            let glyph = scaled.glyph_id(character);
-            width += previous.map_or(0.0, |previous| scaled.kern(previous, glyph)) + scaled.h_advance(glyph);
-            previous = Some(glyph);
-        }
-        width
-    };
     let block_height = line_height * lines.len() as f32;
     let anchor = (spec.position[0] * width as f32, spec.position[1] * height as f32);
 
@@ -168,8 +192,8 @@ pub fn rasterize(spec: &TextSpec) -> RgbaImage {
     for (index, line) in lines.iter().enumerate() {
         let mut x = match spec.style.align {
             TextAlign::Left => anchor.0,
-            TextAlign::Center => anchor.0 - line_width(line) / 2.0,
-            TextAlign::Right => anchor.0 - line_width(line),
+            TextAlign::Center => anchor.0 - line_width(&scaled, line) / 2.0,
+            TextAlign::Right => anchor.0 - line_width(&scaled, line),
         };
         let baseline = anchor.1 - block_height / 2.0 + line_height * index as f32 + scaled.ascent();
         let mut previous = None;
@@ -478,5 +502,33 @@ mod tests {
         assert_eq!(field[3], 2.0);
         assert!((field[0] - 13.0_f32.sqrt()).abs() < 1e-5);
         assert!((field[4 * 7 + 6] - 13.0_f32.sqrt()).abs() < 1e-5);
+    }
+
+    #[test]
+    fn the_box_of_a_title_holds_its_letters() {
+        for align in [TextAlign::Left, TextAlign::Center, TextAlign::Right] {
+            let spec = TextSpec {
+                text: "Deux\nlignes AV".to_owned(),
+                size: 0.15,
+                color: [255; 4],
+                position: [0.5, 0.4],
+                style: TextStyle { align, shadow_opacity: 0.0, ..Default::default() },
+                frame: (640, 360),
+            };
+            let image = rasterize(&spec);
+            let inked = |x: u32, y: u32| image.pixels[((y * 640 + x) * 4 + 3) as usize] > 0;
+            let all = (0..360).flat_map(|y| (0..640).map(move |x| (x, y))).filter(|(x, y)| inked(*x, *y));
+            let (mut from, mut to) = ([1.0_f32; 2], [0.0_f32; 2]);
+            for (x, y) in all {
+                let point = [x as f32 / 640.0, y as f32 / 360.0];
+                from = [from[0].min(point[0]), from[1].min(point[1])];
+                to = [to[0].max(point[0]), to[1].max(point[1])];
+            }
+            let [left, top, right, bottom] = title_box(&spec);
+            assert!(left <= from[0] + 0.01 && to[0] <= right + 0.01, "{align:?}: {left}..{right}, {from:?} {to:?}");
+            assert!(top <= from[1] && to[1] <= bottom, "{align:?}: {top}..{bottom}");
+            // And not much more.
+            assert!(from[0] - left < 0.02 && right - to[0] < 0.02, "{align:?}");
+        }
     }
 }

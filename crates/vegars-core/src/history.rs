@@ -140,9 +140,17 @@ pub enum Edit {
         ids: Vec<EventId>,
         look: EventContent,
     },
-    SetEventFx {
+    /// Give the events what changed from the look `from` to the look `to`.
+    ChangeTitleLook {
         ids: Vec<EventId>,
-        fx: VideoFx,
+        from: EventContent,
+        to: EventContent,
+    },
+    /// Give the events what changed from the effects `from` to the effects `to`.
+    ChangeEventFx {
+        ids: Vec<EventId>,
+        from: Box<VideoFx>,
+        to: Box<VideoFx>,
     },
     /// Add an effect keyframe or replace the one at the same time.
     SetFxKey {
@@ -154,9 +162,11 @@ pub enum Edit {
         index: usize,
     },
     /// Pan/crop.
-    SetEventTransform {
+    /// Give the events what changed from the pan/crop `from` to the pan/crop `to`.
+    ChangeEventTransform {
         ids: Vec<EventId>,
-        transform: Transform2D,
+        from: Transform2D,
+        to: Transform2D,
     },
     /// Add a pan/crop keyframe or replace the one at the same time.
     SetTransformKey {
@@ -359,11 +369,13 @@ impl Edit {
             Edit::InsertEvent { .. } => "Insert Event",
             Edit::InsertGenerated { content: EventContent::Adjustment, .. } => "Insert Adjustment Event",
             Edit::InsertGenerated { .. } => "Insert Generated Media",
-            Edit::SetEventContent { .. } | Edit::SetTitleLook { .. } => "Generated Media Properties",
-            Edit::SetEventFx { .. } => "Event FX",
+            Edit::SetEventContent { .. } | Edit::SetTitleLook { .. } | Edit::ChangeTitleLook { .. } => {
+                "Generated Media Properties"
+            }
+            Edit::ChangeEventFx { .. } => "Event FX",
             Edit::SetFxKey { .. } => "Event FX Keyframe",
             Edit::RemoveFxKey { .. } => "Delete Event FX Keyframe",
-            Edit::SetEventTransform { .. } => "Pan/Crop",
+            Edit::ChangeEventTransform { .. } => "Pan/Crop",
             Edit::SetTransformKey { .. } => "Pan/Crop Keyframe",
             Edit::RemoveTransformKey { .. } => "Delete Pan/Crop Keyframe",
             Edit::DeleteEvents { .. } => "Delete Events",
@@ -450,10 +462,11 @@ impl Edit {
             }
             Edit::SetEventContent { id, content } => ops::set_event_content(project, *id, content.clone())?,
             Edit::SetTitleLook { ids, look } => ops::set_title_look(project, ids, look)?,
-            Edit::SetEventFx { ids, fx } => ops::set_event_fx(project, ids, *fx)?,
+            Edit::ChangeTitleLook { ids, from, to } => ops::change_title_look(project, ids, from, to)?,
+            Edit::ChangeEventFx { ids, from, to } => ops::change_event_fx(project, ids, from, to)?,
             Edit::SetFxKey { id, key } => ops::set_fx_key(project, *id, *key)?,
             Edit::RemoveFxKey { id, index } => ops::remove_fx_key(project, *id, *index)?,
-            Edit::SetEventTransform { ids, transform } => ops::set_event_transform(project, ids, *transform)?,
+            Edit::ChangeEventTransform { ids, from, to } => ops::change_event_transform(project, ids, from, to)?,
             Edit::SetTransformKey { id, key } => ops::set_transform_key(project, *id, *key)?,
             Edit::RemoveTransformKey { id, index } => ops::remove_transform_key(project, *id, *index)?,
             Edit::DeleteEvents { ids } => ops::delete_events(project, ids)?,
@@ -944,10 +957,15 @@ mod tests {
                 length: secs(5.0),
                 content: EventContent::default_solid_color(),
             },
-            Edit::SetEventFx { ids: vec![a], fx: VideoFx { contrast: 0.5, ..Default::default() } },
-            Edit::SetEventTransform {
+            Edit::ChangeEventFx {
                 ids: vec![a],
-                transform: Transform2D { scale: [2.0, 2.0], ..Default::default() },
+                from: Box::default(),
+                to: Box::new(VideoFx { contrast: 0.5, ..Default::default() }),
+            },
+            Edit::ChangeEventTransform {
+                ids: vec![a],
+                from: Transform2D::default(),
+                to: Transform2D { scale: [2.0, 2.0], ..Default::default() },
             },
             Edit::SetTransformKey {
                 id: a,
