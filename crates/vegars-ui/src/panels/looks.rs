@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, SliderClamping, Stroke, Ui};
+use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, Stroke, Ui};
 use vegars_core::{
     ChromaKey, Edit, Event, EventContent, EventId, FxKey, Interpolation, LutId, LutUse, Mask, MaskShape, Time, VideoFx,
     Wheels,
@@ -240,16 +240,10 @@ pub fn lut(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
         }
         ui.horizontal(|ui| {
             ui.label("Intensité");
-            let mut amount = used.amount;
-            let control = Slider::from_get_set(0.0..=100.0, |value| {
-                if let Some(value) = value {
-                    amount = value as f32 / 100.0;
-                }
-                f64::from(amount * 100.0)
-            });
-            let response = ui.add(control.clamping(SliderClamping::Edits).suffix(" %").max_decimals(0));
-            if response.changed() {
-                let lut = Some(LutUse { amount, ..used });
+            let mut shown = used.amount * 100.0;
+            let response = ui.add(edit_slider(&mut shown, 0.0..=100.0, 0).suffix(" %"));
+            if shown != used.amount * 100.0 {
+                let lut = Some(LutUse { amount: shown / 100.0, ..used });
                 grading.change(editor, VideoFx { lut, ..grading.current }, "lut");
             }
             if response.drag_stopped() || response.lost_focus() {
