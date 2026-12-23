@@ -7,7 +7,7 @@
 //! through atomics, so the interface stays responsive.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
@@ -167,16 +167,34 @@ pub fn export(device: wgpu::Device, queue: wgpu::Queue, request: &ExportRequest,
     if total == 0 {
         return Outcome::Failed("rien à rendre : la plage est vide".to_owned());
     }
-    let outcome = match render_to_file(device, queue, request, progress, total) {
+    let unfinished = unfinished_path(&request.path);
+    let outcome = match render_to_file(device, queue, request, &unfinished, progress, total) {
         Ok(true) => Outcome::Finished,
         Ok(false) => Outcome::Cancelled,
         Err(error) => Outcome::Failed(error),
     };
     if outcome != Outcome::Finished {
         // Do not leave a truncated file behind.
-        let _ = std::fs::remove_file(&request.path);
+        let _ = std::fs::remove_file(&unfinished);
+        return outcome;
     }
-    outcome
+    match std::fs::rename(&unfinished, &request.path) {
+        Ok(()) => Outcome::Finished,
+        // Hours of work, maybe: they are not thrown away.
+        Err(error) => Outcome::Failed(format!(
+            "{} ne peut pas être remplacé ({error}). Le rendu complet est dans {}",
+            request.path.display(),
+            unfinished.display()
+        )),
+    }
+}
+
+/// Where a render is written until it is complete: what was at `path` before
+/// is only replaced then.
+fn unfinished_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".part");
+    PathBuf::from(name)
 }
 
 /// `Ok(false)` when cancelled.
@@ -184,11 +202,12 @@ fn render_to_file(
     device: wgpu::Device,
     queue: wgpu::Queue,
     request: &ExportRequest,
+    path: &Path,
     progress: &Progress,
     total: u64,
 ) -> Result<bool, String> {
     let settings = request.settings;
-    let mut encoder = Mp4Encoder::create(&request.path, &settings).map_err(|error| error.to_string())?;
+    let mut encoder = Mp4Encoder::create(path, &settings).map_err(|error| error.to_string())?;
     let _ = progress.encoder.set(encoder.video_encoder());
     let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
@@ -475,14 +494,37 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_export_leaves_no_file() {
+    fn a_file_is_only_replaced_by_a_complete_render() {
         let Some((device, queue)) = device() else { return };
-        let request = request("cancelled.mp4");
-        let progress = Progress::default();
-        progress.cancel();
+        let request = request("replaced.mp4");
+        std::fs::write(&request.path, "the previous render").unwrap();
+        let cancelled = Progress::default();
+        cancelled.cancel();
 
-        assert_eq!(export(device, queue, &request, &progress), Outcome::Cancelled);
-        assert!(!request.path.exists());
+        assert_eq!(export(device.clone(), queue.clone(), &request, &cancelled), Outcome::Cancelled);
+        assert_eq!(std::fs::read(&request.path).unwrap(), b"the previous render");
+        assert!(!unfinished_path(&request.path).exists());
+
+        assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        assert!(probe(&request.path).is_ok() && !unfinished_path(&request.path).exists());
+        std::fs::remove_file(&request.path).unwrap();
+    }
+
+    #[test]
+    fn a_complete_render_that_cannot_take_its_place_is_kept() {
+        let Some((device, queue)) = device() else { return };
+        let request = request("taken.mp4");
+        // A folder of that name cannot be replaced.
+        std::fs::create_dir_all(request.path.join("inside")).unwrap();
+        let kept = unfinished_path(&request.path);
+
+        let outcome = export(device, queue, &request, &Progress::default());
+
+        let Outcome::Failed(reason) = outcome else { panic!("{outcome:?}") };
+        assert!(reason.contains(&kept.display().to_string()), "{reason}");
+        assert!(probe(&kept).is_ok());
+        std::fs::remove_file(&kept).unwrap();
+        std::fs::remove_dir_all(&request.path).unwrap();
     }
 
     #[test]
