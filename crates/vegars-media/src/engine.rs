@@ -17,14 +17,15 @@
 //! samples that really reached the audio device.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{FromSample, SampleFormat, SizedSample};
+use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use serde::{Deserialize, Serialize};
 use vegars_core::{AudioSource, Project, Time};
 
 use crate::error::MediaError;
@@ -297,32 +298,61 @@ impl Drop for Core {
     }
 }
 
-/// The audio engine: a [`Core`] playing through the default output device.
+/// A device the sound can be played on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDevice {
+    /// What the system knows it by, from one session to the next.
+    pub id: String,
+    /// What the user knows it by.
+    pub name: String,
+}
+
+/// The devices the sound can be played on now.
+pub fn output_devices() -> Vec<OutputDevice> {
+    let devices = cpal::default_host().output_devices().into_iter().flatten();
+    let known = devices.filter_map(|device| {
+        let name = device.description().ok()?.name().to_owned();
+        Some(OutputDevice { id: device.id().ok()?.to_string(), name })
+    });
+    known.collect()
+}
+
+/// The audio engine: a [`Core`] playing through an output device.
 pub struct AudioEngine {
     core: Core,
+    /// Set by the device thread when it will not play any more.
+    lost: Arc<AtomicBool>,
     /// Keeps the device stream alive.
     _stream: cpal::Stream,
 }
 
 impl AudioEngine {
-    /// Open the default audio output device and start the mixer.
-    pub fn new() -> Result<Self, MediaError> {
+    /// Open an output device, the default one of the system for `None`, and
+    /// start the mixer.
+    pub fn open(device: Option<&OutputDevice>) -> Result<Self, MediaError> {
         let unavailable = |error: &dyn std::fmt::Display| MediaError::AudioOutput(error.to_string());
-        let device = cpal::default_host().default_output_device().ok_or_else(|| unavailable(&"no output device"))?;
+        let host = cpal::default_host();
+        let device = match device {
+            Some(chosen) => chosen.id.parse().ok().and_then(|id| host.device_by_id(&id)),
+            None => host.default_output_device(),
+        };
+        let device = device.ok_or_else(|| unavailable(&"no output device"))?;
         let supported = device.default_output_config().map_err(|error| unavailable(&error))?;
         let format = supported.sample_format();
         let config: cpal::StreamConfig = supported.into();
         let (core, output) = Core::start(config.sample_rate, usize::from(config.channels));
+        let lost = Arc::new(AtomicBool::new(false));
 
+        let on_loss = Arc::clone(&lost);
         let stream = match format {
-            SampleFormat::F32 => build_stream::<f32>(&device, config, output),
-            SampleFormat::I16 => build_stream::<i16>(&device, config, output),
-            SampleFormat::U16 => build_stream::<u16>(&device, config, output),
-            SampleFormat::I32 => build_stream::<i32>(&device, config, output),
+            SampleFormat::F32 => build_stream::<f32>(&device, config, output, on_loss),
+            SampleFormat::I16 => build_stream::<i16>(&device, config, output, on_loss),
+            SampleFormat::U16 => build_stream::<u16>(&device, config, output, on_loss),
+            SampleFormat::I32 => build_stream::<i32>(&device, config, output, on_loss),
             other => Err(MediaError::AudioOutput(format!("unsupported sample format {other}"))),
         }?;
         stream.play().map_err(|error| unavailable(&error))?;
-        Ok(Self { core, _stream: stream })
+        Ok(Self { core, lost, _stream: stream })
     }
 
     pub fn core(&self) -> &Core {
@@ -332,19 +362,36 @@ impl AudioEngine {
     pub fn core_mut(&mut self) -> &mut Core {
         &mut self.core
     }
+
+    /// Whether the device has gone, or is no longer the default one it was
+    /// opened as: nothing is heard until another engine is opened.
+    pub fn is_lost(&self) -> bool {
+        self.lost.load(Ordering::Acquire)
+    }
+}
+
+/// Whether nothing more is played after an error of the device thread.
+fn ends_playback(error: ErrorKind) -> bool {
+    !matches!(error, ErrorKind::Xrun | ErrorKind::RealtimeDenied | ErrorKind::DeviceChanged)
 }
 
 fn build_stream<T: SizedSample + FromSample<f32>>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
     mut output: Output,
+    lost: Arc<AtomicBool>,
 ) -> Result<cpal::Stream, MediaError> {
     device
         .build_output_stream(
             config,
             move |data: &mut [T], _: &cpal::OutputCallbackInfo| output.fill(data),
-            // Reported by the device thread; playback carries on when it can.
-            |error| tracing::error!(%error, "audio output"),
+            // Reported by the device thread.
+            move |error| {
+                tracing::error!(%error, "audio output");
+                if ends_playback(error.kind()) {
+                    lost.store(true, Ordering::Release);
+                }
+            },
             None,
         )
         .map_err(|error| MediaError::AudioOutput(error.to_string()))
@@ -486,5 +533,25 @@ mod tests {
         let mut buffer = [0.7_f32; 64];
         output.fill(&mut buffer);
         assert!(buffer.iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn a_device_that_goes_ends_playback_but_a_late_block_does_not() {
+        assert!(ends_playback(ErrorKind::DeviceNotAvailable) && ends_playback(ErrorKind::StreamInvalidated));
+        assert!(!ends_playback(ErrorKind::Xrun) && !ends_playback(ErrorKind::RealtimeDenied));
+    }
+
+    #[test]
+    fn listed_devices_can_be_opened_by_their_identifier() {
+        // None on the machines that run the tests of the repository.
+        for device in output_devices() {
+            assert!(device.id.parse::<cpal::DeviceId>().is_ok(), "{device:?}");
+            // It may be in use by another application.
+            if let Ok(engine) = AudioEngine::open(Some(&device)) {
+                assert!(!engine.is_lost());
+            }
+        }
+        let gone = OutputDevice { id: "wasapi:unplugged".to_owned(), name: "Casque".to_owned() };
+        assert!(AudioEngine::open(Some(&gone)).is_err());
     }
 }

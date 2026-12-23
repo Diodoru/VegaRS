@@ -13,7 +13,7 @@ use vegars_core::{
     ProjectSettings, Time, Track, TrackId, TrackKind,
 };
 
-use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, Peaks, ProxyLibrary};
+use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, OutputDevice, Peaks, ProxyLibrary};
 
 use crate::demo;
 use crate::import::{self, Part, Placement};
@@ -171,6 +171,11 @@ impl Editor {
     /// Replace the playback clock, typically by the audio engine.
     pub fn set_clock(&mut self, clock: Box<dyn Clock>) {
         self.clock = clock;
+    }
+
+    /// Play on `device`, or on the default one of the system.
+    pub fn choose_output(&mut self, now: Instant, device: Option<OutputDevice>) {
+        self.clock.choose_output(now, device);
     }
 
     /// Start over with an empty project, keeping the clock and the media library.
@@ -824,7 +829,10 @@ impl Editor {
     /// Advance transport state; call once per frame. Playback pauses when it
     /// reaches the start of the timeline in reverse or the end of the project.
     pub fn tick(&mut self, now: Instant) {
-        self.clock.sync(&self.project, &self.library);
+        self.clock.sync(now, &self.project, &self.library);
+        if let Some(notice) = self.clock.take_notice() {
+            self.status = notice;
+        }
         let (Some(position), Some(origin)) = (self.clock.position(now), self.clock.origin()) else {
             return;
         };
