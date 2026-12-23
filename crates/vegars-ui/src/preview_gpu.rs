@@ -57,6 +57,8 @@ pub struct PreviewRenderer {
     state: RenderState,
     compositor: Compositor,
     frames: FrameCache,
+    /// Draw the project without its effects.
+    pub without_effects: bool,
     texture: Option<egui::TextureId>,
     /// The video scopes and their textures, in the order of [`ScopeKind::ALL`];
     /// made the first time they are shown.
@@ -67,7 +69,14 @@ impl PreviewRenderer {
     /// A renderer drawing with the device of the window.
     pub fn new(state: &RenderState) -> Self {
         let compositor = Compositor::new(state.device.clone(), state.queue.clone());
-        Self { state: state.clone(), compositor, frames: FrameCache::default(), texture: None, scopes: None }
+        Self {
+            state: state.clone(),
+            compositor,
+            frames: FrameCache::default(),
+            without_effects: false,
+            texture: None,
+            scopes: None,
+        }
     }
 
     /// A renderer for another monitor of the same window.
@@ -165,6 +174,7 @@ impl PreviewRenderer {
         let size = output_size((settings.width, settings.height), available);
         let recreated = self.compositor.resize(size.0, size.1);
         let scene = build_scene(project, time);
+        let scene = if self.without_effects { scene.without_effects() } else { scene };
         let mut frames = CachedFrames { project, cache: &self.frames, proxies, reverse };
         self.compositor.render(&scene, &mut frames, size.1 as f32 / settings.height.max(1) as f32);
 

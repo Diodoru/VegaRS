@@ -89,6 +89,26 @@ pub struct Scene {
     pub tracks: Vec<TrackScene>,
 }
 
+impl Scene {
+    /// The scene before any effect: no grade, no LUT, no blur, no adjustment.
+    /// Keys and masks stay, for they make the picture rather than its look.
+    pub fn without_effects(mut self) -> Self {
+        let strip = |layer: &mut Layer| {
+            layer.fx = VideoFx { key: layer.fx.key, mask: layer.fx.mask, ..Default::default() };
+            layer.lut = None;
+        };
+        for track in &mut self.tracks {
+            track.adjustments.clear();
+            track.layers.iter_mut().for_each(strip);
+            if let Some(transition) = &mut track.transition {
+                strip(&mut transition.outgoing);
+                strip(&mut transition.incoming);
+            }
+        }
+        self
+    }
+}
+
 fn hash(mut value: u64) -> u64 {
     value ^= value >> 33;
     value = value.wrapping_mul(0xFF51_AFD7_ED55_8CCD);
@@ -451,5 +471,25 @@ mod tests {
         vegars_core::ops::set_track_envelope_point(&mut project, track, kind, None, point).unwrap();
         assert_eq!(build_scene(&project, Time::ZERO).tracks[0].level, 0.5);
         assert_eq!(build_scene(&project, Time::from_secs(5)).tracks[0].level, 0.25);
+    }
+
+    #[test]
+    fn a_scene_without_effects_keeps_its_keys_and_masks() {
+        let mut project = Project::new("test");
+        let tracks = ["Réglages", "V"].map(|name| project.add_track(TrackKind::Video, name));
+        let content = EventContent::Adjustment;
+        ops::insert_generated(&mut project, tracks[0], "r", Time::ZERO, secs(5.0), content).unwrap();
+        let content = EventContent::default_solid_color();
+        let id = ops::insert_generated(&mut project, tracks[1], "c", Time::ZERO, secs(5.0), content).unwrap();
+        let mut kept = VideoFx::default();
+        (kept.key.enabled, kept.mask.shape) = (true, vegars_core::MaskShape::Ellipse);
+        let lut = Some(vegars_core::LutUse { id: project.add_lut("a.cube".into()), amount: 1.0 });
+        project.event_mut(id).unwrap().fx = VideoFx { exposure: 1.0, blur: 5.0, lut, ..kept };
+        let scene = build_scene(&project, secs(1.0));
+        assert!(scene.tracks[0].layers[0].lut.is_some() && !scene.tracks[1].adjustments.is_empty());
+        let bare = scene.clone().without_effects();
+        assert_eq!((bare.tracks[0].layers[0].fx, &bare.tracks[0].layers[0].lut), (kept, &None));
+        assert!(bare.tracks[1].adjustments.is_empty());
+        assert_eq!(bare.tracks[0].layers[0].content, scene.tracks[0].layers[0].content);
     }
 }
