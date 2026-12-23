@@ -238,30 +238,67 @@ pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResu
 /// Toggle reverse playback of the given events. The rest of their groups goes
 /// the same way as them.
 pub fn reverse_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    let clips = clips_of(project, ids);
     for_each_event(project, ids, |event| event.reversed = !event.reversed)?;
-    follow_in_groups(project, ids, |event, model| event.reversed = model.reversed);
+    play_as_one(project, &clips, ids);
     Ok(())
 }
 
 /// Bring the given events, and their groups, back to normal speed. Their length
 /// is kept, so they show more or less of their source.
 pub fn reset_rate(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
+    let clips = clips_of(project, ids);
     for_each_event(project, ids, |event| event.rate = 1.0)?;
-    follow_in_groups(project, ids, |event, model| event.rate = model.rate);
+    play_as_one(project, &clips, ids);
     Ok(())
 }
 
-/// Change the events grouped with those of `ids`, not listed themselves, after
-/// the first one that is: the picture and the sounds of a clip play as one.
-pub(crate) fn follow_in_groups(project: &mut Project, ids: &[EventId], change: impl Fn(&mut Event, &Event)) {
-    let listed: HashSet<EventId> = ids.iter().copied().collect();
-    for id in ids {
-        let Some(model) = project.event(*id).filter(|event| event.group.is_some()).cloned() else { continue };
-        for member in project.expand_groups(&[*id]).into_iter().filter(|member| !listed.contains(member)) {
-            if let Ok(event) = project.event_mut(member) {
-                if !event.content.is_generated() {
-                    change(event, &model);
-                }
+/// The groups of `ids` before their speed or their direction changes: for each,
+/// the first of its events that is in `ids`, then its other events.
+pub(crate) fn clips_of(project: &Project, ids: &[EventId]) -> Vec<(Event, Vec<Event>)> {
+    let mut seen = HashSet::new();
+    let footage = |id: EventId| project.event(id).filter(|event| !event.content.is_generated()).cloned();
+    let first =
+        ids.iter().filter_map(|id| footage(*id)).filter(|event| event.group.is_some_and(|group| seen.insert(group)));
+    let first: Vec<Event> = first.collect();
+    let others = |event: &Event| project.expand_groups(&[event.id]).into_iter().skip(1).filter_map(footage).collect();
+    first.into_iter().map(|event| (event.clone(), others(&event))).collect()
+}
+
+/// Where the source would be at the time zero of the timeline, for events that
+/// play it at the same rate in the same direction: what two of them have to
+/// keep between them to stay in time.
+fn anchor(event: &Event) -> Time {
+    if event.reversed {
+        event.source_offset + event.end().scale(event.rate)
+    } else {
+        event.source_offset - event.start.scale(event.rate)
+    }
+}
+
+/// Have the events grouped with one whose speed or direction changed do the
+/// same: the picture and the sounds of a clip play as one. `clips` is how they
+/// were. Those of one recording keep the lead or the delay they had, even when
+/// they do not start or end together. Others of `ids` that did not play along
+/// were changed on their own.
+pub(crate) fn play_as_one(project: &mut Project, clips: &[(Event, Vec<Event>)], ids: &[EventId]) {
+    for (before, others) in clips {
+        let Some(after) = project.event(before.id).cloned() else { continue };
+        for other in others {
+            let along = other.media.is_some()
+                && other.media == before.media
+                && (other.rate - before.rate).abs() < 1e-9
+                && other.reversed == before.reversed
+                && other.velocity.is_empty()
+                && before.velocity.is_empty();
+            if !along && ids.contains(&other.id) {
+                continue;
+            }
+            let Ok(event) = project.event_mut(other.id) else { continue };
+            (event.rate, event.reversed) = (after.rate, after.reversed);
+            if along {
+                let lead = anchor(other) - anchor(before);
+                event.source_offset += anchor(&after) + lead - anchor(event);
             }
         }
     }
@@ -701,5 +738,39 @@ mod tests {
         project.ignore_groups = true;
         reverse_events(&mut project, &ids[..1]).unwrap();
         assert_eq!(states(&project), [(1.0, true), (1.0, false), (1.0, false)]);
+    }
+
+    #[test]
+    fn streams_that_do_not_end_together_stay_in_time() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(100.0), None, None);
+        // The sound starts a second before the picture and ends two after it,
+        // and was moved by 0.2 s on purpose.
+        let ids = [(video, 10.0, 20.0, 30.0), (audio, 9.0, 22.0, 28.2)].map(|(track, start, end, source)| {
+            let (start, length, source_offset) = (secs(start), secs(end - start), secs(source));
+            let spec = crate::EventSpec { name: "p".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        });
+        group_events(&mut project, &ids).unwrap();
+        for id in ids {
+            project.event_mut(id).unwrap().rate = 2.0;
+        }
+        let gap = |project: &Project, time: f64| {
+            let [picture, sound] = ids.map(|id| project.event(id).unwrap().source_time_at(secs(time)));
+            (sound - picture).as_secs_f64()
+        };
+        let before = gap(&project, 15.0);
+        assert!((before - 0.2).abs() < 1e-6, "{before}");
+        // From the picture, from the sound, or with both selected.
+        for selected in [&ids[..1], &ids[1..], &ids[..]] {
+            let mut project = project.clone();
+            for edit in [reverse_events, reset_rate, reverse_events] {
+                edit(&mut project, selected).unwrap();
+                for time in [10.0, 14.0, 19.0] {
+                    assert!((gap(&project, time) - before).abs() < 1e-6, "{} at {time}", gap(&project, time));
+                }
+            }
+        }
     }
 }
