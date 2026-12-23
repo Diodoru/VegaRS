@@ -18,6 +18,10 @@ pub enum FileAction {
     SaveAs,
     ImportSubtitles,
     ExportSubtitles,
+    /// Add files to the project media.
+    ImportMedia,
+    /// Copy the project and its files to a folder.
+    Collect,
     /// "Rendre en tant que...": export the project to a video file.
     Render,
 }

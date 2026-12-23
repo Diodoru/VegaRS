@@ -74,6 +74,11 @@ impl EntryKind {
 }
 
 /// Kind of a media file, from its extension.
+/// The extensions of the files that can be imported.
+pub fn media_extensions() -> Vec<&'static str> {
+    [&VIDEO_EXTENSIONS[..], &AUDIO_EXTENSIONS, &IMAGE_EXTENSIONS].concat()
+}
+
 pub fn kind_of(path: &Path) -> EntryKind {
     EntryKind::of_file(path)
 }

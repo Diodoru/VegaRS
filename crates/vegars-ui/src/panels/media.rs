@@ -30,6 +30,15 @@ pub enum ViewMode {
 #[derive(Default)]
 pub struct MediaPanelState {
     pub view: ViewMode,
+    /// Only the media whose name holds this are shown.
+    search: String,
+}
+
+/// Whether a media is one of those searched for: its name or its folder holds
+/// every word of `search`.
+fn matches(media: &MediaSource, search: &str) -> bool {
+    let text = format!("{} {}", media.name, media.path.display()).to_lowercase();
+    search.to_lowercase().split_whitespace().all(|word| text.contains(word))
 }
 
 /// Size of a cell of the grid view.
@@ -100,10 +109,19 @@ fn grid_cell(ui: &mut Ui, editor: &Editor, media: &MediaSource, offline: bool) -
 
 pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     let panel = ui.available_rect_before_wrap();
+    let mut to_import = false;
     ui.horizontal_wrapped(|ui| {
         ui.selectable_value(&mut state.view, ViewMode::Grid, "Grille").on_hover_text("Vue en vignettes");
         ui.selectable_value(&mut state.view, ViewMode::List, "Liste").on_hover_text("Vue détaillée");
         ui.separator();
+        if ui.button("Importer...").on_hover_text("Ajouter un ou plusieurs fichiers aux médias du projet").clicked() {
+            to_import = true;
+        }
+        let search = egui::TextEdit::singleline(&mut state.search).hint_text("Rechercher").desired_width(110.0);
+        ui.add(search).on_hover_text("Par nom ou par dossier");
+        if !state.search.is_empty() && ui.small_button("Effacer").clicked() {
+            state.search.clear();
+        }
         if ui
             .button("Générer des clips de test")
             .on_hover_text("Ajoute quatre clips vidéo et leur audio groupé à la fin de la timeline")
@@ -134,7 +152,11 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
         if editor.project.media.is_empty() {
             ui.weak("Aucun média. Double-cliquez sur un fichier de l'explorateur ou déposez-le ici.");
         }
-        let media_list = editor.project.media.clone();
+        let mut media_list = editor.project.media.clone();
+        media_list.retain(|media| matches(media, &state.search));
+        if media_list.is_empty() && !editor.project.media.is_empty() {
+            ui.weak("Aucun média ne correspond à la recherche.");
+        }
         let mut entry = |response: Response, media: &MediaSource| {
             let asset = editor.library.get(&media.path);
             let state = match &asset {
@@ -200,6 +222,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
     if let Some(id) = to_remove {
         editor.apply_with("Retirer un média du projet", move |project| ops::remove_media(project, &[id]));
     }
+    if to_import {
+        editor.ask_media_to_import();
+    }
     if to_relink.is_some() {
         editor.relinks.requested = to_relink;
     }
@@ -241,7 +266,12 @@ mod tests {
         fn new(view: ViewMode) -> Self {
             let mut editor = Editor::default();
             editor.project.add_media("Z:/vegars/gone/voix.wav", Time::from_secs(3), None, None);
-            let mut bench = Self { ctx: egui::Context::default(), editor, state: MediaPanelState { view }, time: 0.0 };
+            let mut bench = Self {
+                ctx: egui::Context::default(),
+                editor,
+                state: MediaPanelState { view, ..Default::default() },
+                time: 0.0,
+            };
             bench.frame(vec![]);
             bench
         }
@@ -264,7 +294,7 @@ mod tests {
 
     #[test]
     fn a_media_takes_clicks_as_well_as_drags() {
-        for (view, on_media) in [(ViewMode::Grid, pos2(60.0, 100.0)), (ViewMode::List, pos2(100.0, 50.0))] {
+        for (view, on_media) in [(ViewMode::Grid, pos2(60.0, 120.0)), (ViewMode::List, pos2(100.0, 72.0))] {
             let mut bench = Bench::new(view);
             bench.click(on_media, PointerButton::Primary);
             assert!(!bench.editor.status.starts_with("Import de"), "{view:?}: one click does nothing");
@@ -310,5 +340,16 @@ mod tests {
         assert_eq!(describe(get(sound), &project), "00:00:03:00   audio 48000 Hz");
         assert_eq!(media_kind(get(photo)), EntryKind::Image);
         assert_eq!(describe(get(photo), &project), "image 1920×1080");
+    }
+
+    #[test]
+    fn media_are_found_by_name_and_folder() {
+        let mut project = Project::new("test");
+        let id = project.add_media("D:/Rushes/Été/Plage_01.MP4", Time::from_secs(1), None, None);
+        let media = project.media(id).unwrap();
+        for found in ["", "plage", "été 01", " PLAGE  rushes "] {
+            assert!(matches(media, found), "{found:?}");
+        }
+        assert!(!matches(media, "plage 02"));
     }
 }
