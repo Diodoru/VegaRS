@@ -27,7 +27,7 @@ pub fn cut_ranges(
     let source = project.track(track).ok_or(EditError::TrackNotFound(track))?;
     let ranges = merge_spans(ranges.iter().copied().filter(|(start, end)| start < end).collect());
     let touched = source.events.iter().filter(|event| ranges.iter().any(|(a, b)| event.start < *b && event.end() > *a));
-    let touched = project.expand_groups(&touched.map(|event| event.id).collect::<Vec<_>>());
+    let touched = project.whole_groups(&touched.map(|event| event.id).collect::<Vec<_>>());
     if touched.is_empty() {
         return Err(EditError::NothingToDo("no event to cut"));
     }
@@ -55,7 +55,7 @@ fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: 
     let of_track: Vec<EventId> =
         project.track(track).into_iter().flat_map(|track| &track.events).map(|event| event.id).collect();
     let of_track: Vec<EventId> = of_track.into_iter().filter(|id| overlaps(project, id)).collect();
-    let mut ids = project.expand_groups(&of_track);
+    let mut ids = project.whole_groups(&of_track);
     ids.retain(|id| overlaps(project, id));
     for at in [to, from] {
         let cut = |id: &EventId| project.event(*id).is_some_and(|event| event.start < at && at < event.end());

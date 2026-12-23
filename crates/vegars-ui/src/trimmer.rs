@@ -209,6 +209,7 @@ impl Trimmer {
             | Action::Undo
             | Action::Redo
             | Action::ToggleAutoRipple
+            | Action::ToggleIgnoreGroups
             | Action::ToggleSnapping
             | Action::ToggleEnvelopes => return false,
             // The timeline must not change behind the back of a user who is
