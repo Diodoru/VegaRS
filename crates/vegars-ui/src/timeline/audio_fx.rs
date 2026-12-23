@@ -5,6 +5,7 @@ use egui::{RichText, Ui};
 use vegars_core::{AudioFx, Edit, EqBand, TrackId, TrackKind};
 
 use crate::editor::Editor;
+use crate::panels::edit_slider;
 use crate::theme;
 
 /// Kind of gesture, for merging the edits of a drag into one undo step.
@@ -34,7 +35,7 @@ impl Row<'_> {
         range: std::ops::RangeInclusive<f32>,
     ) {
         self.ui.label(name);
-        let response = self.ui.add(slider(egui::Slider::new(value, range)));
+        let response = self.ui.add(slider(edit_slider(value, range)));
         self.ended |= response.drag_stopped() || response.lost_focus();
         self.ui.end_row();
     }
@@ -84,8 +85,8 @@ fn contents(ui: &mut Ui, fx: &mut AudioFx, others: &[(TrackId, String)]) -> bool
                 row.ui.label(name);
                 row.ui.horizontal(|ui| {
                     ui.spacing_mut().slider_width = 90.0;
-                    let gain = ui.add(egui::Slider::new(gain_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1));
-                    let place = egui::Slider::new(frequency, frequencies).logarithmic(true);
+                    let gain = ui.add(edit_slider(gain_db, -18.0..=18.0).suffix(" dB").fixed_decimals(1));
+                    let place = edit_slider(frequency, frequencies).logarithmic(true);
                     let place = ui.add(place.suffix(" Hz").fixed_decimals(0));
                     row.ended |= [gain, place].iter().any(|response| response.drag_stopped() || response.lost_focus());
                 });
