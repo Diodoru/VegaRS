@@ -139,6 +139,17 @@ pub fn make_uneven_video(name: &str) -> Option<PathBuf> {
     run_ffmpeg(name, &[arguments.as_slice(), &coding].concat())
 }
 
+/// Two seconds of red, a hole of three seconds, two seconds of blue. With
+/// `uneven`, frames also come at irregular times.
+pub fn make_held_video(name: &str, uneven: bool) -> Option<PathBuf> {
+    let source =
+        "color=red:size=160x90:rate=30:duration=2[r];color=blue:size=160x90:rate=30:duration=2[b];[r][b]concat";
+    let shake = if uneven { "+0.011*mod(N\\,3)" } else { "" };
+    let times = format!("{source},settb=1/90000,setpts='(N/30+gte(N\\,60)*3{shake})/TB'");
+    let arguments = ["-filter_complex", &times, "-fps_mode", "passthrough", "-enc_time_base", "1:90000"];
+    run_ffmpeg(name, &[arguments.as_slice(), &["-pix_fmt", "yuv420p", "-c:v", "libx264"]].concat())
+}
+
 /// One second of H.264 video in 4:4:4, which GPUs do not decode.
 pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=1";

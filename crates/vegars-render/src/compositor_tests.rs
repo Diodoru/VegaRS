@@ -84,7 +84,16 @@ fn media(id: u64) -> Layer {
 }
 
 fn frame(width: u32, height: u32, layout: PixelLayout, planes: Vec<Vec<u8>>) -> Arc<VideoFrame> {
-    Arc::new(VideoFrame { width, height, layout, matrix: ColorMatrix::Bt709, full_range: false, planes, index: 0 })
+    Arc::new(VideoFrame {
+        width,
+        height,
+        layout,
+        matrix: ColorMatrix::Bt709,
+        full_range: false,
+        planes,
+        index: 0,
+        end: 1,
+    })
 }
 
 const ORANGE: [f32; 3] = [0.8, 0.4, 0.1];
