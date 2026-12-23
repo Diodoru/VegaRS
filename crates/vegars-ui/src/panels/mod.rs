@@ -1,6 +1,7 @@
 //! Contents of the dockable tabs other than the timeline.
 
 pub mod explorer;
+pub mod handles;
 pub mod keys;
 pub mod looks;
 pub mod media;
