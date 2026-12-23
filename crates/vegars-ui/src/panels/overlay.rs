@@ -1,11 +1,12 @@
-//! What is edited right on the preview: the mask of the selected event, and the
-//! colour to key, picked in its picture.
+//! What is edited right on the preview: the mask of the selected event, the
+//! colour to key, picked in its picture, or else its place ([`handles`]).
 
 use std::time::Instant;
 
 use egui::{pos2, CursorIcon, Pos2, Rect, Sense, Stroke, Ui};
 use vegars_core::{Event, EventContent, Mask, MaskShape, Project, Time, Transform2D, VideoFx};
 
+use super::handles;
 use super::looks::Grading;
 use super::video_fx::selected_video_events;
 use crate::editor::Editor;
@@ -16,9 +17,9 @@ use crate::theme;
 const GRAB: f32 = 9.0;
 
 /// Where the picture of an event is on the monitor.
-struct Placed {
+pub(super) struct Placed {
     /// The frame of the project on the screen.
-    frame: Rect,
+    pub frame: Rect,
     /// From the picture to the frame, both `-1..=1` (see [`Transform2D::matrix`]).
     matrix: [[f32; 3]; 2],
     /// Aspect ratio of the picture.
@@ -26,7 +27,7 @@ struct Placed {
 }
 
 impl Placed {
-    fn new(project: &Project, event: &Event, time: Time, frame: Rect) -> Self {
+    pub fn new(project: &Project, event: &Event, time: Time, frame: Rect) -> Self {
         let frame_aspect = project.settings.width as f32 / project.settings.height.max(1) as f32;
         let video = event.media.and_then(|id| project.media(id)).and_then(|media| media.video);
         let aspect = video.map_or(frame_aspect, |video| video.width as f32 / video.height.max(1) as f32);
@@ -37,7 +38,7 @@ impl Placed {
     }
 
     /// `uv` goes from `[0, 0]`, the top left corner of the picture, to `[1, 1]`.
-    fn to_screen(&self, uv: [f32; 2]) -> Pos2 {
+    pub fn to_screen(&self, uv: [f32; 2]) -> Pos2 {
         let [x, y] = uv.map(|value| value * 2.0 - 1.0);
         let [fx, fy] = self.matrix.map(|[a, b, t]| a * x + b * y + t);
         pos2(
@@ -46,7 +47,7 @@ impl Placed {
         )
     }
 
-    fn to_picture(&self, pos: Pos2) -> [f32; 2] {
+    pub fn to_picture(&self, pos: Pos2) -> [f32; 2] {
         let offset = pos - self.frame.center();
         let [[a, b, tx], [c, d, ty]] = self.matrix;
         let (x, y) = (offset.x / self.frame.width() * 2.0 - tx, offset.y / self.frame.height() * 2.0 - ty);
@@ -114,18 +115,21 @@ pub fn show(ui: &Ui, editor: &mut Editor, frame: Rect, now: Instant, renderer: O
         editor.picking_color = None;
     }
     let playhead = editor.playhead(now);
-    let Some(grading) = Grading::new(editor, selected_video_events(editor), now) else {
+    let grading = Grading::new(editor, selected_video_events(editor), now);
+    if grading.is_none() {
         editor.picking_color = None;
+    }
+    let Some(grading) = grading.filter(|grading| grading.event.contains(playhead)) else {
+        handles::show(ui, editor, frame, now);
         return;
     };
-    if !grading.event.contains(playhead) {
-        return;
-    }
     let placed = Placed::new(&editor.project, &grading.event, playhead, frame);
     if editor.picking_color == Some(grading.event.id) {
         pick_color(ui, editor, &grading, &placed, playhead, renderer);
     } else if grading.current.mask.shape != MaskShape::None {
         edit_mask(ui, editor, &grading, &placed);
+    } else {
+        handles::show(ui, editor, frame, now);
     }
 }
 

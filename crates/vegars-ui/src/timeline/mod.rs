@@ -71,6 +71,12 @@ impl TimelinePanel {
         editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, overflow);
 
         let hover = self.handle_pointer(ui, editor, &layout, now);
+        let peek = self.interaction.peek();
+        if peek != editor.peek {
+            editor.peek = peek;
+            // The preview may have been drawn before the timeline.
+            ui.ctx().request_repaint();
+        }
         self.paint(ui, editor, &layout, now, hover);
         if let Some(mut rename) = self.renaming.take() {
             if rename.show(ui, editor, &layout) {

@@ -46,12 +46,13 @@ impl Grading {
         FxKey { time: self.cursor.time, fx, interpolation: self.cursor.interpolation }
     }
 
-    /// Give the events these effects. An animated event is edited through its
-    /// keyframes: one is set at the cursor.
+    /// Give the events what changes with these effects; each keeps the rest of
+    /// its own. An animated event is edited through its keyframes: one is set at
+    /// the cursor.
     pub fn change(&self, editor: &mut Editor, fx: VideoFx, control: &str) {
         let id = self.event.id;
         let edit = if self.keys.is_empty() {
-            Edit::SetEventFx { ids: self.ids.clone(), fx }
+            Edit::ChangeEventFx { ids: self.ids.clone(), from: Box::new(self.current), to: Box::new(fx) }
         } else {
             Edit::SetFxKey { id, key: self.key(fx) }
         };

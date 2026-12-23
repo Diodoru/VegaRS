@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use egui::{Modifiers, Pos2};
-use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time};
+use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
 
 use super::envelope::{self, EnvelopeHit};
 use super::headers::format_level;
@@ -17,7 +17,7 @@ use super::layout::Layout;
 use super::markers::{self, MarkHit, Part};
 use super::track_envelope;
 use super::velocity;
-use crate::editor::Editor;
+use crate::editor::{Editor, Peek};
 use crate::snap;
 
 #[derive(Clone, Debug)]
@@ -131,6 +131,42 @@ impl Interaction {
     /// The project to paint: the drag preview if there is one.
     pub fn project<'a>(&'a self, editor: &'a Editor) -> &'a Project {
         self.preview.as_ref().unwrap_or(&editor.project)
+    }
+
+    /// While an edge is dragged, the first or the last picture of the event, on
+    /// its own: neither its fades nor its neighbours hide where it is cut. While
+    /// its content slips, the first one. For a sound, that of the picture it is
+    /// grouped with, if it follows.
+    pub fn peek(&self) -> Option<Peek> {
+        let project = self.preview.as_ref()?;
+        let (id, left) = match self.drag.as_ref()? {
+            Drag::Edge { id, left } => (*id, *left),
+            Drag::Slip { ids, .. } => (*ids.first()?, true),
+            _ => return None,
+        };
+        let dragged = project.event(id)?;
+        let edge = |event: &Event| if left { event.start } else { event.end() };
+        let pictures = project.tracks.iter().filter(|track| track.kind == TrackKind::Video);
+        let mut events = pictures.flat_map(|track| &track.events);
+        let same = |event: &&Event| {
+            event.id == id || event.group.is_some() && event.group == dragged.group && edge(event) == edge(dragged)
+        };
+        let picture = events.find(same)?;
+        let last = picture.end() - project.settings.frame_rate.frame_duration();
+        let time = if left { picture.start } else { last.max(picture.start) };
+        let alone = Event {
+            fade_in: Default::default(),
+            fade_out: Default::default(),
+            envelope: Vec::new(),
+            gain: 1.0,
+            transition: None,
+            ..picture.clone()
+        };
+        let mut shown = project.clone();
+        shown.tracks.clear();
+        let track = shown.add_track(TrackKind::Video, "");
+        shown.track_mut(track).ok()?.insert_event(alone);
+        Some(Peek { project: shown, time })
     }
 
     /// Start a drag at `pos`.
@@ -452,7 +488,7 @@ pub fn cursor_for(hit: Option<Hit>) -> egui::CursorIcon {
 #[cfg(test)]
 mod tests {
     use egui::{pos2, vec2, Rect};
-    use vegars_core::{EventSpec, OverlapKind, TrackKind};
+    use vegars_core::{EventSpec, OverlapKind};
 
     use super::*;
 
@@ -725,6 +761,39 @@ mod tests {
         // Now the sound is a mark to stick to.
         assert_eq!(drag(&mut editor, 10.2, 14.0), [(14.0, 20.0), (10.0, 20.0)]);
         assert_eq!(drag(&mut editor, 14.2, 10.3), [(10.0, 20.0); 2]);
+    }
+
+    #[test]
+    fn the_picture_an_edge_falls_on_is_shown_while_it_is_dragged() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let ids = [0, 2].map(|track| add(&mut editor, track, 10.0, 10.0));
+        let next = add(&mut editor, 0, 18.0, 10.0);
+        editor.set_selection(ids.to_vec());
+        editor.group_selection();
+        let frame = editor.project.settings.frame_rate.frame_duration();
+        let mut interaction = Interaction::default();
+        // By the sound: it is the picture that is shown, without its crossfade.
+        begin(&mut interaction, &mut editor, &layout, (19.8, 2, 40.0), NONE);
+        assert!(interaction.peek().is_none(), "nothing has moved yet");
+        update(&mut interaction, &mut editor, &layout, (21.0, 2, 40.0), NONE);
+        let peek = interaction.peek().unwrap();
+        assert_eq!(peek.time, secs(21.0) - frame);
+        let shown: Vec<EventId> = peek.project.all_events().map(|event| event.id).collect();
+        assert_eq!(shown, [ids[0]]);
+        assert_eq!(peek.project.event(ids[0]).unwrap().end(), secs(21.0));
+        interaction.finish(&mut editor);
+        assert!(interaction.peek().is_none());
+
+        begin(&mut interaction, &mut editor, &layout, (18.2, 0, 40.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (22.0, 0, 40.0), NONE);
+        let peek = interaction.peek().unwrap();
+        assert_eq!((peek.time, peek.project.event(next).is_some()), (secs(22.0), true));
+        // Moving events shows the project as usual.
+        interaction.cancel();
+        begin(&mut interaction, &mut editor, &layout, (25.0, 0, 40.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (30.0, 0, 40.0), NONE);
+        assert!(interaction.peek().is_none());
     }
 
     #[test]
