@@ -8,6 +8,7 @@ pub mod edit;
 pub mod envelope;
 pub mod generated;
 pub mod group;
+pub mod group_edges;
 pub mod marker;
 pub mod media;
 pub mod precompose;
@@ -34,6 +35,7 @@ pub use generated::{
     set_event_transform, set_fx_key, set_transform_key,
 };
 pub use group::{group_events, ungroup_events};
+pub use group_edges::{set_group_fade, stretch_group, trim_group_end, trim_group_start, Edge};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use media::{relink_media, remove_media, unused_media};
 pub use ripple::{delete_events, insert_event, insert_events, merge_spans};

@@ -161,6 +161,7 @@ pub const COMMANDS: &[Command] = &[
     command("trimmer_insert", "Insérer la sélection du Trimmer", Action::InsertFromTrimmer, &[plain(Key::A)]),
     command("snapping", "Aimantation", Action::ToggleSnapping, &[plain(Key::F8)]),
     command("auto_ripple", "Auto-Ripple", Action::ToggleAutoRipple, &[ctrl(Key::L)]),
+    command("ignore_groups", "Ignorer les groupes", Action::ToggleIgnoreGroups, &[ctrl_shift(Key::U)]),
     command("envelopes", "Afficher les enveloppes", Action::ToggleEnvelopes, &[plain(Key::V)]),
     command("marker_1", "Aller au marqueur 1", Action::GoToMarker(1), &[plain(Key::Num1)]),
     command("marker_2", "Aller au marqueur 2", Action::GoToMarker(2), &[plain(Key::Num2)]),
