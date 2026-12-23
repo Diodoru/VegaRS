@@ -6,6 +6,7 @@ use std::sync::Once;
 use ffmpeg_next as ffmpeg;
 use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::media::Type;
+use ffmpeg_next::Rational;
 use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo, TICKS_PER_SECOND};
 
 use crate::error::MediaError;
@@ -51,6 +52,19 @@ fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
     Time::from_ticks((ticks / i128::from(time_base_den.max(1))) as i64)
 }
 
+/// The rate a video was shot at. Frames that are missing lower its average, but
+/// what else a file tells can be its clock, or twice the rate for its fields.
+fn usual_rate(average: Rational, finest: Rational) -> Option<Rational> {
+    let known = |rate: &Rational| rate.numerator() > 0 && rate.denominator() > 0;
+    let (Some(average), Some(finest)) = (Some(average).filter(known), Some(finest).filter(known)) else {
+        return [average, finest].into_iter().find(known);
+    };
+    let ratio = f64::from(finest) / f64::from(average);
+    let whole = ratio.round() >= 2.0 && (ratio - ratio.round()).abs() < 0.01;
+    let plausible = ratio > 1.0 && f64::from(finest) <= 120.0;
+    Some(if plausible && !whole { finest } else { average })
+}
+
 /// Quarter turns clockwise the pictures of `path` ask for.
 fn turns(path: &Path) -> u8 {
     let Ok(mut reader) = VideoReader::open(path) else { return 0 };
@@ -76,9 +90,7 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
         .find_map(|stream| {
             let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
             let video = decoder.decoder().video().ok()?;
-            let rate = [stream.avg_frame_rate(), stream.rate()]
-                .into_iter()
-                .find(|rate| rate.numerator() > 0 && rate.denominator() > 0)?;
+            let rate = usual_rate(stream.avg_frame_rate(), stream.rate())?;
             Some(VideoStreamInfo {
                 width: video.width(),
                 height: video.height(),
@@ -239,5 +251,19 @@ mod tests {
         let result = probe(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_rate_is_the_one_the_video_was_shot_at() {
+        let rate = |average: (i32, i32), finest: (i32, i32)| {
+            usual_rate(Rational::new(average.0, average.1), Rational::new(finest.0, finest.1))
+                .map(|rate| (rate.numerator(), rate.denominator()))
+        };
+        // Holes, a phone whose clock is all it tells, fields, and usual files.
+        assert_eq!(rate((120, 7), (30, 1)), Some((30, 1)));
+        assert_eq!(rate((2953, 100), (90_000, 1)), Some((2953, 100)));
+        assert_eq!(rate((25, 1), (50, 1)), Some((25, 1)));
+        assert_eq!(rate((30_000, 1001), (30_000, 1001)), Some((30_000, 1001)));
+        assert_eq!([rate((0, 1), (24, 1)), rate((0, 1), (0, 1))], [Some((24, 1)), None]);
     }
 }
