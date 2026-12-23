@@ -593,6 +593,9 @@ impl Editor {
                     let in_project = self.project.media.iter().any(|media| media.path == path);
                     self.status = if in_project && self.library.get(&path).is_none() {
                         format!("Média hors ligne : {}", path.display())
+                    } else if self.library.get(&path).is_some() {
+                        // The next opening of the project reads it again.
+                        format!("Lecture interrompue, son incomplet : {}", path.display())
                     } else {
                         format!("Import impossible : {error}")
                     };
