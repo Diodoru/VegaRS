@@ -534,28 +534,33 @@ impl Editor {
     }
 
     pub fn add_track(&mut self, kind: TrackKind) {
-        let (prefix, count) = match kind {
-            TrackKind::Video => ("Vidéo", self.project.tracks.iter().filter(|t| t.kind == kind).count()),
-            TrackKind::Audio => ("Audio", self.project.tracks.iter().filter(|t| t.kind == kind).count()),
+        let name = self.new_track_name(kind);
+        self.apply(Edit::AddTrack { kind, name });
+    }
+
+    fn new_track_name(&self, kind: TrackKind) -> String {
+        let prefix = match kind {
+            TrackKind::Video => "Vidéo",
+            TrackKind::Audio => "Audio",
         };
-        self.apply(Edit::AddTrack { kind, name: format!("{prefix} {}", count + 1) });
+        let count = self.project.tracks.iter().filter(|track| track.kind == kind).count();
+        format!("{prefix} {}", count + 1)
+    }
+
+    /// Put a track at position `to` of the list.
+    pub fn move_track(&mut self, track: TrackId, to: usize) {
+        self.apply_with("Déplacer la piste", move |project| ops::move_track(project, track, to));
     }
 
     pub fn remove_track(&mut self, track: TrackId) {
         self.apply(Edit::RemoveTrack { track });
     }
 
-    /// Insert an adjustment event or a generated media event. It goes on the
-    /// video track at `track_index` if there is one there, on the first video
-    /// track otherwise; at `at` or at the cursor; and lasts as long as the
-    /// time selection, or five seconds without one.
+    /// Insert an adjustment event or a generated media event: on the video track
+    /// at `track_index` if there is room, over the picture otherwise; at `at` or
+    /// at the cursor. It lasts as long as the time selection, or five seconds
+    /// without one.
     pub fn insert_generated(&mut self, content: EventContent, track_index: Option<usize>, at: Option<Time>) {
-        let is_video = |track: &&std::sync::Arc<Track>| track.kind == TrackKind::Video;
-        let wanted = track_index.and_then(|index| self.project.tracks.get(index)).filter(is_video);
-        let Some(track) = wanted.or_else(|| self.project.tracks.iter().find(is_video)).map(|track| track.id) else {
-            self.status = "Aucune piste vidéo : ajoutez-en une d'abord".to_owned();
-            return;
-        };
         let name = match &content {
             EventContent::Adjustment => "Réglage",
             EventContent::SolidColor { .. } => "Couleur unie",
@@ -564,7 +569,21 @@ impl Editor {
         };
         let length = self.time_selection.map_or(Time::from_secs(5), |(start, end)| end - start);
         let start = at.unwrap_or(self.cursor);
-        self.apply(Edit::InsertGenerated { track, name: name.to_owned(), start, length, content });
+        let wanted = track_index.and_then(|index| self.project.tracks.get(index));
+        let wanted = wanted.filter(|track| track.kind == TrackKind::Video && track.is_free(start, start + length));
+        if let Some(track) = wanted.map(|track| track.id) {
+            self.apply(Edit::InsertGenerated { track, name: name.to_owned(), start, length, content });
+            return;
+        }
+        let new_track = self.new_track_name(TrackKind::Video);
+        let label = if content == EventContent::Adjustment {
+            "Insérer un événement de réglage"
+        } else {
+            "Insérer un média généré"
+        };
+        self.apply_with(label, move |project| {
+            ops::insert_over_picture(project, &new_track, name, start, length, content).map(|_| ())
+        });
     }
 
     /// Add a few grouped video/audio placeholder clips after the last event.
@@ -1693,7 +1712,7 @@ mod tests {
         editor.add_track(TrackKind::Video);
         editor.add_track(TrackKind::Audio);
         let names: Vec<&str> = editor.project.tracks.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["Vidéo 1", "Vidéo 2", "Audio 1", "Audio 2"]);
+        assert_eq!(names, vec!["Vidéo 2", "Vidéo 1", "Audio 1", "Audio 2"]);
 
         let removed = editor.project.tracks[1].id;
         editor.remove_track(removed);
@@ -1729,5 +1748,27 @@ mod tests {
         let peak =
             (1..40).map(|step| editor.master_levels(after(t0, f64::from(step) * 0.1))[0]).fold(0.0_f32, f32::max);
         assert!(peak > 0.05);
+    }
+
+    #[test]
+    fn a_title_is_seen_over_the_footage_wherever_it_is_asked_for() {
+        let (mut editor, footage) = editor_with_takes(&[(0.0, 20.0)]);
+        editor.cursor = secs(5.0);
+        let on = editor.project.track_index(editor.project.find_event(footage[0]).unwrap().0.id);
+        // From the menu, then on the very track of the footage.
+        for (track, at) in [(None, None), (on, Some(secs(12.0)))] {
+            editor.insert_generated(EventContent::default_text(), track, at);
+        }
+        let titles: Vec<Time> = editor.project.tracks[0].events.iter().map(|event| event.start).collect();
+        assert_eq!(titles, [secs(5.0), secs(12.0)]);
+        // Where there is room, the track asked for is the right one.
+        let lowest = editor.project.track_index(editor.project.find_event(footage[0]).unwrap().0.id).unwrap();
+        editor.insert_generated(EventContent::default_text(), Some(lowest), Some(secs(30.0)));
+        assert_eq!(editor.project.tracks[lowest].events.len(), 2);
+        // A track and its title are one step.
+        for _ in 0..3 {
+            editor.undo();
+        }
+        assert_eq!(editor.project.all_events().count(), 1);
     }
 }

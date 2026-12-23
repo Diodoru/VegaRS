@@ -35,6 +35,37 @@ pub fn insert_generated(
     Ok(id)
 }
 
+/// Insert a generated event over the picture: on the nearest video track above
+/// all that shows meanwhile, or on a new one called `new_track`. Nothing else
+/// moves, even with auto-ripple on.
+pub fn insert_over_picture(
+    project: &mut Project,
+    new_track: &str,
+    name: &str,
+    start: Time,
+    length: Time,
+    content: EventContent,
+) -> EditResult<EventId> {
+    let start = start.max(Time::ZERO);
+    let videos: Vec<(TrackId, bool)> = project
+        .tracks
+        .iter()
+        .filter(|track| track.kind == TrackKind::Video)
+        .map(|track| (track.id, track.is_free(start, start + length)))
+        .collect();
+    let above = videos.iter().take_while(|(_, free)| *free);
+    let track = match above.last() {
+        // An empty timeline: the lowest track is for the footage to come.
+        Some(_) if videos.iter().all(|(_, free)| *free) => videos[0].0,
+        Some((track, _)) => *track,
+        None => project.add_track_in_front(TrackKind::Video, new_track),
+    };
+    let rippling = std::mem::take(&mut project.auto_ripple);
+    let inserted = insert_generated(project, track, name, start, length, content);
+    project.auto_ripple = rippling;
+    inserted
+}
+
 /// Change the properties of a generated event (colour, text...).
 pub fn set_event_content(project: &mut Project, id: EventId, content: EventContent) -> EditResult<()> {
     let event = project.event_mut(id)?;
@@ -247,5 +278,25 @@ mod tests {
 
         let fx = project.event(id).unwrap().fx;
         assert_eq!((fx.exposure, fx.saturation), (3.0, 0.5));
+    }
+
+    #[test]
+    fn a_title_goes_over_all_that_shows_meanwhile() {
+        let (mut project, footage) = project_with_track();
+        project.auto_ripple = true;
+        project.ripple_scope = crate::RippleScope::AllTracks;
+        add(&mut project, footage, 0.0, 20.0);
+        let after = add(&mut project, footage, 20.0, 5.0);
+        let mut title = |start: f64| {
+            let content = EventContent::default_text();
+            insert_over_picture(&mut project, "Titres", "Titre", secs(start), secs(5.0), content).unwrap()
+        };
+        let ids = [title(2.0), title(10.0), title(4.0)];
+        // The first two share a new track; the third overlaps the first.
+        let track = |id| project.find_event(id).unwrap().0;
+        assert_eq!(ids.map(|id| project.track_index(track(id).id).unwrap()), [1, 1, 0]);
+        assert_eq!((project.tracks.len(), track(ids[0]).name.as_str()), (3, "Titres"));
+        assert!(project.auto_ripple);
+        assert_eq!([ids[0], after].map(|id| span(&project, id)), [(2.0, 7.0), (20.0, 25.0)]);
     }
 }
