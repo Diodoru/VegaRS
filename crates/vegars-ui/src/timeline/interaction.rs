@@ -308,7 +308,11 @@ impl Interaction {
                 let targets = editor.snap_targets(&HashSet::new(), false);
                 let (time, snapped) = editor.snap_time(pointer_time, &targets);
                 self.snap_line = snapped;
-                editor.time_selection = (time != anchor).then_some((anchor.min(time), anchor.max(time)));
+                if time == anchor {
+                    editor.time_selection = None;
+                } else {
+                    editor.choose_range(anchor.min(time), anchor.max(time));
+                }
                 editor.cursor = time;
                 return;
             }
