@@ -206,16 +206,12 @@ fn events_around(project: &Project, ids: &[EventId], at: Time) -> EditResult<Vec
 /// follows it move back to close the gap.
 pub fn trim_start_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
     let mut gaps = Vec::new();
-    let around = events_around(project, ids, at)?;
-    let ripples = ripple::holds_footage(project, &around);
-    for id in around {
+    for id in events_around(project, ids, at)? {
         let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
-        gaps.push(Gap { track: track.id, group: event.group, start: event.start, end: at });
+        gaps.push(Gap::left_by(track.id, event, event.start, at));
         trim_event_start(project, id, at)?;
     }
-    if ripples {
-        ripple::close_gaps(project, &gaps);
-    }
+    ripple::close_gaps(project, &ripple::of_footage(gaps));
     Ok(())
 }
 
@@ -223,16 +219,12 @@ pub fn trim_start_to(project: &mut Project, ids: &[EventId], at: Time) -> EditRe
 /// cursor is removed. With auto-ripple on, what follows closes the gap.
 pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResult<()> {
     let mut gaps = Vec::new();
-    let around = events_around(project, ids, at)?;
-    let ripples = ripple::holds_footage(project, &around);
-    for id in around {
+    for id in events_around(project, ids, at)? {
         let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
-        gaps.push(Gap { track: track.id, group: event.group, start: at, end: event.end() });
+        gaps.push(Gap::left_by(track.id, event, at, event.end()));
         resize_end(project, id, at, false)?;
     }
-    if ripples {
-        ripple::close_gaps(project, &gaps);
-    }
+    ripple::close_gaps(project, &ripple::of_footage(gaps));
     Ok(())
 }
 
