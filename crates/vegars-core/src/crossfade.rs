@@ -4,6 +4,8 @@
 //! moving an event over its neighbour creates the crossfade and moving it
 //! away removes it, with no state to keep in sync.
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::event::Event;
@@ -93,12 +95,33 @@ pub fn event_gain_at(track: &Track, id: EventId, time: Time) -> Option<f32> {
 /// Like [`event_gain_at`], leaving out the crossfade towards `incoming`: a
 /// transition takes care of that one.
 fn gain_at(track: &Track, id: EventId, time: Time, incoming: Option<EventId>) -> Option<f32> {
-    let event = track.event(id)?;
-    let mut gain = event.fade_gain_at(time);
-    if gain == 0.0 {
+    let index = track.events.iter().position(|event| event.id == id)?;
+    let event = &track.events[index];
+    if !event.contains(time) {
         return Some(0.0);
     }
-    for overlap in compute_overlaps(&track.events) {
+    // Only what is under `time` too can have a say in it.
+    let started = track.events.partition_point(|other| other.start <= time);
+    let others = track.events[..started].iter().enumerate();
+    let overlaps =
+        others.filter(|(position, other)| *position != index && time < other.end()).filter_map(|(position, other)| {
+            if position < index {
+                overlap_of(other, event)
+            } else {
+                overlap_of(event, other)
+            }
+        });
+    Some(gain_with(event, time, incoming, overlaps))
+}
+
+/// The gain of `event` at `time`, given its overlaps with its neighbours.
+fn gain_with(event: &Event, time: Time, incoming: Option<EventId>, overlaps: impl Iterator<Item = Overlap>) -> f32 {
+    let id = event.id;
+    let mut gain = event.fade_gain_at(time);
+    if gain == 0.0 {
+        return 0.0;
+    }
+    for overlap in overlaps {
         let replaced = overlap.kind == OverlapKind::Crossfade && Some(overlap.incoming) == incoming;
         if !overlap.contains(time) || replaced {
             continue;
@@ -111,11 +134,23 @@ fn gain_at(track: &Track, id: EventId, time: Time, incoming: Option<EventId>) ->
             OverlapKind::Crossfade if overlap.outgoing == id => {
                 gain *= event.fade_out.curve.eval(1.0 - progress);
             }
-            OverlapKind::PunchIn if overlap.outgoing == id => return Some(0.0),
+            OverlapKind::PunchIn if overlap.outgoing == id => return 0.0,
             _ => {}
         }
     }
-    Some(gain)
+    gain
+}
+
+/// The overlaps of a whole track, by event: for asking the gain of many of them
+/// at many instants, as drawing a timeline does.
+pub struct TrackOverlaps(HashMap<EventId, Vec<Overlap>>);
+
+impl TrackOverlaps {
+    /// The same as [`event_gain_at`] for an event of the track.
+    pub fn gain_at(&self, event: &Event, time: Time) -> f32 {
+        let overlaps = self.0.get(&event.id).map_or(&[][..], Vec::as_slice);
+        gain_with(event, time, None, overlaps.iter().copied())
+    }
 }
 
 impl Track {
@@ -136,6 +171,17 @@ impl Track {
                 gains: [gain(overlap.outgoing), gain(overlap.incoming)],
             })
         })
+    }
+
+    /// The overlaps of the track, by event.
+    pub fn overlaps_by_event(&self) -> TrackOverlaps {
+        let mut by_event: HashMap<EventId, Vec<Overlap>> = HashMap::new();
+        for overlap in self.overlaps() {
+            for id in [overlap.outgoing, overlap.incoming] {
+                by_event.entry(id).or_default().push(overlap);
+            }
+        }
+        TrackOverlaps(by_event)
     }
 
     /// Automatic crossfades and punch-ins between the events of the track.
@@ -256,5 +302,28 @@ mod tests {
         assert_eq!(event_gain_at(track, outer, secs(4.0)), Some(0.0));
         assert_eq!(event_gain_at(track, inner, secs(4.0)), Some(1.0));
         assert_eq!(event_gain_at(track, outer, secs(6.0)), Some(1.0));
+    }
+
+    #[test]
+    fn both_ways_of_asking_for_a_gain_agree() {
+        let (mut project, track) = project_with_track();
+        // Crossfades, a punch-in, two events starting together, three at once.
+        for (start, length) in [(0.0, 6.0), (4.0, 6.0), (5.0, 8.0), (20.0, 10.0), (22.0, 2.0), (40.0, 3.0), (40.0, 7.0)]
+        {
+            let id = add(&mut project, track, start, length);
+            let event = project.event_mut(id).unwrap();
+            (event.fade_in.length, event.fade_in.curve) = (secs(0.5), FadeCurve::Smooth);
+        }
+        let track = project.track(track).unwrap();
+        let overlaps = track.overlaps_by_event();
+        // The reference: every overlap of the track, one after the other.
+        let reference = |event: &Event, time| gain_with(event, time, None, compute_overlaps(&track.events).into_iter());
+        for event in &track.events {
+            for time in (0..500).map(|tenth| secs(f64::from(tenth) / 10.0)) {
+                let expected = reference(event, time);
+                assert_eq!(event_gain_at(track, event.id, time), Some(expected), "{} at {time:?}", event.id);
+                assert_eq!(overlaps.gain_at(event, time), expected);
+            }
+        }
     }
 }
