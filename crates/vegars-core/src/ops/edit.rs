@@ -15,18 +15,23 @@ use crate::time::Time;
 /// (positive = down). Group members move together. The move is clamped so
 /// that no event starts before zero.
 ///
+/// Only the events of the kind of the first one change track: a picture goes to
+/// another video track while its sounds stay on theirs.
+///
 /// Dropping an event over a neighbour needs no extra step: the overlap is
 /// reported as an automatic crossfade by [`crate::crossfade`]. With
 /// auto-ripple on, events downstream of the moved ones follow by `delta`.
 pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_delta: i32) -> EditResult<()> {
     let ids = project.expand_groups(ids);
-    if ids.is_empty() {
+    let Some(first) = ids.first() else {
         return Err(EditError::NothingToDo("no event to move"));
-    }
+    };
+    let kind = project.find_event(*first).ok_or(EditError::EventNotFound(*first))?.0.kind;
     // (event, source track index, target track index, original start)
     let mut moves = Vec::with_capacity(ids.len());
     for id in &ids {
         let source = project.track_index_of_event(*id).ok_or(EditError::EventNotFound(*id))?;
+        let track_delta = if project.tracks[source].kind == kind { track_delta } else { 0 };
         let target = usize::try_from(source as i64 + i64::from(track_delta))
             .ok()
             .filter(|index| *index < project.tracks.len())
@@ -230,15 +235,36 @@ pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResu
     Ok(())
 }
 
-/// Toggle reverse playback of the given events.
+/// Toggle reverse playback of the given events. The rest of their groups goes
+/// the same way as them.
 pub fn reverse_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    for_each_event(project, ids, |event| event.reversed = !event.reversed)
+    for_each_event(project, ids, |event| event.reversed = !event.reversed)?;
+    follow_in_groups(project, ids, |event, model| event.reversed = model.reversed);
+    Ok(())
 }
 
-/// Bring the given events back to normal speed. Their length is kept, so
-/// they show more or less of their source.
+/// Bring the given events, and their groups, back to normal speed. Their length
+/// is kept, so they show more or less of their source.
 pub fn reset_rate(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    for_each_event(project, ids, |event| event.rate = 1.0)
+    for_each_event(project, ids, |event| event.rate = 1.0)?;
+    follow_in_groups(project, ids, |event, model| event.rate = model.rate);
+    Ok(())
+}
+
+/// Change the events grouped with those of `ids`, not listed themselves, after
+/// the first one that is: the picture and the sounds of a clip play as one.
+pub(crate) fn follow_in_groups(project: &mut Project, ids: &[EventId], change: impl Fn(&mut Event, &Event)) {
+    let listed: HashSet<EventId> = ids.iter().copied().collect();
+    for id in ids {
+        let Some(model) = project.event(*id).filter(|event| event.group.is_some()).cloned() else { continue };
+        for member in project.expand_groups(&[*id]).into_iter().filter(|member| !listed.contains(member)) {
+            if let Ok(event) = project.event_mut(member) {
+                if !event.content.is_generated() {
+                    change(event, &model);
+                }
+            }
+        }
+    }
 }
 
 /// Choose whether the given events keep their pitch when time-stretched.
@@ -631,5 +657,49 @@ mod tests {
 
         let trimmed = project.event(event).unwrap();
         assert_eq!((trimmed.fade_in.length, trimmed.fade_out.length), (secs(3.0), secs(1.0)));
+    }
+
+    /// Two video tracks, two audio tracks, and a clip with two sounds.
+    fn clip_with_sounds() -> (Project, [EventId; 3]) {
+        let (mut project, _) = project_with_track();
+        let video = project.add_track(TrackKind::Video, "Vidéo 1");
+        let sounds = ["Jeu", "Micro"].map(|name| project.add_track(TrackKind::Audio, name));
+        let ids = [video, sounds[0], sounds[1]].map(|track| add(&mut project, track, 0.0, 10.0));
+        group_events(&mut project, &ids).unwrap();
+        (project, ids)
+    }
+
+    #[test]
+    fn a_picture_changes_track_without_its_sounds() {
+        let (project, ids) = clip_with_sounds();
+        let tracks = |project: &Project| ids.map(|id| project.track_index_of_event(id).unwrap());
+        assert_eq!(tracks(&project), [1, 2, 3]);
+        let mut up = project.clone();
+        move_events(&mut up, &ids[..1], secs(2.0), -1).unwrap();
+        assert_eq!(tracks(&up), [0, 2, 3]);
+        assert!(ids.iter().all(|id| span(&up, *id) == (2.0, 12.0)));
+        // Below, there are only audio tracks; and its sounds have no room to move.
+        for (first, delta) in [(0, 1), (1, 1), (2, 1)] {
+            assert!(move_events(&mut project.clone(), &ids[first..first + 1], secs(0.0), delta).is_err());
+        }
+    }
+
+    #[test]
+    fn speed_and_direction_are_those_of_the_whole_clip() {
+        let (mut project, ids) = clip_with_sounds();
+        let states =
+            |project: &Project| ids.map(|id| project.event(id).map(|event| (event.rate, event.reversed)).unwrap());
+        for id in ids {
+            project.event_mut(id).unwrap().rate = 2.0;
+        }
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        assert_eq!(states(&project), [(2.0, true); 3]);
+        reset_rate(&mut project, &ids[1..2]).unwrap();
+        assert_eq!(states(&project), [(1.0, true); 3]);
+        reverse_events(&mut project, &ids).unwrap();
+        assert_eq!(states(&project), [(1.0, false); 3]);
+        project.ignore_groups = true;
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        assert_eq!(states(&project), [(1.0, true), (1.0, false), (1.0, false)]);
     }
 }
