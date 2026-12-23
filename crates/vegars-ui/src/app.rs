@@ -648,6 +648,11 @@ impl VegarsApp {
                 ui.separator();
                 let zoom = editor.view.pixels_per_second;
                 ui.label(RichText::new(format!("{zoom:.0} px/s")).color(theme::TEXT_DIM).small());
+                if let Some(problem) = self.autosave.problem() {
+                    ui.separator();
+                    ui.label(RichText::new("Sauvegarde automatique impossible").color(theme::METER_HIGH).small())
+                        .on_hover_text(format!("{problem}\nEnregistrez le projet, sur un autre disque au besoin."));
+                }
                 if let Some(progress) = self.render.queue.summary() {
                     ui.separator();
                     ui.label(RichText::new(progress).color(theme::ACCENT).small());

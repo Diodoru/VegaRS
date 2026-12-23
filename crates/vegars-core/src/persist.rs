@@ -1,7 +1,7 @@
 //! Project files (`.vrs`): a versioned JSON envelope around the project.
 
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -69,15 +69,28 @@ pub fn from_json(json: &str) -> Result<Project, PersistError> {
     Ok(file.project)
 }
 
-/// Save a project. The file is written next to its destination and then
-/// renamed over it, so a crash mid-save cannot corrupt an existing project.
+/// Save a project.
 pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<(), PersistError> {
-    let path = path.as_ref();
+    write_durably(path.as_ref(), &to_json(project)?)?;
+    Ok(())
+}
+
+/// Write `contents` next to `path`, wait for the disk to have them, then take
+/// the place of `path`: neither a crash, a full disk nor a power cut can leave
+/// a truncated file there.
+pub fn write_durably(path: &Path, contents: &str) -> io::Result<()> {
     let mut temporary = path.as_os_str().to_owned();
     temporary.push(".tmp");
-    fs::write(&temporary, to_json(project)?)?;
-    fs::rename(&temporary, path)?;
-    Ok(())
+    let write = || {
+        let mut file = fs::File::create(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    };
+    let written = write().and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written
 }
 
 pub fn load(path: impl AsRef<Path>) -> Result<Project, PersistError> {
@@ -181,6 +194,17 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         assert_eq!(loaded.unwrap(), project);
+    }
+
+    #[test]
+    fn a_save_that_fails_leaves_nothing_behind() {
+        let folder = std::env::temp_dir().join(format!("vegars-persist-taken-{}", std::process::id()));
+        // A folder in the way: it cannot be replaced.
+        let path = folder.join("film.vrs");
+        fs::create_dir_all(path.join("inside")).unwrap();
+        assert!(matches!(save(&rich_project(), &path), Err(PersistError::Io(_))));
+        assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+        fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

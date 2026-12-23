@@ -7,6 +7,7 @@
 //! the project is saved or left properly. One that is still there tells that
 //! a session ended badly (see [`crate::recovery`]).
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -14,7 +15,6 @@ use std::time::{Duration, Instant};
 use vegars_core::persist::{self, PROJECT_EXTENSION};
 use vegars_core::Project;
 
-use crate::config::write_atomically;
 use crate::editor::{same_content, Editor};
 
 /// Time between two backups of a project that keeps changing.
@@ -57,12 +57,14 @@ pub struct Autosave {
     /// The backup of the current project, if there is one of this session.
     file: Option<PathBuf>,
     /// The thread writing it.
-    writer: Option<thread::JoinHandle<()>>,
+    writer: Option<thread::JoinHandle<io::Result<()>>>,
+    /// Why the last backup could not be written.
+    problem: Option<String>,
 }
 
 impl Autosave {
     pub fn new(interval: Duration, now: Instant) -> Self {
-        Self { interval, last_check: now, backed_up: None, file: None, writer: None }
+        Self { interval, last_check: now, backed_up: None, file: None, writer: None, problem: None }
     }
 
     /// The current project comes from the backup `file`, which is now its own.
@@ -75,7 +77,7 @@ impl Autosave {
     /// properly. Delete the one of this session.
     pub fn discard(&mut self) {
         self.wait();
-        self.backed_up = None;
+        (self.backed_up, self.problem) = (None, None);
         if let Some(file) = self.file.take() {
             // Already gone, or on a drive that is: nothing more to do.
             let _ = std::fs::remove_file(file);
@@ -89,18 +91,35 @@ impl Autosave {
         let _ = std::fs::remove_file(backup_of(path));
     }
 
+    /// Why the project is not protected, when its last backup failed.
+    pub fn problem(&self) -> Option<&str> {
+        self.problem.as_deref()
+    }
+
     /// Wait for the backup being written, a matter of milliseconds: a file
     /// deleted before that would come back.
     fn wait(&mut self) {
-        if let Some(writer) = self.writer.take() {
-            let _ = writer.join();
+        let Some(writer) = self.writer.take() else { return };
+        let written = writer.join().unwrap_or_else(|_| Err(io::Error::other("arrêt inattendu")));
+        self.problem = written.err().map(|error| error.to_string());
+        if let Some(problem) = &self.problem {
+            tracing::error!(file = ?self.file, "backup not written: {problem}");
+            // The same changes are to be tried again.
+            self.backed_up = None;
         }
+    }
+
+    fn is_writing(&self) -> bool {
+        self.writer.as_ref().is_some_and(|writer| !writer.is_finished())
     }
 
     /// Back the project up if it is time, it has unsaved changes and it
     /// changed since the last backup. The file is written on another thread;
     /// its path is returned.
     pub fn tick(&mut self, editor: &Editor, fallback_dir: Option<&Path>, now: Instant) -> Option<PathBuf> {
+        if !self.is_writing() {
+            self.wait();
+        }
         if now.saturating_duration_since(self.last_check) < self.interval {
             return None;
         }
@@ -108,6 +127,10 @@ impl Autosave {
         if !editor.is_dirty() {
             // Undone back to the saved state: there is nothing to protect.
             self.discard();
+            return None;
+        }
+        if self.is_writing() {
+            // A slow disk must not hold the interface: next time.
             return None;
         }
         if self.backed_up.as_ref().is_some_and(|backed_up| same_content(backed_up, &editor.project)) {
@@ -121,12 +144,13 @@ impl Autosave {
         // Serialising is quick (and needs the project); the disk is not ours to wait for.
         let json = persist::to_json(&editor.project).ok()?;
         self.backed_up = Some(editor.project.clone());
-        self.wait();
         self.file = Some(path.clone());
         let target = path.clone();
         self.writer = Some(thread::spawn(move || {
-            // A failed backup must never disturb the work in progress.
-            let _ = write_atomically(&target, &json);
+            if let Some(folder) = target.parent() {
+                std::fs::create_dir_all(folder)?;
+            }
+            persist::write_durably(&target, &json)
         }));
         Some(path)
     }
@@ -137,6 +161,7 @@ mod tests {
     use vegars_core::Edit;
 
     use super::*;
+    use crate::config::write_atomically;
 
     fn temp_dir(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!("vegars-autosave-{}-{name}", std::process::id()))
@@ -233,6 +258,7 @@ mod tests {
         let path = autosave.tick(&editor, Some(&dir), later(2)).unwrap();
         assert_eq!(path, dir.join("autosave").join("Sans titre.vrs.bak"));
         assert_eq!(wait_for(&path), editor.project);
+        autosave.wait();
 
         // Same state: no new backup. Another edit: a new one.
         assert_eq!(autosave.tick(&editor, Some(&dir), later(3)), None);
@@ -265,5 +291,29 @@ mod tests {
         assert_eq!(path, dir.join("film.vrs.bak"));
         assert_eq!(wait_for(&path).tracks.len(), 3);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_backup_that_fails_is_told_and_tried_again() {
+        let dir = temp_dir("failure");
+        let start = Instant::now();
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let mut autosave = Autosave::new(Duration::ZERO, start);
+        // A file where the folder of the backups should be.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(unsaved_dir(&dir), "in the way").unwrap();
+
+        let path = autosave.tick(&editor, Some(&dir), start).unwrap();
+        autosave.wait();
+        assert!(autosave.problem().is_some() && !path.exists());
+
+        // The disk is back: the same project is written, though it did not change.
+        std::fs::remove_file(unsaved_dir(&dir)).unwrap();
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), Some(path.clone()));
+        autosave.wait();
+        assert_eq!(autosave.problem(), None);
+        assert_eq!(persist::load(&path).unwrap(), editor.project);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
