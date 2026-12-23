@@ -52,8 +52,25 @@ pub fn audio_lead(audio_start: Option<f64>, video_start: Option<f64>) -> i64 {
 /// some formats are no more precise.
 const MIN_GAP: f64 = 0.04;
 
+/// Seconds of sound that must follow a gap for it to be believed. A damaged
+/// timestamp goes wrong for one block of the file, and is then contradicted.
+const CONFIRMED_AFTER: f64 = 1.0;
+
 /// Where decoded blocks go; returns `false` to stop decoding.
 type Sink<'a> = &'a mut dyn FnMut(&[i16]) -> bool;
+
+/// Sound that seems to come after a gap.
+struct Held {
+    /// Where it starts and how long it is, in seconds.
+    at: f64,
+    length: f64,
+    frames: Vec<frame::Audio>,
+}
+
+/// Seconds of sound in a frame.
+fn length_of(frame: &frame::Audio) -> f64 {
+    frame.samples() as f64 / f64::from(frame.rate().max(1))
+}
 
 /// Decodes one audio stream and converts it to the store format, aligned on
 /// the picture of the file.
@@ -74,6 +91,8 @@ struct StreamDecoder {
     decoded: f64,
     /// How far the timestamps can be believed, in seconds after `origin`.
     longest: f64,
+    /// The sound after a gap that is not certain yet.
+    held: Option<Held>,
     /// Why the stream was given up, if it was.
     error: Option<ffmpeg::Error>,
 }
@@ -95,6 +114,7 @@ impl StreamDecoder {
             origin: None,
             decoded: 0.0,
             longest,
+            held: None,
             resampler: None,
             samples: Vec::new(),
             silence: lead.max(0) as usize,
@@ -114,7 +134,7 @@ impl StreamDecoder {
         if self.error.is_some() {
             return true;
         }
-        if self.decoder.send_eof().is_ok() && !self.drain(sink) {
+        if self.decoder.send_eof().is_ok() && !self.drain(sink) || !self.release(true, sink) {
             return false;
         }
         // A resampler holds at most a few frames: the bound only guards
@@ -132,42 +152,70 @@ impl StreamDecoder {
         true
     }
 
-    /// Convert and emit every frame the decoder has ready.
+    /// Emit every frame the decoder has ready.
     fn drain(&mut self, sink: Sink) -> bool {
         let mut decoded = frame::Audio::empty();
-        while self.decoder.receive_frame(&mut decoded).is_ok() {
-            self.fill_gap(&decoded);
-            match self.convert(&mut decoded) {
-                Ok(converted) => {
-                    if !self.emit(&converted, sink) {
-                        return false;
-                    }
-                }
-                Err(error) => {
-                    self.error = Some(error);
-                    break;
-                }
+        while self.error.is_none() && self.decoder.receive_frame(&mut decoded).is_ok() {
+            if !self.place(std::mem::replace(&mut decoded, frame::Audio::empty()), sink) {
+                return false;
             }
         }
         true
     }
 
-    /// Have silence stand for the sound missing before `next`, if any: a packet
-    /// lost while recording, or damaged. What follows stays on the picture.
-    fn fill_gap(&mut self, next: &frame::Audio) {
-        if let Some(timestamp) = next.timestamp().or(next.pts()) {
-            let seconds = timestamp as f64 * self.time_base;
-            let at = seconds - *self.origin.get_or_insert(seconds);
-            let missing = at - self.decoded;
-            if missing > MIN_GAP && at < self.longest {
-                self.decoded = at;
-                let frames = (missing * f64::from(PCM_RATE)).round() as usize;
-                let skipped = frames.min(self.to_skip / 2);
-                self.to_skip -= skipped * 2;
-                self.silence += frames - skipped;
+    /// Emit `next` where it belongs. Silence stands for the sound missing before
+    /// it, if any: a packet lost while recording, or damaged. What follows stays
+    /// on the picture.
+    fn place(&mut self, next: frame::Audio, sink: Sink) -> bool {
+        let seconds = next.timestamp().or(next.pts()).map(|timestamp| timestamp as f64 * self.time_base);
+        let at = seconds.map(|seconds| seconds - *self.origin.get_or_insert(seconds)).filter(|at| *at < self.longest);
+        if let Some(held) = &mut self.held {
+            let late = at.map_or(0.0, |at| at - held.at - held.length);
+            if late.abs() <= MIN_GAP && held.length < CONFIRMED_AFTER {
+                held.length += length_of(&next);
+                held.frames.push(next);
+                return true;
+            }
+            // Timestamps that go back tell that there was no gap.
+            if !self.release(late >= -MIN_GAP, sink) {
+                return false;
             }
         }
-        self.decoded += next.samples() as f64 / f64::from(next.rate().max(1));
+        match at.filter(|at| at - self.decoded > MIN_GAP) {
+            Some(at) => {
+                self.held = Some(Held { at, length: length_of(&next), frames: vec![next] });
+                true
+            }
+            None => self.play(next, sink),
+        }
+    }
+
+    /// Emit the sound held back, after the silence of the gap if there is one.
+    fn release(&mut self, gap: bool, sink: Sink) -> bool {
+        let Some(held) = self.held.take() else { return true };
+        if gap {
+            let missing = ((held.at - self.decoded) * f64::from(PCM_RATE)).round() as usize;
+            let skipped = missing.min(self.to_skip / 2);
+            self.to_skip -= skipped * 2;
+            self.silence += missing - skipped;
+            self.decoded = held.at;
+        }
+        held.frames.into_iter().all(|frame| self.play(frame, sink))
+    }
+
+    /// Convert and emit a frame.
+    fn play(&mut self, mut decoded: frame::Audio, sink: Sink) -> bool {
+        if self.error.is_some() {
+            return true;
+        }
+        self.decoded += length_of(&decoded);
+        match self.convert(&mut decoded) {
+            Ok(converted) => self.emit(&converted, sink),
+            Err(error) => {
+                self.error = Some(error);
+                true
+            }
+        }
     }
 
     fn convert(&mut self, decoded: &mut frame::Audio) -> Result<frame::Audio, ffmpeg::Error> {
@@ -287,8 +335,11 @@ pub fn decode_audio_streams(
             return Ok(());
         }
     }
+    if let Some(source) = end {
+        return Err(MediaError::Cut { path: path.to_owned(), source });
+    }
     let failed = decoders.into_iter().find_map(|(_, decoder)| decoder.error);
-    end.or(failure).or(failed).map_or(Ok(()), |error| Err(on_error(error)))
+    failure.or(failed).map_or(Ok(()), |error| Err(on_error(error)))
 }
 
 #[cfg(test)]
@@ -500,5 +551,35 @@ mod tests {
             let blocks = (1..38).map(|tenth| f64::from(tenth) / 10.0);
             assert!(blocks.into_iter().all(|from| level(&decoded, from, from + 0.01) > 0.05), "{name}");
         }
+    }
+
+    #[test]
+    fn a_damaged_timestamp_is_not_a_gap() {
+        let Some(path) = testutil::make_gapped_audio("damaged.ts", "between(t,9,9)") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let whole = decode_all(&path);
+        let mut bytes = std::fs::read(&path).unwrap();
+        // The header of a block of sound, and its timestamp in 1/90000 s.
+        let timestamp = |header: &[u8]| {
+            let part = |at: usize, shift: u32| u64::from(header[at] >> 1) << shift;
+            (part(9, 30) & (7 << 30))
+                | u64::from(header[10]) << 22
+                | part(11, 15)
+                | u64::from(header[12]) << 7
+                | part(13, 0)
+        };
+        let block = (0..bytes.len() - 14)
+            .find(|at| bytes[*at..*at + 4] == [0, 0, 1, 0xC0] && (270_000..390_000).contains(&timestamp(&bytes[*at..])))
+            .unwrap();
+        // A single bit, a second and a half later.
+        assert_eq!(bytes[block + 11] & 8, 0);
+        bytes[block + 11] |= 8;
+        std::fs::write(&path, bytes).unwrap();
+        let damaged = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(whole.len() > 4 * PCM_RATE as usize * 2);
+        assert!(damaged == whole, "{} samples instead of {}", damaged.len(), whole.len());
     }
 }

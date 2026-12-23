@@ -439,7 +439,7 @@ pub struct FramePool {
     readers: Vec<OpenReader>,
     /// Files that cannot be read.
     failed: HashSet<PathBuf>,
-    /// The first read that failed in a file that could be opened.
+    /// The first file that could not be read, or no longer.
     cut: Option<MediaError>,
     picture: u64,
 }
@@ -482,7 +482,12 @@ impl FramePool {
         frame
     }
 
-    /// Why pictures are missing, when a file stopped being readable.
+    /// Do without the pictures of `path`: it is known to be missing.
+    pub fn do_without(&mut self, path: &Path) {
+        self.failed.insert(path.to_owned());
+    }
+
+    /// Why pictures are missing, when a file stopped being readable or is gone.
     pub fn take_failure(&mut self) -> Option<MediaError> {
         self.cut.take()
     }
@@ -505,9 +510,15 @@ impl FramePool {
         if self.failed.contains(path) {
             return None;
         }
-        let Ok(reader) = VideoReader::open_accelerated(path) else {
-            self.failed.insert(path.to_owned());
-            return None;
+        let reader = match VideoReader::open_accelerated(path) {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.failed.insert(path.to_owned());
+                if !path.is_file() {
+                    self.cut.get_or_insert(error);
+                }
+                return None;
+            }
         };
         if self.readers.len() >= OPEN_READERS {
             self.readers.remove(0);

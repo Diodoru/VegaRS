@@ -351,7 +351,7 @@ impl VideoReader {
             if self.draining {
                 return Ok(None);
             }
-            match next_packet(&mut self.input).map_err(MediaError::ffmpeg(&self.path))? {
+            match next_packet(&mut self.input).map_err(|source| MediaError::Cut { path: self.path.clone(), source })? {
                 Some(packet) => {
                     if packet.stream() == self.stream {
                         // A damaged packet is skipped.

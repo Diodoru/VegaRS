@@ -14,6 +14,7 @@ use std::time::Duration;
 use crossbeam_channel::{Receiver, Sender};
 
 use crate::decode::decode_audio_streams;
+use crate::error::MediaError;
 use crate::gate::Gate;
 use crate::media_cache::MediaCache;
 use crate::pcm::{PcmStore, PcmWriter, PCM_RATE};
@@ -169,6 +170,12 @@ impl MediaLibrary {
         lock(&self.shared.in_flight).contains(path)
     }
 
+    /// Whether the end of the sound of `path` is missing: it could not be read.
+    /// Importing the file again tries again.
+    pub fn is_incomplete(&self, path: &Path) -> bool {
+        lock(&self.shared.incomplete).contains(path)
+    }
+
     /// Whether some audio is still being decoded.
     pub fn is_busy(&self) -> bool {
         !lock(&self.shared.in_flight).is_empty()
@@ -281,7 +288,10 @@ fn import_file(shared: &Shared, path: &Path) {
     match result {
         Ok(()) => shared.send(LibraryEvent::AudioReady(path.to_owned())),
         Err(error) => {
-            lock(&shared.incomplete).insert(path.to_owned());
+            // A stream that cannot be decoded would not be any better.
+            if matches!(error, MediaError::Cut { .. }) {
+                lock(&shared.incomplete).insert(path.to_owned());
+            }
             shared.send(LibraryEvent::Failed { path: path.to_owned(), error: error.to_string() });
         }
     }
@@ -415,6 +425,7 @@ mod tests {
         let frames = asset.audio[0].pcm.frames();
         assert!(frames > 0 && frames < 20 * u64::from(PCM_RATE), "{frames} frames");
         assert!(std::fs::read_dir(&folder).unwrap().next().is_none(), "nothing is kept");
+        assert!(library.is_incomplete(&path));
 
         // The drive is back.
         lock.lock().unwrap().take();
@@ -425,6 +436,7 @@ mod tests {
         let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
         assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
         assert_eq!(asset.audio[0].pcm.frames(), 20 * u64::from(PCM_RATE));
+        assert!(!library.is_incomplete(&path));
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
         drop((asset, library));
         std::fs::remove_file(&path).unwrap();

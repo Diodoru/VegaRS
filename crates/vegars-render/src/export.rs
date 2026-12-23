@@ -194,6 +194,10 @@ fn render_to_file(
     compositor.resize(settings.width, settings.height);
     let mut readback = crate::readback::Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
+    // Missing from the start, as the user was told. One that goes later is an error.
+    for media in request.project.media.iter().filter(|media| !media.path.is_file()) {
+        frames.pool.do_without(&media.path);
+    }
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
     let mut stretched = StretchCache::default();
@@ -487,6 +491,42 @@ mod tests {
 
         assert_eq!(export(device, queue, &request, &progress), Outcome::Cancelled);
         assert!(!request.path.exists());
+    }
+
+    #[test]
+    fn a_media_that_goes_during_the_render_makes_it_fail() {
+        let Some((device, queue)) = device() else { return };
+        // The picture is itself a render.
+        let picture = request("source.mp4");
+        assert_eq!(export(device.clone(), queue.clone(), &picture, &Progress::default()), Outcome::Finished);
+        let mut request = request("without.mp4");
+        let video = probe(&picture.path).unwrap().video;
+        let media = request.project.add_media(&picture.path, secs(2.0), video, None);
+        let track = request.project.tracks[0].id;
+        let spec = EventSpec {
+            name: "source".into(),
+            media: Some(media),
+            start: secs(2.0),
+            length: secs(1.0),
+            source_offset: Time::ZERO,
+        };
+        request.project.add_event(track, spec).unwrap();
+        request.range.1 = secs(3.0);
+
+        let progress = Progress::default();
+        let outcome = thread::scope(|scope| {
+            let render = scope.spawn(|| export(device.clone(), queue.clone(), &request, &progress));
+            while progress.frames().0 == 0 && !render.is_finished() {
+                thread::yield_now();
+            }
+            std::fs::remove_file(&picture.path).unwrap();
+            render.join().unwrap()
+        });
+        assert!(matches!(&outcome, Outcome::Failed(reason) if reason.contains("source.mp4")), "{outcome:?}");
+
+        // Missing from the start: the user was told, and goes on without it.
+        assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        std::fs::remove_file(&request.path).unwrap();
     }
 
     #[test]
