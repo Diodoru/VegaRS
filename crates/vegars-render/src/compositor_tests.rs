@@ -487,6 +487,25 @@ fn blur_spreads_edges_and_leaves_flat_areas_alone() {
 }
 
 #[test]
+fn a_strong_blur_leaves_nothing_of_fine_details() {
+    // Thin columns far apart on the left, a white area on the right.
+    let row: Vec<u8> =
+        (0..1280).flat_map(|x| if x % 40 < 3 && x < 640 || x >= 960 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+    let mut frames = Frames(HashMap::from([(MediaId(1), frame(1280, 16, PixelLayout::Rgba, vec![row.repeat(16)]))]));
+    let fx = VideoFx { blur: 60.0, ..Default::default() };
+    let scene = Scene { tracks: vec![track(vec![Layer { fx, ..media(1) }])] };
+    let Some(picture) = render_with(&scene, &mut frames, (1280, 16)) else { return };
+    // The columns make an even grey.
+    for x in 200..400 {
+        assert!((picture.at(x, 8)[0] - 3.0 / 40.0).abs() < 1.5 / 255.0, "{:?} at {x}", picture.at(x, 8));
+    }
+    // The edge is a slope as even as that of a Gaussian of 30 pixels.
+    let steps = (800..1120).map(|x| picture.at(x + 1, 8)[0] - picture.at(x, 8)[0]);
+    let steepest = steps.fold(0.0, f32::max) * 255.0;
+    assert!((2.0..5.0).contains(&steepest), "{steepest}");
+}
+
+#[test]
 fn the_last_frame_stands_in_while_the_next_one_is_decoding() {
     let Some((device, queue)) = device() else { return };
     let mut compositor = Compositor::new(device, queue);

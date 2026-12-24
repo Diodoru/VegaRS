@@ -5,7 +5,7 @@
 //! 1. **content** — one layer into the `layer` target: YUV to RGB
 //!    conversion (or picture, or solid colour), chroma key, mask, colour
 //!    grading, pan/crop;
-//! 2. **blur** — two separable Gaussian passes on the layer, when it has blur;
+//! 2. **blur** — separable Gaussian passes on the layer, when it has blur;
 //! 3. **add** — the layer added to the `track` target, weighted by its gain,
 //!    so that the two sides of a crossfade sum up; the sides of a
 //!    **transition** are first mixed according to its kind;
@@ -636,8 +636,14 @@ impl Compositor {
     fn blur_pass(&self, target: &wgpu::TextureView, scratch: &wgpu::TextureView, size: (u32, u32), radius: f32) {
         // The radius is about two standard deviations. The shader has a
         // fixed number of taps: for large blurs they are spread further apart.
-        let sigma = radius / 2.0;
+        let mut sigma = radius / 2.0;
         let step = (3.0 * sigma / BLUR_TAPS).max(1.0);
+        if step > 1.0 {
+            // What would fall between them is blurred away first, with a
+            // deviation of half a step. The squares of deviations add up.
+            self.blur_pass(target, scratch, size, step);
+            sigma = (sigma * sigma - step * step / 4.0).sqrt();
+        }
         let mut params = Params::new();
         params.extra[0] = sigma / step;
         params.misc[2] = step / size.0 as f32;
