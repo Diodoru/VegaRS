@@ -273,6 +273,20 @@ fn anchor(event: &Event) -> Time {
     }
 }
 
+/// How long two events are played together, if they are.
+fn shared(a: &Event, b: &Event) -> Time {
+    a.end().min(b.end()) - a.start.max(b.start)
+}
+
+/// Whether two events of a group are played along with each other, in the same way.
+pub(crate) fn are_in_time(a: &Event, b: &Event) -> bool {
+    // The same recording, or that of another device made at the same time.
+    let together = a.media == b.media || near(a.start, b.start) && near(a.end(), b.end());
+    // Stretched to lengths in whole ticks, their rates differ by a hair.
+    let alike = a.reversed == b.reversed && (a.rate - b.rate).abs() < 1e-6;
+    a.media.is_some() && b.media.is_some() && together && alike && shared(a, b) > Time::ZERO
+}
+
 /// Have the events grouped with one whose speed or direction changed do the
 /// same: the picture and the sounds of a clip play as one. `clips` is how they
 /// were, and `ids` those that were changed on their own; `follow` gives an event
@@ -289,14 +303,6 @@ pub(crate) fn play_as_one(
     ids: &[EventId],
     follow: impl Fn(&mut Event, &Event),
 ) {
-    let along = |a: &Event, b: &Event| {
-        // The same recording, or that of another device made at the same time.
-        let together = a.media == b.media || near(a.start, b.start) && near(a.end(), b.end());
-        // Stretched to lengths in whole ticks, their rates differ by a hair.
-        let alike = a.reversed == b.reversed && (a.rate - b.rate).abs() < 1e-6;
-        a.media.is_some() && b.media.is_some() && together && alike
-    };
-    let shared = |a: &Event, b: &Event| a.end().min(b.end()) - a.start.max(b.start);
     for clip in clips {
         let Some(((track, first), others)) = clip.split_first() else { continue };
         let Some(model) = project.event(first.id).cloned() else { continue };
@@ -308,7 +314,7 @@ pub(crate) fn play_as_one(
         }
         let mut leading: Vec<&Event> = std::iter::once(first).chain(leading.iter().map(|(_, event)| event)).collect();
         for (_, other) in following {
-            let played = leading.iter().filter(|leader| along(leader, other) && shared(leader, other) > Time::ZERO);
+            let played = leading.iter().filter(|leader| are_in_time(leader, other));
             let leader = played.max_by_key(|leader| shared(leader, other));
             let changed = leader.and_then(|leader| Some((*leader, project.event(leader.id)?.clone())));
             leading.push(other);
