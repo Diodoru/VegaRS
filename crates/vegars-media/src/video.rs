@@ -218,8 +218,14 @@ pub struct VideoReader {
     last: Option<Arc<VideoFrame>>,
     /// The one after it, already decoded: it tells how long `last` stays.
     next: Option<VideoFrame>,
+    /// Where the last seek went.
+    sought: i64,
+    /// The decoder was changed, and what it was reading is read again.
+    reopened: bool,
     /// To open a decoder again, in software, if the hardware one fails.
     parameters: codec::Parameters,
+    /// Threads of the decoder, when it is in software.
+    threads: usize,
     /// GPU decoding device, when the decoder uses one.
     hardware: Option<HwDevice>,
     /// A frame downloaded from the GPU.
@@ -231,14 +237,30 @@ pub struct VideoReader {
 // The FFmpeg contexts are only ever used through `&mut self`.
 unsafe impl Send for VideoReader {}
 
-/// Open a video decoder, on `hardware` if given.
+/// Most threads a software decoder uses: each holds a few frames of its own.
+const MOST_THREADS: usize = 8;
+
+/// Threads for a software decoder that someone waits for. The rest of the
+/// processor is left to the interface and to the encoder.
+fn decoding_threads() -> usize {
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    (available * 2 / 3).clamp(1, MOST_THREADS)
+}
+
+/// Open a video decoder, on `hardware` if given, or else on `threads` threads.
 fn open_decoder(
     parameters: &codec::Parameters,
     hardware: Option<&HwDevice>,
+    threads: usize,
 ) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
     let mut context = codec::context::Context::from_parameters(parameters.clone())?;
-    if let Some(device) = hardware {
-        device.attach(&mut context);
+    match hardware {
+        // More threads there would only take more of the memory of the card.
+        Some(device) => device.attach(&mut context),
+        None => {
+            let kind = codec::threading::Type::Frame;
+            context.set_threading(codec::threading::Config { kind, count: threads });
+        }
     }
     context.decoder().video()
 }
@@ -271,20 +293,39 @@ fn index_rate(average: Rational, finest: Rational) -> Rational {
     }
 }
 
+/// Index of the frame shown at `time`, for frames numbered at `frame_rate`.
+pub(crate) fn index_at(time: Time, frame_rate: f64, still: bool) -> i64 {
+    if still {
+        return 0;
+    }
+    (time.as_secs_f64().max(0.0) * frame_rate + 1e-6).floor() as i64
+}
+
 impl VideoReader {
     /// Open `path` for software decoding.
     pub fn open(path: &Path) -> Result<Self, MediaError> {
-        Self::open_with(path, false)
+        Self::open_with(path, false, 1)
+    }
+
+    /// Open `path` for software decoding on several threads.
+    pub fn open_threaded(path: &Path) -> Result<Self, MediaError> {
+        Self::open_with(path, false, decoding_threads())
     }
 
     /// Open `path`, decoding on the GPU when the codec and the machine allow
     /// it (and `VEGARS_HWACCEL` does not forbid it), in software otherwise.
     pub fn open_accelerated(path: &Path) -> Result<Self, MediaError> {
-        let allowed = hwaccel::is_enabled(std::env::var(hwaccel::HWACCEL_VARIABLE).ok().as_deref());
-        Self::open_with(path, allowed)
+        Self::open_with(path, true, 1)
     }
 
-    fn open_with(path: &Path, accelerated: bool) -> Result<Self, MediaError> {
+    /// Like [`VideoReader::open_accelerated`], on several threads in software:
+    /// for what someone waits for.
+    pub fn open_fast(path: &Path) -> Result<Self, MediaError> {
+        Self::open_with(path, true, decoding_threads())
+    }
+
+    fn open_with(path: &Path, accelerated: bool, threads: usize) -> Result<Self, MediaError> {
+        let accelerated = accelerated && hwaccel::is_enabled(std::env::var(hwaccel::HWACCEL_VARIABLE).ok().as_deref());
         probe::init();
         let on_error = MediaError::ffmpeg(path);
         let input = ffmpeg::format::input(path).map_err(&on_error)?;
@@ -300,11 +341,13 @@ impl VideoReader {
             (stream.index(), stream.parameters(), as_f64(stream.time_base()), start, rate, step, stream_turns(&stream))
         };
         let still = is_image_path(path);
+        let threads = if still { 1 } else { threads };
         // A device that opens but whose decoder does not is dropped: software then.
         let hardware = (accelerated && !still).then(|| HwDevice::open_for(parameters.id())).flatten();
-        let (decoder, hardware) = match hardware.as_ref().map(|device| open_decoder(&parameters, Some(device))) {
+        let (decoder, hardware) = match hardware.as_ref().map(|device| open_decoder(&parameters, Some(device), threads))
+        {
             Some(Ok(decoder)) => (decoder, hardware),
-            _ => (open_decoder(&parameters, None).map_err(&on_error)?, None),
+            _ => (open_decoder(&parameters, None, threads).map_err(&on_error)?, None),
         };
         Ok(Self {
             path: path.to_owned(),
@@ -322,7 +365,10 @@ impl VideoReader {
             draining: false,
             last: None,
             next: None,
+            sought: 0,
+            reopened: false,
             parameters,
+            threads,
             hardware,
             downloaded: frame::Video::empty(),
             use_downloaded: false,
@@ -338,12 +384,18 @@ impl VideoReader {
 
     /// Give up on the GPU: decode in software from where the reader was.
     fn fall_back_to_software(&mut self) -> bool {
-        let Ok(decoder) = open_decoder(&self.parameters, None) else { return false };
+        let Ok(decoder) = open_decoder(&self.parameters, None, self.threads) else { return false };
+        self.seek(self.resume_at());
         self.decoder = decoder;
         self.hardware = None;
-        let resume = self.last.as_ref().map_or(0, |frame| frame.end);
-        self.seek(resume);
+        self.reopened = true;
         true
+    }
+
+    /// The index to go on from: after the last frame read, or where the last
+    /// seek was going.
+    fn resume_at(&self) -> i64 {
+        self.last.as_ref().map_or(self.sought, |frame| frame.end)
     }
 
     /// The index rate as an exact fraction.
@@ -381,10 +433,7 @@ impl VideoReader {
 
     /// Index of the frame shown at `time` from the start of the media.
     pub fn frame_index_at(&self, time: Time) -> i64 {
-        if self.still {
-            return 0;
-        }
-        (time.as_secs_f64().max(0.0) * self.frame_rate() + 1e-6).floor() as i64
+        index_at(time, self.frame_rate(), self.still)
     }
 
     /// The frame on screen at `target`: each stays until the next one, and the
@@ -403,17 +452,20 @@ impl VideoReader {
         if self.last.as_ref().is_some_and(|last| last.covers(target)) {
             return Ok(self.last.clone());
         }
-        let (position, reach) = (self.last.as_ref().map_or(0, |last| last.end), SEEK_AHEAD * self.step);
         // Where the last seek went, if there was one, and how much earlier the
         // next one goes.
-        let (mut sought, mut earlier) = (None, reach);
+        let (mut sought, mut earlier) = (None, SEEK_AHEAD * self.step);
         let lost = self.last.is_none() && self.draining;
-        if !self.still && (lost || target < position || target - position > reach) {
+        if !self.still && (lost || !self.goes_on_to(target)) {
             sought = Some(target);
             self.seek(target);
         }
         loop {
             let frame = self.advance()?;
+            if std::mem::take(&mut self.reopened) {
+                // That was a seek too.
+                sought = sought.or(Some(self.sought));
+            }
             let too_late = self.last.is_none() && frame.as_ref().is_none_or(|frame| frame.index > target);
             if let Some(place) = sought.filter(|_| too_late) {
                 // Files are searched by the time of decoding: after a hole, the
@@ -422,10 +474,11 @@ impl VideoReader {
                 let place = (place - earlier).max(0);
                 earlier *= 4;
                 sought = (place > 0).then_some(place);
-                match sought {
-                    Some(place) => self.seek(place),
+                if let Some(place) = sought {
+                    self.seek(place);
+                } else {
                     // Not all of them can go back to their very first frame.
-                    None => self.start_over()?,
+                    self.start_over()?;
                 }
                 continue;
             }
@@ -443,6 +496,13 @@ impl VideoReader {
             }
         }
         Ok(self.last.clone())
+    }
+
+    /// Whether the frame at `target` is close enough after the last one to be
+    /// reached by decoding those between them, rather than by a seek.
+    pub(crate) fn goes_on_to(&self, target: i64) -> bool {
+        let position = self.last.as_ref().map_or(0, |last| last.end);
+        (0..=SEEK_AHEAD * self.step).contains(&(target - position))
     }
 
     /// The next frame, with its end: when the one after it starts.
@@ -470,27 +530,36 @@ impl VideoReader {
         self.read_to(target, &mut |_| {})
     }
 
+    /// The frame after the last one read, if there is one.
+    pub fn next_frame(&mut self) -> Result<Option<Arc<VideoFrame>>, MediaError> {
+        match self.last.as_ref().map_or(0, |last| last.end) {
+            i64::MAX => Ok(None),
+            next => self.frame_at(next),
+        }
+    }
+
     /// Read the file again from its beginning.
     fn start_over(&mut self) -> Result<(), MediaError> {
         self.input = ffmpeg::format::input(&self.path).map_err(MediaError::ffmpeg(&self.path))?;
         self.decoder.flush();
         self.draining = false;
-        (self.last, self.next) = (None, None);
+        (self.last, self.next, self.sought) = (None, None, 0);
         Ok(())
     }
 
-    /// Jump to the key frame at or before `target`.
-    fn seek(&mut self, target: i64) {
+    /// Jump to the key frame at or before `target`. Tells whether it could.
+    fn seek(&mut self, target: i64) -> bool {
         let seconds = target as f64 / self.frame_rate() + self.start as f64 * self.time_base;
         let timestamp = (seconds * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
         // A failed seek (unseekable stream) leaves the reader where it was:
         // decoding simply continues from there.
-        if self.input.seek(timestamp, ..timestamp + 1).is_ok() {
+        let moved = self.input.seek(timestamp, ..timestamp + 1).is_ok();
+        if moved {
             self.decoder.flush();
             self.draining = false;
-            self.last = None;
-            self.next = None;
+            (self.last, self.next, self.sought) = (None, None, target);
         }
+        moved
     }
 
     /// Decode the next frame in presentation order. `None` at the end.
@@ -498,10 +567,13 @@ impl VideoReader {
         loop {
             if self.decoder.receive_frame(&mut self.raw).is_ok() {
                 self.use_downloaded = hwaccel::is_hardware_frame(&self.raw);
-                if !self.use_downloaded {
+                if !self.use_downloaded && self.hardware.take().is_some() {
                     // FFmpeg turns to software by itself when the GPU cannot
-                    // decode this very stream (its profile, its size...).
-                    self.hardware = None;
+                    // decode this very stream (its profile, its size...), but
+                    // on a single thread.
+                    if self.threads > 1 && self.seek(self.resume_at()) && self.fall_back_to_software() {
+                        continue;
+                    }
                 }
                 if self.use_downloaded && !hwaccel::download(&self.raw, &mut self.downloaded) {
                     // The GPU let us down mid-stream: carry on in software.
@@ -702,11 +774,16 @@ mod tests {
             eprintln!("ffmpeg executable not found: skipped");
             return;
         };
-        let mut reader = VideoReader::open_accelerated(&path).unwrap();
-        let frame = reader.frame_at(3).unwrap().unwrap();
-        assert_eq!((frame.index, frame.layout), (3, PixelLayout::Yuv420p));
-        assert_eq!(reader.hardware(), None);
-        drop(reader);
+        for open in [VideoReader::open_accelerated, VideoReader::open_fast] {
+            let mut reader = open(&path).unwrap();
+            let seen: Vec<i64> = (0..4).map(|index| reader.frame_at(index).unwrap().unwrap().index).collect();
+            assert_eq!(seen, [0, 1, 2, 3]);
+            // Straight to a frame too.
+            let mut reader = open(&path).unwrap();
+            let frame = reader.frame_at(20).unwrap().unwrap();
+            assert_eq!((frame.index, frame.layout), (20, PixelLayout::Yuv420p));
+            assert_eq!(reader.hardware(), None);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 
@@ -882,5 +959,61 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn threads_do_not_change_the_frames() {
+        let Some(path) = testutil::make_test_video("threads.mp4", 3.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let (mut single, mut several) =
+            (VideoReader::open(&path).unwrap(), VideoReader::open_with(&path, false, 4).unwrap());
+        for target in [0, 1, 2, 30, 5, 6, 70, 74, 200, 0] {
+            assert!(single.frame_at(target).unwrap() == several.frame_at(target).unwrap(), "frame {target}");
+        }
+        drop((single, several));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_graphics_card_that_gives_up_is_replaced_where_it_was() {
+        let Some(path) = testutil::make_keyed_video("gives-up.mp4") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = VideoReader::open(&path).unwrap();
+        // While it was on its way to a frame.
+        reader.seek(90);
+        let first = reader.decode_next().unwrap().unwrap().index;
+        assert!(first > 0 && first <= 90, "{first}");
+        assert!(reader.fall_back_to_software());
+        assert_eq!(reader.decode_next().unwrap().unwrap().index, first);
+        // Between two frames.
+        reader.frame_at(40).unwrap();
+        assert!(reader.fall_back_to_software());
+        assert_eq!(reader.frame_at(41).unwrap().unwrap().index, 41);
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_lost_of_a_stream_the_gpu_refuses() {
+        // Transport streams have no index: a seek can lead past the key frame.
+        for name in ["refused.ts", "refused.mp4"] {
+            let Some(path) = testutil::make_long_full_chroma_video(name) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            for first in [0, 1, 30, 60] {
+                let (mut software, mut fast) =
+                    (VideoReader::open(&path).unwrap(), VideoReader::open_fast(&path).unwrap());
+                for target in first..first + 35 {
+                    let [expected, frame] = [&mut software, &mut fast].map(|reader| reader.frame_at(target).unwrap());
+                    assert!(frame == expected, "{name}: frame {target} from {first}");
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }
