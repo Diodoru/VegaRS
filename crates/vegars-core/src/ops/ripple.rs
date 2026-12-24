@@ -51,6 +51,29 @@ pub(crate) fn shift_after(
     delta: Time,
     exclude: &HashSet<EventId>,
 ) {
+    shift(project, targets, from, delta, exclude, false);
+}
+
+/// Like [`shift_after`], along with the events of `moved`: they are about to go as
+/// far on their own.
+pub(crate) fn slide_after(
+    project: &mut Project,
+    targets: &RippleTargets,
+    from: Time,
+    delta: Time,
+    moved: &HashSet<EventId>,
+) {
+    shift(project, targets, from, delta, moved, true);
+}
+
+fn shift(
+    project: &mut Project,
+    targets: &RippleTargets,
+    from: Time,
+    delta: Time,
+    exclude: &HashSet<EventId>,
+    exclude_moves: bool,
+) {
     if delta == Time::ZERO {
         return;
     }
@@ -68,6 +91,8 @@ pub(crate) fn shift_after(
             let held = staying.map(Event::end).max().unwrap_or(Time::ZERO);
             // Those left out are moved on their own, along with these.
             let first = track.events.iter().map(|event| event.start).filter(|start| *start >= from).min();
+            let is_over = |event: &Event| from <= event.start && event.start < held;
+            let over = track.events.iter().any(|e| is_over(e) && (exclude_moves || !exclude.contains(&e.id)));
             for event in track.events.iter_mut().filter(|e| moves(e.start, e.id)) {
                 event.start = (event.start + delta).max(Time::ZERO);
             }
@@ -83,6 +108,10 @@ pub(crate) fn shift_after(
                     let empty = (first - held).clamp(Time::ZERO, Time::ZERO - delta);
                     envelope.remove_range(first - empty, first);
                     envelope.shift_after(first - empty, delta + empty);
+                } else if over {
+                    // What moves was over what stays: no time is added between them,
+                    // and the automation has to be the same once it is back.
+                    envelope.shift_after(held, delta);
                 } else {
                     envelope.insert_range(held.max(from), delta);
                 }
@@ -1209,6 +1238,35 @@ mod tests {
         let envelope = project.track(audio).unwrap().envelope(EnvelopeKind::Volume).unwrap();
         let points: Vec<_> = envelope.points().iter().map(|point| (point.time.as_secs_f64(), point.value)).collect();
         assert_eq!(points, [(30.0, 1.0), (55.0, 1.0), (60.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_clip_moved_frame_by_frame_and_back_leaves_the_automation_alone() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::ops::move_events;
+        // It comes right after another clip, or dissolves over it, in a fade.
+        for start in [10.0, 8.0] {
+            let (mut project, track) = project_with_track();
+            add(&mut project, track, 0.0, 10.0);
+            let next = add(&mut project, track, start, 12.0);
+            for (time, value) in [(5.0, 1.0), (15.0, 0.0)] {
+                let point = EnvelopePoint { time: secs(time), value, curve: Default::default() };
+                project.track_mut(track).unwrap().envelope_mut(EnvelopeKind::Opacity).set_point(point);
+            }
+            project.auto_ripple = true;
+            for frame in [0.04, -0.04] {
+                let mut moved = project.clone();
+                for step in [frame, -frame] {
+                    (0..50).for_each(|_| move_events(&mut moved, &[next], secs(step), 0).unwrap());
+                    assert!(moved.track(track).unwrap().envelopes[0].points().len() <= 4);
+                }
+                for time in 0..20 {
+                    let [before, after] =
+                        [&project, &moved].map(|p| p.track(track).unwrap().level_at(secs(f64::from(time))));
+                    assert!((before - after).abs() < 1e-3, "from {start} by {frame}, at {time}: {after}, not {before}");
+                }
+            }
+        }
     }
 
     #[test]
