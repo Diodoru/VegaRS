@@ -82,7 +82,7 @@ pub(crate) fn shift_after(
                     envelope.remove_range(first - empty, first);
                     envelope.shift_after(first - empty, delta + empty);
                 } else {
-                    envelope.shift_after(held.max(from), delta);
+                    envelope.insert_range(held.max(from), delta);
                 }
             }
         }
@@ -839,6 +839,38 @@ mod tests {
         delete_events(&mut project, &clips[..1]).unwrap();
         assert!(near(level(&project, 9.5), 0.3));
         assert_eq!(span(&project, clips[1]), (0.0, 4.0));
+    }
+
+    #[test]
+    fn music_that_stays_keeps_its_fade_out() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::fade::FadeCurve;
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Musique");
+        add(&mut project, audio, 0.0, 60.0);
+        let next = add(&mut project, audio, 60.0, 10.0);
+        let envelope = project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume);
+        for (time, value) in [(55.0, 1.0), (60.0, 0.0), (65.0, 0.8)] {
+            envelope.set_point(EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear });
+        }
+        let level = |project: &Project, time: f64| project.track(audio).unwrap().level_at(secs(time));
+        project.auto_ripple = true;
+        // Under the music, or right after it on its own track.
+        for (scope, track, at) in [(RippleScope::AllTracks, video, 20.0), (RippleScope::AffectedTracks, audio, 60.0)] {
+            let mut project = project.clone();
+            project.ripple_scope = scope;
+            let before = project.clone();
+            let inserted = insert_event(&mut project, track, spec(at, 10.0)).unwrap();
+            assert_eq!(span(&project, next).0, 70.0);
+            for (time, moved) in [(30.0, 0.0), (56.0, 0.0), (59.9, 0.0), (61.0, 10.0), (64.0, 10.0)] {
+                let (expected, found) = (level(&before, time), level(&project, time + moved));
+                assert!((expected - found).abs() < 1e-4, "{scope:?} at {time}: {found}, not {expected}");
+            }
+            if track == audio {
+                delete_events(&mut project, &[inserted]).unwrap();
+                assert_eq!(project.tracks, before.tracks);
+            }
+        }
     }
 
     #[test]
