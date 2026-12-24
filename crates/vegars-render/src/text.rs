@@ -1,5 +1,6 @@
-//! Titles: text rasterised on the CPU into a frame-sized RGBA picture, which
-//! the compositor then treats like any other picture.
+//! Titles: text rasterised on the CPU into an RGBA picture of the size of the
+//! frame, or larger for what a pan/crop brings into it, which the compositor
+//! then treats like any other picture.
 //!
 //! A title is drawn in three layers, bottom to top: its drop shadow, its
 //! outline and its fill. The outline comes from an exact distance transform
@@ -196,8 +197,33 @@ pub fn title_box(spec: &TextSpec) -> [f32; 4] {
     [left, y - tall / 2.0, left + widest, y + tall / 2.0]
 }
 
-/// Rasterise a title into a transparent picture of the frame size. Lines are
-/// separated by `\n`.
+/// The same title in a picture that holds all of it, even what is out of the
+/// frame, for its pan/crop to bring it in. Also gives how many times wider and
+/// higher than the frame that picture is; the frame is in the middle of it.
+pub(crate) fn whole_title(spec: TextSpec) -> (TextSpec, [f32; 2]) {
+    /// Longest side of a picture, and most pixels of all of it. A larger title
+    /// is drawn with fewer pixels rather than cut.
+    const LONGEST: f32 = 8192.0;
+    const PIXELS: f32 = 33_554_432.0;
+    let (width, height) = (spec.frame.0.max(1) as f32, spec.frame.1.max(1) as f32);
+    let [left, top, right, bottom] = title_box(&spec);
+    // With the outline and the shadow, which follow the height of the text.
+    let around = |axis: usize| (spec.style.outline_width + spec.style.shadow_offset[axis].abs()) * spec.size;
+    let times =
+        |before: f32, after: f32, around: f32| (((0.5 - before).max(after - 0.5) + around) * 2.0).ceil().max(1.0);
+    let grown = [times(left, right, around(0) * height / width), times(top, bottom, around(1))];
+    if grown == [1.0; 2] {
+        return (spec, grown);
+    }
+    let (wide, high) = (width * grown[0], height * grown[1]);
+    let scale = (LONGEST / wide.max(high)).min((PIXELS / wide / high).sqrt()).min(1.0);
+    let frame = ((wide * scale).round() as u32, (high * scale).round() as u32);
+    let position = [0, 1].map(|axis| 0.5 + (spec.position[axis] - 0.5) / grown[axis]);
+    (TextSpec { size: spec.size / grown[1], position, frame, ..spec }, grown)
+}
+
+/// Rasterise a title into a transparent picture of the size `spec` gives to
+/// the frame. Lines are separated by `\n`.
 pub fn rasterize(spec: &TextSpec) -> RgbaImage {
     let (width, height) = (spec.frame.0.max(1) as usize, spec.frame.1.max(1) as usize);
     let mut pixels = vec![0_u8; width * height * 4];
@@ -549,6 +575,35 @@ mod tests {
         let back = rasterize(&missing);
         std::fs::remove_file(&path).unwrap();
         assert!(back == drawn);
+    }
+
+    #[test]
+    fn a_title_out_of_the_frame_is_drawn_whole_in_a_larger_picture() {
+        let style = TextStyle { outline_width: 0.1, shadow_offset: [0.0, 0.5], ..Default::default() };
+        let credits = |lines: usize, size: f32| {
+            let text = vec!["Montage et musique"; lines].join("\n");
+            TextSpec { text, size, position: [0.5, 0.7], style: style.clone(), ..spec("", [0.0; 2]) }
+        };
+        let fits = credits(3, 0.05);
+        assert_eq!(whole_title(fits.clone()), (fits, [1.0; 2]));
+
+        // The last one is so long that it takes a picture with fewer pixels.
+        for (spec, grown) in
+            [(credits(1, 0.25), [2.0, 1.0]), (credits(20, 0.05), [1.0, 2.0]), (credits(1000, 0.05), [1.0, 52.0])]
+        {
+            let pixels = spec.size * spec.frame.1 as f32;
+            let (whole, times) = whole_title(spec.clone());
+            assert_eq!(times, grown);
+            let [left, top, right, bottom] = title_box(&whole);
+            assert!(left >= 0.0 && top >= 0.0 && right <= 1.0 && bottom <= 1.0, "{:?}", title_box(&whole));
+            let (wide, high) = (spec.frame.0 as f32 * times[0], spec.frame.1 as f32 * times[1]);
+            let scale = whole.frame.1 as f32 / high;
+            assert!(scale == 1.0 || whole.frame.1 == 8192, "{:?}", whole.frame);
+            assert!((whole.frame.0 as f32 / wide - scale).abs() < 0.01);
+            // The letters are as large, and at the same place from the middle.
+            assert!((whole.size * whole.frame.1 as f32 / scale - pixels).abs() < 0.01);
+            assert!(((whole.position[1] - 0.5) * times[1] - 0.2).abs() < 1e-4);
+        }
     }
 
     #[test]

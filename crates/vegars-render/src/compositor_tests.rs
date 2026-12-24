@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use vegars_core::{
-    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, MediaSource, Time, Transform2D, Transition,
+    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, MediaSource, TextStyle, Time, Transform2D, Transition,
     TransitionKind, VideoFx, Wheels,
 };
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
@@ -537,6 +537,74 @@ fn titles_are_drawn_over_the_picture() {
     assert!(white > 100, "only {white} white pixels");
     // Away from the text the track below shows through.
     assert!(close(picture.at(4, 4), TEAL) && close(picture.at(155, 85), TEAL));
+}
+
+/// How far apart two pictures are, on average.
+fn difference(a: &Picture, b: &Picture) -> f64 {
+    let sum: u64 = a.pixels.iter().zip(&b.pixels).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    sum as f64 / a.pixels.len() as f64
+}
+
+#[test]
+fn a_title_larger_than_the_frame_is_whole_once_brought_into_it() {
+    // Reduced by half, it looks like one written half as large.
+    let text = "GRAND TITRE\nTROP LARGE";
+    let style = TextStyle {
+        outline_width: 0.05,
+        outline_color: [200, 30, 30, 255],
+        shadow_offset: [0.1, 0.2],
+        shadow_opacity: 0.8,
+        ..Default::default()
+    };
+    let half = Transform2D { scale: [0.5; 2], rotation: 20.0, ..Default::default() };
+    let transform = Transform2D { rotation: 20.0, ..Default::default() };
+    let mask = Mask {
+        shape: MaskShape::Rectangle,
+        center: [0.9, 0.6],
+        size: [1.2, 0.8],
+        rotation: 30.0,
+        ..Default::default()
+    };
+    let half_mask = Mask { center: [0.7, 0.55], size: [0.6, 0.4], feather: mask.feather / 2.0, ..mask };
+    let key = ChromaKey { enabled: true, color: [0.8, 0.1, 0.1], ..Default::default() };
+    // Blurred a little: they are not made of the same pixels.
+    let fx = VideoFx { blur: 4.0, ..Default::default() };
+    for (name, fx, half_fx) in [
+        ("plain", fx, fx),
+        ("masked", VideoFx { mask, ..fx }, VideoFx { mask: half_mask, ..fx }),
+        ("keyed", VideoFx { key, ..fx }, VideoFx { key, ..fx }),
+    ] {
+        let layer = |size: f32, fx: VideoFx, transform: Transform2D| {
+            let mut layer = Layer { fx, transform, ..title(text, size) };
+            let LayerContent::Text { style: its, .. } = &mut layer.content else { unreachable!() };
+            its.clone_from(&style);
+            layer
+        };
+        let (large, small) = (layer(0.5, fx, half), layer(0.25, half_fx, transform));
+        let shown = |layer: Layer, sliding: bool| {
+            let scene = TransitionScene {
+                transition: Transition { kind: TransitionKind::Push, direction: Direction::Left },
+                progress: 0.3,
+                outgoing: layer.clone(),
+                incoming: solid(TEAL, 1.0),
+            };
+            let over = match sliding {
+                true => TrackScene { level: 1.0, transition: Some(scene), ..Default::default() },
+                false => track(vec![layer]),
+            };
+            render_with(
+                &Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), over] },
+                &mut Frames::default(),
+                (320, 180),
+            )
+        };
+        for sliding in [false, true] {
+            let Some(expected) = shown(small.clone(), sliding) else { return };
+            let drawn = shown(large.clone(), sliding).unwrap();
+            let apart = difference(&expected, &drawn);
+            assert!(apart < 1.3, "{name}, in a transition: {sliding}: {apart}");
+        }
+    }
 }
 
 #[test]
