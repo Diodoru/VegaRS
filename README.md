@@ -13,7 +13,7 @@ A fast, native desktop non-linear video editor (NLE) written in Rust, inspired b
 
 1. Download the latest archive from the [Releases](../../releases) page.
 2. Extract the entire `.zip` folder (keep all bundled FFmpeg `.dll` files in the same directory as `vegars.exe`).
-3. Launch `vegars.exe`.
+3. Launch `vegars.exe`. It also opens the project given to it: `vegars.exe film.vrs`, or drop the file on its icon.
 
 ## Building from Source
 
