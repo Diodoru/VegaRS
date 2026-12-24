@@ -154,18 +154,18 @@ pub(crate) fn with_whole_clips<T>(
             clips.entry(group).or_default().push(member);
         }
     }
+    // What is edited is where the edit leaves it.
+    let edited: HashSet<EventId> = edited.iter().copied().collect();
     // The start of an event left behind, or that did not go as far as the rest.
     let place = |kind: TrackKind, event: &Event| {
-        // What is edited is where the edit leaves it.
-        let group = event.group.filter(|_| !edited.contains(&event.id))?;
-        let (members, own) = (clips.get(&group)?, moved_by(event)?);
+        let (members, own) = (clips.get(&event.group?)?, moved_by(event).filter(|_| !edited.contains(&event.id))?);
         let (start, end) = (event.start - own, event.end() - own);
         // A group may hold clips that are far apart: only what is played along
         // with an event is a part of the same one.
         let along = || members.iter().filter(|other| other.id != event.id && start < other.end && other.start < end);
         let recording = || along().filter(|other| event.media.is_some() && other.media == event.media);
-        // Rather than with the next part of the recording, that its sound goes on
-        // under for a while.
+        // A sound can go on for a while under the next part of its recording: that
+        // is not the one it belongs to.
         let mostly = |other: &&Member| {
             let shared = other.end.min(end) - other.start.max(start);
             shared + shared > (end - start).min(other.end - other.start)
@@ -365,16 +365,18 @@ fn follow_edge_on_tracks(project: &mut Project, ends: &[(TrackId, Time)], delta:
         for (track, start, _) in spans {
             from.entry(track).and_modify(|from| *from = (*from).min(start)).or_insert(start);
         }
+        let starts = edited.iter().map(|id| project.event(*id).map_or(Time::MAX, |event| event.start));
+        let edges: Vec<(TrackId, Time, Time)> =
+            starts.zip(ends).map(|(start, (track, end))| (*track, start, *end)).collect();
+        let ours: HashSet<Option<GroupId>> = gaps.iter().map(|gap| gap.group).filter(Option::is_some).collect();
         for (track, from) in from {
             // What fades in over an edge comes after it as well, unless it is
             // grouped with it.
             let over = |event: &&Event| {
-                let over = |(id, (on, end)): (&EventId, &(TrackId, Time))| {
-                    let started = project.event(*id).is_some_and(|edited| edited.start < event.start);
-                    *on == track && started && event.start < *end && *end < event.end()
+                let fades_in = |(on, start, end): &(TrackId, Time, Time)| {
+                    *on == track && *start < event.start && event.start < *end && *end < event.end()
                 };
-                let ours = gaps.iter().any(|gap| gap.group.is_some() && gap.group == event.group);
-                !ours && !exclude.contains(&event.id) && edited.iter().zip(ends).any(over)
+                !exclude.contains(&event.id) && !ours.contains(&event.group) && edges.iter().any(fades_in)
             };
             let events = project.track(track).into_iter().flat_map(|track| &track.events);
             let from = events.filter(over).map(|event| event.start).min().map_or(from, |start| start.min(from));
