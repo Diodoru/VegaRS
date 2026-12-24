@@ -1,5 +1,6 @@
-//! Titles: text rasterised on the CPU into a frame-sized RGBA picture, which
-//! the compositor then treats like any other picture.
+//! Titles: text rasterised on the CPU into an RGBA picture of the size of the
+//! frame, or larger for what a pan/crop brings into it, which the compositor
+//! then treats like any other picture.
 //!
 //! A title is drawn in three layers, bottom to top: its drop shadow, its
 //! outline and its fill. The outline comes from an exact distance transform
@@ -7,9 +8,9 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use vegars_core::{TextAlign, TextStyle};
 use vegars_media::RgbaImage;
 
@@ -32,15 +33,29 @@ fn default_font() -> Option<FontArc> {
     FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()
 }
 
+/// The fonts read so far; `None` for the files that cannot be read as one.
+fn font_files() -> MutexGuard<'static, HashMap<PathBuf, Option<FontArc>>> {
+    static FONTS: OnceLock<Mutex<HashMap<PathBuf, Option<FontArc>>>> = OnceLock::new();
+    FONTS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The font in the file at `path`, read once and kept. `None` if the file
 /// cannot be read as a font.
 fn font_file(path: &Path) -> Option<FontArc> {
-    static FONTS: OnceLock<Mutex<HashMap<PathBuf, Option<FontArc>>>> = OnceLock::new();
-    let mut fonts = FONTS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    fonts
+    font_files()
         .entry(path.to_owned())
         .or_insert_with(|| std::fs::read(path).ok().and_then(|bytes| FontArc::try_from_vec(bytes).ok()))
         .clone()
+}
+
+/// Whether the font chosen for a title cannot be read: another stands in for it.
+pub(crate) fn lacks_font(spec: &TextSpec) -> bool {
+    spec.style.font.as_deref().is_some_and(|path| font_file(path).is_none())
+}
+
+/// Forget the fonts that could not be read, for them to be tried again.
+pub(crate) fn retry_failed_fonts() {
+    font_files().retain(|_, font| font.is_some());
 }
 
 /// A rectangle of pixels, `left..right` by `top..bottom`.
@@ -74,7 +89,9 @@ fn distance_pass(values: &mut [f32], hull: &mut Vec<usize>, bounds: &mut Vec<f32
     for q in 1..n {
         loop {
             let p = hull[hull.len() - 1];
-            let meet = ((source[q] + (q * q) as f32) - (source[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+            // Without the squares of `q` and `p`: in a long picture, they would
+            // leave no room for the fractions.
+            let meet = (source[q] - source[p]) / (2.0 * (q - p) as f32) + (q + p) as f32 / 2.0;
             if meet <= bounds[hull.len() - 1] && hull.len() > 1 {
                 hull.pop();
                 bounds.pop();
@@ -108,11 +125,13 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     for y in 0..h {
         for x in 0..w {
             // The edge crosses a pixel partly covered: it is that much closer.
-            // Strokes thinner than a pixel have nothing but such pixels.
+            // Strokes thinner than a pixel have nothing but such pixels. The
+            // rasteriser leaves traces of its roundings between the strokes:
+            // what is too little to be seen is not covered.
             let covered = coverage[(region.top + y) * width + region.left + x];
             if covered >= 0.5 {
                 field[y * w + x] = 0.0;
-            } else if covered > 0.0 {
+            } else if covered > 1.0 / 255.0 {
                 field[y * w + x] = (1.0 - covered) * (1.0 - covered);
             }
         }
@@ -134,12 +153,25 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     field.iter().map(|squared| squared.sqrt()).collect()
 }
 
+/// The glyphs of a line of text. Characters that are never seen have none, and
+/// the spaces that the font lacks are plain ones: its box for what is missing
+/// is kept for the others.
+fn glyphs<'a, F: Font>(font: &'a impl ScaleFont<F>, line: &'a str) -> impl Iterator<Item = GlyphId> + 'a {
+    line.chars().filter_map(|character| match character {
+        '\r' | '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' => None,
+        '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' => None,
+        _ => match font.glyph_id(character) {
+            GlyphId(0) if character.is_whitespace() => Some(font.glyph_id(' ')),
+            glyph => Some(glyph),
+        },
+    })
+}
+
 /// Width of a line of text.
 fn line_width<F: Font>(font: &impl ScaleFont<F>, line: &str) -> f32 {
     let mut width = 0.0;
     let mut previous = None;
-    for character in line.chars() {
-        let glyph = font.glyph_id(character);
+    for glyph in glyphs(font, line) {
         width += previous.map_or(0.0, |previous| font.kern(previous, glyph)) + font.h_advance(glyph);
         previous = Some(glyph);
     }
@@ -172,8 +204,33 @@ pub fn title_box(spec: &TextSpec) -> [f32; 4] {
     [left, y - tall / 2.0, left + widest, y + tall / 2.0]
 }
 
-/// Rasterise a title into a transparent picture of the frame size. Lines are
-/// separated by `\n`.
+/// The same title in a picture that holds all of it, even what is out of the
+/// frame, for its pan/crop to bring it in. Also gives how many times wider and
+/// higher than the frame that picture is; the frame is in the middle of it.
+pub(crate) fn whole_title(spec: TextSpec) -> (TextSpec, [f32; 2]) {
+    /// Longest side of a picture, and most pixels of all of it. A larger title
+    /// is drawn with fewer pixels rather than cut.
+    const LONGEST: f32 = 8192.0;
+    const PIXELS: f32 = 33_554_432.0;
+    let (width, height) = (spec.frame.0.max(1) as f32, spec.frame.1.max(1) as f32);
+    let [left, top, right, bottom] = title_box(&spec);
+    // With the outline and the shadow, which follow the height of the text.
+    let around = |axis: usize| (spec.style.outline_width + spec.style.shadow_offset[axis].abs()) * spec.size;
+    let times =
+        |before: f32, after: f32, around: f32| (((0.5 - before).max(after - 0.5) + around) * 2.0).ceil().max(1.0);
+    let grown = [times(left, right, around(0) * height / width), times(top, bottom, around(1))];
+    if grown == [1.0; 2] {
+        return (spec, grown);
+    }
+    let (wide, high) = (width * grown[0], height * grown[1]);
+    let scale = (LONGEST / wide.max(high)).min((PIXELS / wide / high).sqrt()).min(1.0);
+    let frame = ((wide * scale).round() as u32, (high * scale).round() as u32);
+    let position = [0, 1].map(|axis| 0.5 + (spec.position[axis] - 0.5) / grown[axis]);
+    (TextSpec { size: spec.size / grown[1], position, frame, ..spec }, grown)
+}
+
+/// Rasterise a title into a transparent picture of the size `spec` gives to
+/// the frame. Lines are separated by `\n`.
 pub fn rasterize(spec: &TextSpec) -> RgbaImage {
     let (width, height) = (spec.frame.0.max(1) as usize, spec.frame.1.max(1) as usize);
     let mut pixels = vec![0_u8; width * height * 4];
@@ -197,8 +254,7 @@ pub fn rasterize(spec: &TextSpec) -> RgbaImage {
         };
         let baseline = anchor.1 - block_height / 2.0 + line_height * index as f32 + scaled.ascent();
         let mut previous = None;
-        for character in line.chars() {
-            let id = scaled.glyph_id(character);
+        for id in glyphs(&scaled, line) {
             x += previous.map_or(0.0, |previous| scaled.kern(previous, id));
             let glyph = id.with_scale_and_position(pixel_size, point(x, baseline));
             x += scaled.h_advance(id);
@@ -399,6 +455,20 @@ mod tests {
     }
 
     #[test]
+    fn spaces_and_invisible_characters_are_not_drawn_as_boxes() {
+        let drawn = |text: &str| rasterize(&spec(text, [0.5, 0.5]));
+        // The narrow space of French punctuation, and a thin one.
+        for space in ['\u{202F}', '\u{2009}', '\t'] {
+            assert!(drawn(&format!("va{space}?")) == drawn("va ?"), "{space:?}");
+        }
+        for unseen in ['\u{200B}', '\u{200E}', '\u{2060}', '\u{FE0F}', '\u{FEFF}', '\u{AD}', '\r'] {
+            assert!(drawn(&format!("va{unseen}?")) == drawn("va?"), "{unseen:?}");
+        }
+        // What is really missing still shows.
+        assert!(drawn("va\u{4E00}?") != drawn("va?"));
+    }
+
+    #[test]
     fn several_lines_stack_vertically() {
         let one = ink_bounds(&rasterize(&spec("Ligne", [0.5, 0.5]))).unwrap();
         let two = ink_bounds(&rasterize(&spec("Ligne\nLigne", [0.5, 0.5]))).unwrap();
@@ -439,6 +509,34 @@ mod tests {
         assert!(filled.0 > b.0 + 2 && filled.2 < b.2 - 2);
         // The fill itself has not moved.
         assert_eq!(bounds_of(&plain, |pixel| pixel == [255, 200, 0, 255]), Some(filled));
+    }
+
+    #[test]
+    fn the_outline_leaves_the_inside_of_the_letters_empty() {
+        // How much is drawn, in pixels, with an outline of so many pixels.
+        let surface = |pixels: f32| -> f32 {
+            let mut spec = TextSpec { size: 0.5, ..spec("Bonjour", [0.5, 0.5]) };
+            spec.style.outline_width = pixels / 90.0;
+            rasterize(&spec).pixels.as_chunks::<4>().0.iter().map(|pixel| f32::from(pixel[3]) / 255.0).sum()
+        };
+        // Each pixel more goes around the letters: it adds about as much as the one before.
+        let (first, second) = (surface(1.0) - surface(0.0), surface(2.0) - surface(1.0));
+        assert!(first < second * 1.5, "{first} then {second}");
+    }
+
+    #[test]
+    fn outlines_are_as_exact_far_down_a_long_title_as_at_the_top() {
+        // The same soft disc at both ends of a long picture.
+        let (width, height, down) = (24, 8192, 8000);
+        let mut coverage = vec![0.0; width * height];
+        for (x, y) in (0..width).flat_map(|x| (0..24).map(move |y| (x, y))) {
+            let covered = (5.3 - (x as f32 - 11.6).hypot(y as f32 - 11.8)).clamp(0.0, 1.0);
+            coverage[y * width + x] = covered;
+            coverage[(y + down) * width + x] = covered;
+        }
+        let far = distances(&coverage, width, Region { left: 0, top: 0, right: width, bottom: height });
+        let apart = (0..24 * width).map(|at| (far[at] - far[at + down * width]).abs()).fold(0.0, f32::max);
+        assert!(apart < 0.01, "{apart} pixels");
     }
 
     #[test]
@@ -489,6 +587,45 @@ mod tests {
         other.style.font = Some(font.path.clone());
         let drawn = rasterize(&other);
         assert!(ink_bounds(&drawn).is_some(), "{} drew nothing", font.path.display());
+
+        // A missing one that is back is used, once told to look for it again.
+        let path = std::env::temp_dir().join(format!("vegars-font-{}.ttf", std::process::id()));
+        missing.style.font = Some(path.clone());
+        assert!(rasterize(&missing) == reference);
+        std::fs::copy(&font.path, &path).unwrap();
+        retry_failed_fonts();
+        let back = rasterize(&missing);
+        std::fs::remove_file(&path).unwrap();
+        assert!(back == drawn);
+    }
+
+    #[test]
+    fn a_title_out_of_the_frame_is_drawn_whole_in_a_larger_picture() {
+        let style = TextStyle { outline_width: 0.1, shadow_offset: [0.0, 0.5], ..Default::default() };
+        let credits = |lines: usize, size: f32| {
+            let text = vec!["Montage et musique"; lines].join("\n");
+            TextSpec { text, size, position: [0.5, 0.7], style: style.clone(), ..spec("", [0.0; 2]) }
+        };
+        let fits = credits(3, 0.05);
+        assert_eq!(whole_title(fits.clone()), (fits, [1.0; 2]));
+
+        // The last one is so long that it takes a picture with fewer pixels.
+        for (spec, grown) in
+            [(credits(1, 0.25), [2.0, 1.0]), (credits(20, 0.05), [1.0, 2.0]), (credits(1000, 0.05), [1.0, 52.0])]
+        {
+            let pixels = spec.size * spec.frame.1 as f32;
+            let (whole, times) = whole_title(spec.clone());
+            assert_eq!(times, grown);
+            let [left, top, right, bottom] = title_box(&whole);
+            assert!(left >= 0.0 && top >= 0.0 && right <= 1.0 && bottom <= 1.0, "{:?}", title_box(&whole));
+            let (wide, high) = (spec.frame.0 as f32 * times[0], spec.frame.1 as f32 * times[1]);
+            let scale = whole.frame.1 as f32 / high;
+            assert!(scale == 1.0 || whole.frame.1 == 8192, "{:?}", whole.frame);
+            assert!((whole.frame.0 as f32 / wide - scale).abs() < 0.01);
+            // The letters are as large, and at the same place from the middle.
+            assert!((whole.size * whole.frame.1 as f32 / scale - pixels).abs() < 0.01);
+            assert!(((whole.position[1] - 0.5) * times[1] - 0.2).abs() < 1e-4);
+        }
     }
 
     #[test]

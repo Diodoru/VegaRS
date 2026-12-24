@@ -163,18 +163,68 @@ fn turned(uv: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(1.0 - uv.y, uv.x);
 }
 
+// The RGBA picture at a point, between its four closest texels. Each counts as
+// much as it is opaque: the colour of what is transparent, black most of the
+// time, would show as a line around the shapes. The result is premultiplied.
+fn picture_at(at: vec2<f32>) -> vec4<f32> {
+    // Between opaque texels, as in photos, the sampler gives the same in one read
+    // instead of four: large photos take many.
+    let mixed = textureSampleLevel(tex0, samp, at, 0.0);
+    if (mixed.a > 0.9999) {
+        return mixed;
+    }
+    let last = vec2<i32>(textureDimensions(tex0)) - 1;
+    let position = at * vec2<f32>(last + 1) - 0.5;
+    let first = floor(position);
+    let part = position - first;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let next = vec2<i32>(i % 2, i / 2);
+        let texel = textureLoad(tex0, clamp(vec2<i32>(first) + next, vec2<i32>(0), last), 0);
+        let weights = mix(vec2<f32>(1.0) - part, part, vec2<f32>(next));
+        sum = sum + vec4<f32>(texel.rgb * texel.a, texel.a) * weights.x * weights.y;
+    }
+    return sum;
+}
+
 // Content of a layer: solid colour, RGBA picture or YUV frame, keyed, masked
 // and graded.
 @fragment
 fn fs_content(in: VertexOutput) -> @location(0) vec4<f32> {
     let at = turned(in.uv);
-    let s0 = textureSample(tex0, samp, at);
-    let s1 = textureSample(tex1, samp, at);
-    let s2 = textureSample(tex2, samp, at);
     let mode = params.row0.w;
+    let is_rgba = mode > 0.5 && mode < 1.5;
+    // A sample takes in two texels in each direction. A picture reduced more
+    // than that needs several of them, spread over the pixel, for its thin
+    // details not to come and go as they move.
+    let along_x = dpdx(at);
+    let along_y = dpdy(at);
+    let size = vec2<f32>(textureDimensions(tex0));
+    let texels = vec2<f32>(length(along_x * size), length(along_y * size));
+    let count = clamp(vec2<i32>(ceil(texels * 0.5 - 0.01)), vec2<i32>(1), vec2<i32>(16));
+    var s0 = vec4<f32>(0.0);
+    var s1 = vec4<f32>(0.0);
+    var s2 = vec4<f32>(0.0);
+    for (var y = 0; y < count.y; y = y + 1) {
+        for (var x = 0; x < count.x; x = x + 1) {
+            let part = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(count) - 0.5;
+            let place = at + along_x * part.x + along_y * part.y;
+            if (is_rgba) {
+                s0 = s0 + picture_at(place);
+            } else {
+                s0 = s0 + textureSampleLevel(tex0, samp, place, 0.0);
+                s1 = s1 + textureSampleLevel(tex1, samp, place, 0.0);
+                s2 = s2 + textureSampleLevel(tex2, samp, place, 0.0);
+            }
+        }
+    }
+    let samples = f32(count.x * count.y);
+    s0 = s0 / samples;
+    s1 = s1 / samples;
+    s2 = s2 / samples;
     var rgba = params.color;
-    if (mode > 0.5 && mode < 1.5) {
-        rgba = s0;
+    if (is_rgba) {
+        rgba = vec4<f32>(s0.rgb / max(s0.a, 0.0001), s0.a);
     } else if (mode > 1.5) {
         var cb = s1.r;
         var cr = s2.r;
@@ -299,8 +349,10 @@ fn fs_transition(in: VertexOutput) -> @location(0) vec4<f32> {
             return outgoing(uv - direction * p) + incoming(uv + direction * (1.0 - p));
         }
         case 4: {
-            let above = incoming(uv + direction * (1.0 - p));
-            return above + outgoing(uv) * (1.0 - above.a);
+            // The new frame covers the old one whole, even where it is empty:
+            // what would show through it would go at once at the end.
+            let place = uv + direction * (1.0 - p);
+            return incoming(place) + outgoing(uv) * (1.0 - inside(place));
         }
         case 5: {
             let old = textureSampleLevel(tex0, samp, zoomed(uv, 1.0 + 2.0 * p), 0.0);
@@ -359,7 +411,8 @@ fn fs_blend(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, coverage + below.a * (1.0 - coverage));
 }
 
-// An adjustment event: grade what is below, seen over black.
+// An adjustment event: grade what is below, seen over black. That black is part
+// of the result: a clip that fades out stays dark under the blend modes above.
 @fragment
 fn fs_adjust(in: VertexOutput) -> @location(0) vec4<f32> {
     let below = textureSample(tex0, samp, in.uv).rgb;

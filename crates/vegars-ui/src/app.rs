@@ -785,6 +785,7 @@ impl eframe::App for VegarsApp {
         if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
             // Back from another application, which may have written a file again.
             self.editor.library.refresh();
+            self.editor.relinks.retry_failed = true;
         }
         self.editor.poll_media();
         self.editor.sync_proxies();

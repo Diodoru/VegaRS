@@ -173,6 +173,7 @@ impl PreviewRenderer {
         let settings = project.settings;
         let size = output_size((settings.width, settings.height), available);
         let recreated = self.compositor.resize(size.0, size.1);
+        self.compositor.set_shape(settings.width, settings.height);
         let scene = build_scene(project, time);
         let scene = if self.without_effects { scene.without_effects() } else { scene };
         self.compositor.follow_media(&project.media);

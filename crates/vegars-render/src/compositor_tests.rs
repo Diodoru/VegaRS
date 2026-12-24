@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use vegars_core::{
-    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, MediaSource, Time, Transform2D, Transition,
+    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, MediaSource, TextStyle, Time, Transform2D, Transition,
     TransitionKind, VideoFx, Wheels,
 };
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
@@ -87,6 +87,18 @@ fn media(id: u64) -> Layer {
         lut: None,
         transform: Transform2D::default(),
     }
+}
+
+/// A white title in the middle of the frame.
+fn title(text: &str, size: f32) -> Layer {
+    let content = LayerContent::Text {
+        text: text.into(),
+        size,
+        color: [255, 255, 255, 255],
+        position: [0.5, 0.5],
+        style: Default::default(),
+    };
+    Layer { content, ..solid([0.0; 3], 1.0) }
 }
 
 fn frame(width: u32, height: u32, layout: PixelLayout, planes: Vec<Vec<u8>>) -> Arc<VideoFrame> {
@@ -263,6 +275,35 @@ fn luts_apply_to_layers_and_to_adjustments() {
 }
 
 #[test]
+fn files_are_read_again_when_they_changed() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    let path = std::env::temp_dir().join(format!("vegars-lut-again-{}.cube", std::process::id()));
+    let fx =
+        VideoFx { lut: Some(vegars_core::LutUse { id: vegars_core::LutId(1), amount: 1.0 }), ..Default::default() };
+    let layer = Layer { fx, lut: Some(path.clone()), ..solid([1.0; 3], 1.0) };
+    let scene = Scene { tracks: vec![track(vec![layer])] };
+    // A table that turns everything into one level of grey.
+    let write = |level: &str| {
+        std::fs::write(&path, format!("LUT_3D_SIZE 2\n{}", format!("{level} {level} {level}\n").repeat(8)))
+    };
+    let mut shown = || {
+        compositor.retry_failed();
+        compositor.render(&scene, &mut Frames::default(), 1.0);
+        compositor.read_pixels()[0]
+    };
+    // Missing at first, then there, written again, and gone: it stays as it was.
+    assert_eq!(shown(), 255);
+    write("0.2").unwrap();
+    assert_eq!(shown(), 51);
+    write("0.60").unwrap();
+    assert_eq!(shown(), 153);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(shown(), 153);
+}
+
+#[test]
 fn an_adjustment_event_grades_the_tracks_below_it_only() {
     let fx = VideoFx { saturation: 0.0, ..Default::default() };
     let adjust = |amount| TrackScene {
@@ -317,6 +358,62 @@ fn pictures_keep_their_shape_and_their_transparency() {
     assert!(close(picture.at(4, 16), ORANGE));
     assert!(close(picture.at(59, 16), ORANGE));
     assert!(close(picture.at(20, 2), blended));
+}
+
+#[test]
+fn the_colour_of_what_is_transparent_does_not_show_at_the_edges() {
+    // Shapes over their own colour: a white logo, black where it is transparent
+    // as most tools write it, the opposite, and a white title.
+    let logo = |shape: [u8; 4], around: [u8; 4]| {
+        let is_shape = |n| (2..6).contains(&(n % 8)) && (2..6).contains(&(n / 8));
+        let texels = (0..64).flat_map(|n| if is_shape(n) { shape } else { around });
+        frame(8, 8, PixelLayout::Rgba, vec![texels.collect()])
+    };
+    let mut frames = Frames(HashMap::from([
+        (MediaId(1), logo([255; 4], [0; 4])),
+        (MediaId(2), logo([0, 0, 0, 255], [255, 255, 255, 0])),
+    ]));
+    for (shape, light) in [(media(1), 1.0), (media(2), 0.0), (title("WAM", 0.4), 1.0)] {
+        for scale in [0.4, 1.0, 1.7] {
+            let transform = Transform2D { scale: [scale; 2], rotation: 10.0, ..Default::default() };
+            let shape = Layer { transform, ..shape.clone() };
+            let scene = Scene { tracks: vec![track(vec![solid([light; 3], 1.0)]), track(vec![shape])] };
+            let Some(picture) = render_with(&scene, &mut frames, (160, 90)) else { return };
+            let wrong = (0..160 * 90).map(|n| picture.at(n % 160, n / 160)).find(|pixel| !close(*pixel, [light; 3]));
+            assert_eq!(wrong, None, "over {light}, at {scale}");
+        }
+    }
+}
+
+#[test]
+fn thin_details_do_not_come_and_go_in_reduced_pictures() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    // Four times smaller, then fifteen times.
+    for (width, height) in [(16, 90), (4, 24)] {
+        compositor.resize(width, height);
+        for offset in 0..8 {
+            // A white line of two pixels, at places one pixel apart.
+            let texels = || (0..64 * 360).map(|n| (176 + offset..178 + offset).contains(&(n / 64)));
+            let luma = texels().map(|white| if white { 235 } else { 16 }).collect();
+            let video = frame(64, 360, PixelLayout::Yuv420p, vec![luma, vec![128; 32 * 180], vec![128; 32 * 180]]);
+            let photo = texels().flat_map(|white| if white { [255; 4] } else { [0, 0, 0, 255] }).collect();
+            let photo = frame(64, 360, PixelLayout::Rgba, vec![photo]);
+            for picture in [video, photo] {
+                let mut frames = Frames(HashMap::from([(MediaId(1), picture)]));
+                compositor.render(&Scene { tracks: vec![track(vec![media(1)])] }, &mut frames, 1.0);
+                let pixels = compositor.read_pixels();
+                // All its light is there, wherever it falls.
+                let column = pixels.iter().skip(8).step_by(width as usize * 4);
+                let light = column.map(|level| f32::from(*level)).sum::<f32>() / 255.0;
+                let expected = 2.0 * height as f32 / 360.0;
+                assert!(
+                    (0.7..1.3).contains(&(light / expected)),
+                    "{light} for {expected}, line {offset}, {height} rows"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -396,6 +493,25 @@ fn blur_spreads_edges_and_leaves_flat_areas_alone() {
 }
 
 #[test]
+fn a_strong_blur_leaves_nothing_of_fine_details() {
+    // Thin columns far apart on the left, a white area on the right.
+    let row: Vec<u8> =
+        (0..1280).flat_map(|x| if x % 40 < 3 && x < 640 || x >= 960 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+    let mut frames = Frames(HashMap::from([(MediaId(1), frame(1280, 16, PixelLayout::Rgba, vec![row.repeat(16)]))]));
+    let fx = VideoFx { blur: 60.0, ..Default::default() };
+    let scene = Scene { tracks: vec![track(vec![Layer { fx, ..media(1) }])] };
+    let Some(picture) = render_with(&scene, &mut frames, (1280, 16)) else { return };
+    // The columns make an even grey.
+    for x in 200..400 {
+        assert!((picture.at(x, 8)[0] - 3.0 / 40.0).abs() < 1.5 / 255.0, "{:?} at {x}", picture.at(x, 8));
+    }
+    // The edge is a slope as even as that of a Gaussian of 30 pixels.
+    let steps = (800..1120).map(|x| picture.at(x + 1, 8)[0] - picture.at(x, 8)[0]);
+    let steepest = steps.fold(0.0, f32::max) * 255.0;
+    assert!((2.0..5.0).contains(&steepest), "{steepest}");
+}
+
+#[test]
 fn the_last_frame_stands_in_while_the_next_one_is_decoding() {
     let Some((device, queue)) = device() else { return };
     let mut compositor = Compositor::new(device, queue);
@@ -417,20 +533,7 @@ fn the_last_frame_stands_in_while_the_next_one_is_decoding() {
 
 #[test]
 fn titles_are_drawn_over_the_picture() {
-    let title = Layer {
-        content: LayerContent::Text {
-            text: "VEGARS".into(),
-            size: 0.5,
-            color: [255, 255, 255, 255],
-            position: [0.5, 0.5],
-            style: Default::default(),
-        },
-        gain: 1.0,
-        fx: VideoFx::default(),
-        lut: None,
-        transform: Transform2D::default(),
-    };
-    let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title])] };
+    let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title("VEGARS", 0.5)])] };
     let Some(picture) = render_with(&scene, &mut Frames::default(), (160, 90)) else { return };
 
     let white = (0..160)
@@ -440,6 +543,138 @@ fn titles_are_drawn_over_the_picture() {
     assert!(white > 100, "only {white} white pixels");
     // Away from the text the track below shows through.
     assert!(close(picture.at(4, 4), TEAL) && close(picture.at(155, 85), TEAL));
+}
+
+/// How far apart two pictures are, on average.
+fn difference(a: &Picture, b: &Picture) -> f64 {
+    let sum: u64 = a.pixels.iter().zip(&b.pixels).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    sum as f64 / a.pixels.len() as f64
+}
+
+#[test]
+fn a_title_larger_than_the_frame_is_whole_once_brought_into_it() {
+    // Reduced by half, it looks like one written half as large.
+    let text = "GRAND TITRE\nTROP LARGE";
+    let style = TextStyle {
+        outline_width: 0.05,
+        outline_color: [200, 30, 30, 255],
+        shadow_offset: [0.1, 0.2],
+        shadow_opacity: 0.8,
+        ..Default::default()
+    };
+    let half = Transform2D { scale: [0.5; 2], rotation: 20.0, ..Default::default() };
+    let transform = Transform2D { rotation: 20.0, ..Default::default() };
+    let mask = Mask {
+        shape: MaskShape::Rectangle,
+        center: [0.9, 0.6],
+        size: [1.2, 0.8],
+        rotation: 30.0,
+        ..Default::default()
+    };
+    let half_mask = Mask { center: [0.7, 0.55], size: [0.6, 0.4], feather: mask.feather / 2.0, ..mask };
+    let key = ChromaKey { enabled: true, color: [0.8, 0.1, 0.1], ..Default::default() };
+    // Blurred a little: they are not made of the same pixels.
+    let fx = VideoFx { blur: 4.0, ..Default::default() };
+    for (name, fx, half_fx) in [
+        ("plain", fx, fx),
+        ("masked", VideoFx { mask, ..fx }, VideoFx { mask: half_mask, ..fx }),
+        ("keyed", VideoFx { key, ..fx }, VideoFx { key, ..fx }),
+    ] {
+        let layer = |size: f32, fx: VideoFx, transform: Transform2D| {
+            let mut layer = Layer { fx, transform, ..title(text, size) };
+            let LayerContent::Text { style: its, .. } = &mut layer.content else { unreachable!() };
+            its.clone_from(&style);
+            layer
+        };
+        let (large, small) = (layer(0.5, fx, half), layer(0.25, half_fx, transform));
+        let shown = |layer: Layer, sliding: bool| {
+            let scene = TransitionScene {
+                transition: Transition { kind: TransitionKind::Push, direction: Direction::Left },
+                progress: 0.3,
+                outgoing: layer.clone(),
+                incoming: solid(TEAL, 1.0),
+            };
+            let over = match sliding {
+                true => TrackScene { level: 1.0, transition: Some(scene), ..Default::default() },
+                false => track(vec![layer]),
+            };
+            render_with(
+                &Scene { tracks: vec![track(vec![solid(ORANGE, 1.0)]), over] },
+                &mut Frames::default(),
+                (320, 180),
+            )
+        };
+        for sliding in [false, true] {
+            let Some(expected) = shown(small.clone(), sliding) else { return };
+            let drawn = shown(large.clone(), sliding).unwrap();
+            let apart = difference(&expected, &drawn);
+            assert!(apart < 1.3, "{name}, in a transition: {sliding}: {apart}");
+        }
+    }
+}
+
+#[test]
+fn titles_are_kept_from_a_picture_to_the_next_however_many() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(64, 36);
+    let scene = |count: usize| {
+        let titles = (0..count).map(|n| track(vec![title(&n.to_string(), 0.2)]));
+        Scene { tracks: titles.collect() }
+    };
+    compositor.render(&scene(12), &mut Frames::default(), 1.0);
+    let drawn = compositor.kept_titles();
+    assert_eq!(drawn.len(), 12);
+    compositor.render(&scene(12), &mut Frames::default(), 1.0);
+    assert_eq!(compositor.kept_titles(), drawn, "none was drawn again");
+    // Once they are gone, only the last ones stay.
+    compositor.render(&scene(1), &mut Frames::default(), 1.0);
+    assert_eq!(compositor.kept_titles().len(), 8);
+
+    // Nor do the large ones pile up: one that a pan/crop brings from 7 frames
+    // away takes 7168 by 4032 pixels, that is 116 MB.
+    compositor.resize(512, 288);
+    let far = |text: &str| {
+        let mut layer = title(text, 0.2);
+        let LayerContent::Text { position, .. } = &mut layer.content else { unreachable!() };
+        *position = [7.2; 2];
+        layer.transform.scale = [0.1; 2];
+        track(vec![layer])
+    };
+    for (texts, kept) in [(&["a"][..], 1), (&["b"], 2), (&["c"], 2), (&["a", "b", "c"], 3)] {
+        let tracks = texts.iter().map(|text| far(text)).collect();
+        compositor.render(&Scene { tracks }, &mut Frames::default(), 1.0);
+        assert_eq!(compositor.kept_titles().len(), kept, "{texts:?}");
+    }
+}
+
+#[test]
+fn titles_are_drawn_again_only_when_their_font_comes_back() {
+    let Some((device, queue)) = device() else { return };
+    let Some(font) = crate::fonts::system_fonts().into_iter().next() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(64, 36);
+    let path = std::env::temp_dir().join(format!("vegars-font-back-{}.ttf", std::process::id()));
+    let titles = [&font.path, &path].map(|path| {
+        let mut layer = title("Titre", 0.5);
+        let LayerContent::Text { style, .. } = &mut layer.content else { unreachable!() };
+        style.font = Some(path.clone());
+        track(vec![layer])
+    });
+    let scene = Scene { tracks: titles.into() };
+    let mut kept = || {
+        compositor.retry_failed();
+        compositor.render(&scene, &mut Frames::default(), 1.0);
+        compositor.kept_titles()
+    };
+    let drawn = kept();
+    assert_eq!(drawn.len(), 2);
+    assert_eq!(kept(), drawn, "nothing is back");
+    std::fs::copy(&font.path, &path).unwrap();
+    let again = kept();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(again.len(), 3, "one more, with its font");
+    assert_eq!(again[1], drawn[0]);
 }
 
 #[test]
@@ -497,6 +732,24 @@ fn every_transition_starts_with_one_picture_and_ends_with_the_other() {
 }
 
 #[test]
+fn a_slide_ends_without_the_first_picture_beside_the_second() {
+    let mut frames = Frames::default();
+    frames.0.insert(MediaId(1), halves(RED, GREEN));
+    // Higher than wide: most of the frame is empty.
+    frames.0.insert(MediaId(2), frame(1, 4, PixelLayout::Rgba, vec![[255; 16].to_vec()]));
+    let slide = Transition { kind: TransitionKind::Slide, direction: Direction::Left };
+    let scene = |progress| {
+        let scene = TransitionScene { transition: slide, progress, outgoing: media(1), incoming: media(2) };
+        Scene { tracks: vec![TrackScene { level: 1.0, transition: Some(scene), ..Default::default() }] }
+    };
+    let Some(end) = render_with(&scene(0.999), &mut frames, (64, 36)) else { return };
+    assert!(close(end.centre(), [1.0; 3]) && close(end.at(4, 18), [0.0; 3]), "{:?}", end.at(4, 18));
+    // Half-way, it covers the half of the frame it is on.
+    let half = render_with(&scene(0.5), &mut frames, (64, 36)).unwrap();
+    assert!(close(half.at(4, 18), RED) && close(half.at(36, 18), [0.0; 3]));
+}
+
+#[test]
 fn transitions_go_through_what_their_name_says() {
     use Direction::{Down, Left, Right};
     let Some(black) = transition(TransitionKind::DipToBlack, Left, 0.5) else { return };
@@ -549,6 +802,28 @@ fn blend_modes_match_the_cpu_reference() {
     // Over nothing, a track shows as it is, whatever its mode.
     let alone = TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
     assert!(close(render(&Scene { tracks: vec![alone] }).unwrap().centre(), ORANGE));
+}
+
+#[test]
+fn a_fade_under_an_adjustment_stays_dark_under_the_blend_modes() {
+    // The end of a fade out, with the blacks lifted, everywhere or in a mask.
+    let wheels = Wheels { lift: [0.1; 3], ..Default::default() };
+    for shape in [MaskShape::None, MaskShape::Ellipse] {
+        let fx = VideoFx { wheels, mask: Mask { shape, ..Default::default() }, ..Default::default() };
+        let adjustments = vec![Adjustment { fx, lut: None, amount: 1.0 }];
+        let adjusted = TrackScene { level: 1.0, adjustments, ..Default::default() };
+        let mut tracks = vec![track(vec![solid(ORANGE, 0.1)]), adjusted];
+        let Some(expected) = render(&Scene { tracks: tracks.clone() }) else { return };
+        // White multiplied and black added change nothing.
+        for (blend, color) in
+            [(BlendMode::Multiply, [1.0; 3]), (BlendMode::Add, [0.0; 3]), (BlendMode::Screen, [0.0; 3])]
+        {
+            tracks.truncate(2);
+            tracks.push(TrackScene { blend, ..track(vec![solid(color, 1.0)]) });
+            let picture = render(&Scene { tracks: tracks.clone() }).unwrap();
+            assert!(close(picture.centre(), expected.centre()), "{blend:?}, {shape:?}: {:?}", picture.centre());
+        }
+    }
 }
 
 #[test]

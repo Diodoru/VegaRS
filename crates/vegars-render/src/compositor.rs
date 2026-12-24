@@ -5,7 +5,7 @@
 //! 1. **content** — one layer into the `layer` target: YUV to RGB
 //!    conversion (or picture, or solid colour), chroma key, mask, colour
 //!    grading, pan/crop;
-//! 2. **blur** — two separable Gaussian passes on the layer, when it has blur;
+//! 2. **blur** — separable Gaussian passes on the layer, when it has blur;
 //! 3. **add** — the layer added to the `track` target, weighted by its gain,
 //!    so that the two sides of a crossfade sum up; the sides of a
 //!    **transition** are first mixed according to its kind;
@@ -22,6 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use vegars_core::keying::chroma;
 use vegars_core::{
@@ -32,7 +33,7 @@ use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
 use crate::lut::Cube;
 use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
-use crate::text::{rasterize, TextSpec};
+use crate::text::{lacks_font, rasterize, retry_failed_fonts, whole_title, TextSpec};
 
 /// Format of the intermediate targets.
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -58,8 +59,10 @@ fn trim_to<T>(frames: &mut Vec<T>, budget: usize, least: usize, frame: impl Fn(&
     }
     frames.drain(..extra);
 }
-/// Rasterised titles kept on the GPU.
+/// Rasterised titles kept on the GPU, unless a picture shows more.
 const TEXT_TEXTURES: usize = 8;
+/// Memory they can take, in bytes, unless a picture shows more.
+const TEXT_BYTES: usize = 256 * 1024 * 1024;
 /// Taps on each side of the centre in the blur shader.
 const BLUR_TAPS: f32 = 16.0;
 
@@ -145,6 +148,9 @@ struct Target {
 
 struct Targets {
     size: (u32, u32),
+    /// Aspect ratio of the frame: that of the project, which the size has only
+    /// give or take the rounding of its sides.
+    aspect: f32,
     accum: Target,
     /// Second composite target, swapped with `accum` by the passes that read
     /// it: adjustments and blend modes.
@@ -173,6 +179,14 @@ struct YuvTargets {
 struct LutTexture {
     view: wgpu::TextureView,
     size: usize,
+    /// The file it was read from, as it was then.
+    stamp: Option<(u64, SystemTime)>,
+}
+
+/// What changes when a file is written again: its size and its date.
+fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 /// Textures of something uploaded: up to three planes, and its aspect ratio.
@@ -180,6 +194,9 @@ struct Picture {
     views: Vec<wgpu::TextureView>,
     mode: f32,
     aspect: f32,
+    /// How many times wider and higher than the frame it is, all around it, for
+    /// a title that goes out of it (see [`whole_title`]). 1 for the others.
+    grown: [f32; 2],
     matrix: [f32; 4],
     range: [f32; 4],
 }
@@ -210,7 +227,9 @@ pub struct Compositor {
     targets: Option<Targets>,
     /// Uploaded frames, keyed by the address of the frame they hold alive.
     frames: Vec<(Arc<VideoFrame>, Arc<Picture>)>,
-    texts: Vec<(TextSpec, Arc<Picture>)>,
+    /// Titles, and whether each was drawn without its font; most recently used
+    /// last.
+    texts: Vec<(TextSpec, bool, Arc<Picture>)>,
     /// Last frame drawn for each media, shown while the next one is decoding;
     /// most recently used last.
     last: Vec<(MediaId, Arc<VideoFrame>)>,
@@ -335,6 +354,8 @@ impl Compositor {
             mapped_at_creation: false,
         });
         let blank_lut = lut_texture(&device, &queue, 1, &[0; 8]);
+        // A render looks for its fonts again, as it does for its other files.
+        retry_failed_fonts();
         let mut compositor = Self {
             blank_lut,
             luts: HashMap::new(),
@@ -410,6 +431,7 @@ impl Compositor {
         let output = self.device.create_texture(&Self::texture_descriptor(size, OUTPUT_FORMAT, false));
         self.targets = Some(Targets {
             size,
+            aspect: size.0 as f32 / size.1 as f32,
             accum: target(),
             spare: target(),
             track: target(),
@@ -423,6 +445,14 @@ impl Compositor {
         // Titles are rasterised for a frame size.
         self.texts.clear();
         true
+    }
+
+    /// Give the frame the shape of a project of this size, when the output is
+    /// not at its size. To be called after [`Self::resize`].
+    pub fn set_shape(&mut self, width: u32, height: u32) {
+        if let Some(targets) = &mut self.targets {
+            targets.aspect = width.max(1) as f32 / height.max(1) as f32;
+        }
     }
 
     /// The finished picture, for display.
@@ -491,6 +521,7 @@ impl Compositor {
                 PixelLayout::Nv12 => 3.0,
             },
             aspect: frame.width as f32 / frame.height.max(1) as f32,
+            grown: [1.0; 2],
             matrix: frame.matrix.coefficients(),
             range: [y_scale, y_offset, c_scale, 0.0],
         });
@@ -502,26 +533,34 @@ impl Compositor {
         picture
     }
 
-    fn rgba_picture(&self, image: &RgbaImage) -> Picture {
+    fn rgba_picture(&self, image: &RgbaImage, grown: [f32; 2]) -> Picture {
         Picture {
             views: vec![self.upload((image.width, image.height), OUTPUT_FORMAT, 4, &image.pixels)],
             mode: 1.0,
             aspect: image.width as f32 / image.height.max(1) as f32,
+            grown,
             matrix: [0.0; 4],
             range: [1.0, 0.0, 1.0, 0.0],
         }
     }
 
-    fn text_picture(&mut self, spec: TextSpec) -> Arc<Picture> {
-        if let Some((_, picture)) = self.texts.iter().find(|(cached, _)| *cached == spec) {
-            return Arc::clone(picture);
-        }
-        let picture = Arc::new(self.rgba_picture(&rasterize(&spec)));
-        self.texts.push((spec, Arc::clone(&picture)));
-        if self.texts.len() > TEXT_TEXTURES {
-            self.texts.remove(0);
-        }
+    fn text_picture(&mut self, spec: TextSpec, grown: [f32; 2]) -> Arc<Picture> {
+        // Its font may be back since it was drawn.
+        let lacking = lacks_font(&spec);
+        let known = self
+            .texts
+            .iter()
+            .position(|(cached, lacked, picture)| *cached == spec && *lacked == lacking && picture.grown == grown);
+        let known = known.map(|index| self.texts.remove(index).2);
+        let picture = known.unwrap_or_else(|| Arc::new(self.rgba_picture(&rasterize(&spec), grown)));
+        self.texts.push((spec, lacking, Arc::clone(&picture)));
         picture
+    }
+
+    /// The titles it keeps, by the address of their pictures.
+    #[cfg(test)]
+    pub(crate) fn kept_titles(&self) -> Vec<*const ()> {
+        self.texts.iter().map(|(.., picture)| Arc::as_ptr(picture).cast()).collect()
     }
 
     /// The LUT in the file at `path`, read the first time it is asked for.
@@ -529,10 +568,11 @@ impl Compositor {
         if let Some(known) = self.luts.get(path) {
             return known.clone();
         }
+        let stamp = stamp(path);
         let read = match Cube::read(path) {
             Ok(cube) => {
                 let view = lut_texture(&self.device, &self.queue, cube.size as u32, &cube.texels());
-                Some(Arc::new(LutTexture { view, size: cube.size }))
+                Some(Arc::new(LutTexture { view, size: cube.size, stamp }))
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), error, "LUT not read");
@@ -543,9 +583,12 @@ impl Compositor {
         read
     }
 
-    /// Try the LUTs that could not be read again.
+    /// Try the LUTs and the fonts that could not be read again, and read the
+    /// LUTs that were written since.
     pub fn retry_failed(&mut self) {
-        self.luts.retain(|_, lut| lut.is_some());
+        let is_current = |path: &Path, lut: &LutTexture| stamp(path).is_none_or(|now| lut.stamp == Some(now));
+        self.luts.retain(|path, lut| lut.as_ref().is_some_and(|lut| is_current(path, lut)));
+        retry_failed_fonts();
     }
 
     /// Run one pass: draw with `pipeline` into `target`, reading up to three textures.
@@ -619,8 +662,14 @@ impl Compositor {
     fn blur_pass(&self, target: &wgpu::TextureView, scratch: &wgpu::TextureView, size: (u32, u32), radius: f32) {
         // The radius is about two standard deviations. The shader has a
         // fixed number of taps: for large blurs they are spread further apart.
-        let sigma = radius / 2.0;
+        let mut sigma = radius / 2.0;
         let step = (3.0 * sigma / BLUR_TAPS).max(1.0);
+        if step > 1.0 {
+            // What would fall between them is blurred away first, with a
+            // deviation of half a step. The squares of deviations add up.
+            self.blur_pass(target, scratch, size, step);
+            sigma = (sigma * sigma - step * step / 4.0).sqrt();
+        }
         let mut params = Params::new();
         params.extra[0] = sigma / step;
         params.misc[2] = step / size.0 as f32;
@@ -649,14 +698,13 @@ impl Compositor {
         &mut self,
         layer: &Layer,
         frames: &mut dyn FrameSource,
-        frame_size: (u32, u32),
+        targets: &Targets,
     ) -> Option<(Params, Option<Arc<Picture>>, f32)> {
-        let frame_aspect = frame_size.0 as f32 / frame_size.1 as f32;
         let mut params = Params::new().with_fx(&layer.fx);
         match &layer.content {
             LayerContent::Solid { color } => {
                 params.color = *color;
-                Some((params, None, frame_aspect))
+                Some((params, None, targets.aspect))
             }
             LayerContent::Text { text, size, color, position, style } => {
                 let spec = TextSpec {
@@ -665,11 +713,14 @@ impl Compositor {
                     color: *color,
                     position: *position,
                     style: style.clone(),
-                    frame: frame_size,
+                    frame: targets.size,
                 };
-                let picture = self.text_picture(spec);
+                // What is out of the frame may be brought into it.
+                let still = layer.transform == Transform2D::default();
+                let (spec, grown) = if still { (spec, [1.0; 2]) } else { whole_title(spec) };
+                let picture = self.text_picture(spec, grown);
                 params.row0[3] = picture.mode;
-                Some((params, Some(picture), frame_aspect))
+                Some((params, Some(picture), targets.aspect))
             }
             LayerContent::Media { media, source, reversed, turns, pixel_aspect } => {
                 let known = self.last.iter().position(|(id, _)| id == media).map(|index| self.last.remove(index).1);
@@ -690,19 +741,23 @@ impl Compositor {
     /// Draw `layer` alone in the `layer` target: its picture, graded, placed
     /// and blurred. Returns whether there was a picture.
     fn draw_layer(&mut self, targets: &Targets, layer: &Layer, frames: &mut dyn FrameSource, blur_scale: f32) -> bool {
-        let size = targets.size;
-        let frame_aspect = size.0 as f32 / size.1 as f32;
-        let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { return false };
-        let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
-        params = params.with_key(&layer.fx.key).with_mask(&layer.fx.mask, aspect);
-        params.row0[..3].copy_from_slice(&[a, b, tx]);
-        params.row1[..3].copy_from_slice(&[c, d, ty]);
+        let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, targets) else { return false };
+        let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, targets.aspect);
+        // A larger picture goes out on every side: the mask stays where it is.
+        let grown @ [across, down] = picture.as_ref().map_or([1.0; 2], |picture| picture.grown);
+        let mut mask = layer.fx.mask;
+        mask.center = [0, 1].map(|axis| 0.5 + (mask.center[axis] - 0.5) / grown[axis]);
+        mask.size = [mask.size[0] / across, mask.size[1] / down];
+        mask.feather /= down;
+        params = params.with_key(&layer.fx.key).with_mask(&mask, aspect * across / down);
+        params.row0[..3].copy_from_slice(&[a * across, b * down, tx]);
+        params.row1[..3].copy_from_slice(&[c * across, d * down, ty]);
         let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
         let lut = layer.lut.as_deref().and_then(|path| self.lut(path));
         self.pass_with_lut(&self.content, &targets.layer.view, true, &params, &views, lut.as_deref());
         let radius = layer.fx.blur * blur_scale;
         if radius > 0.05 {
-            self.blur_pass(&targets.layer.view, &targets.scratch.view, size, radius);
+            self.blur_pass(&targets.layer.view, &targets.scratch.view, targets.size, radius);
         }
         true
     }
@@ -776,7 +831,7 @@ impl Compositor {
                     if radius > 0.05 {
                         self.blur_pass(&targets.spare.view, &targets.scratch.view, size, radius);
                     }
-                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, size.0 as f32 / size.1 as f32);
+                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, targets.aspect);
                     mix.misc[1] = adjustment.amount;
                     let both = [&targets.accum.view, &targets.spare.view];
                     self.pass(&self.masked, &targets.scratch.view, false, &mix, &both);
@@ -826,6 +881,13 @@ impl Compositor {
         }
         self.pass(&self.present, &targets.output_view, false, &Params::new(), &[&targets.accum.view]);
         self.targets = Some(targets);
+        // Those of this picture are all kept: the next one needs them too.
+        let bytes = |(spec, ..): &(TextSpec, bool, Arc<Picture>)| spec.frame.0 as usize * spec.frame.1 as usize * 4;
+        while self.texts.len() > scene.titles()
+            && (self.texts.len() > TEXT_TEXTURES || self.texts.iter().map(bytes).sum::<usize>() > TEXT_BYTES)
+        {
+            self.texts.remove(0);
+        }
     }
 
     /// Convert the picture last rendered to NV12 (BT.709, video range), as
