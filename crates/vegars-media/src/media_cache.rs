@@ -78,9 +78,13 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     file.seek(SeekFrom::Start(size.saturating_sub(SAMPLE_BYTES)))?;
     Read::by_ref(&mut file).take(SAMPLE_BYTES).read_to_end(&mut sample)?;
     // The tracks of a song have the same length, often the same date, and start
-    // and end with silence. Compressed files do not look like that: they are
-    // spared the reading, and keep the name they had in the cache.
-    if sample.iter().filter(|byte| **byte == 0).count() > sample.len() / 8 * 7 {
+    // and end with silence: nearly nothing but the same few bytes, zeros or
+    // others. The other files are spared the reading, and keep the name they had
+    // in the cache.
+    let mut counts = [0; 256];
+    sample.iter().for_each(|byte| counts[usize::from(*byte)] += 1);
+    counts.sort_unstable();
+    if counts[240..].iter().sum::<usize>() > sample.len() / 4 * 3 {
         for block in 1..=BLOCKS {
             file.seek(SeekFrom::Start(size / (BLOCKS + 1) * block))?;
             Read::by_ref(&mut file).take(BLOCK_BYTES).read_to_end(&mut sample)?;
@@ -409,16 +413,19 @@ mod tests {
     #[test]
     fn sounds_silent_at_both_ends_are_not_mistaken_for_one_another() {
         let date = SystemTime::now();
-        // A header, silence, and a voice in the middle.
-        let known = [12_000, 3000].map(|level: i16| {
-            let path = testutil::temp_path("stem.wav");
-            let sound = (0..144_000).map(|n| if (48_000..96_000).contains(&n) { level } else { 0 });
-            testutil::write_wav(&path, 48_000, 1, &sound.collect::<Vec<_>>());
-            File::options().write(true).open(&path).unwrap().set_modified(date).unwrap();
-            let fingerprint = fingerprint(&path).unwrap();
-            fs::remove_file(&path).unwrap();
-            fingerprint
-        });
-        assert_ne!(known[0], known[1]);
+        // The silence of a sound in 16 bits, in 8 bits, and what fills an MP3.
+        for silence in [[0, 0], [0x80, 0x80], [0xAA, 0x55]] {
+            // A header, silence, and a voice in the middle.
+            let known = [12, 3].map(|voice: u8| {
+                let path = testutil::temp_path("stem.wav");
+                let sound = (0..144_000).map(|n| if (48_000..96_000).contains(&n) { [voice, 0] } else { silence });
+                fs::write(&path, [&[7; 1000][..], sound.collect::<Vec<_>>().as_flattened()].concat()).unwrap();
+                File::options().write(true).open(&path).unwrap().set_modified(date).unwrap();
+                let fingerprint = fingerprint(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                fingerprint
+            });
+            assert_ne!(known[0], known[1], "{silence:?}");
+        }
     }
 }
