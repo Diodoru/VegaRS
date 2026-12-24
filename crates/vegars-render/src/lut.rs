@@ -26,6 +26,8 @@ impl Cube {
         let (mut cube_size, mut curve_size) = (None, None);
         let (mut low, mut high) = ([0.0_f32; 3], [1.0_f32; 3]);
         let mut values: Vec<[f32; 3]> = Vec::new();
+        // Some editors begin their files with a mark.
+        let text = text.trim_start_matches('\u{FEFF}');
         for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
             let mut words = line.split_whitespace();
             let first = words.next().unwrap_or_default();
@@ -144,6 +146,8 @@ mod tests {
             assert!(near(cube.apply(rgb), [rgb[2], rgb[1] / 2.0, rgb[0]]), "{rgb:?}: {:?}", cube.apply(rgb));
         }
         assert!(near(cube.apply([-1.0, 5.0, 0.5]), [0.5, 0.5, 0.0]));
+        // Saved again by a text editor that marks its files.
+        assert_eq!(Cube::parse(&format!("\u{FEFF}{SWAP}")), Ok(cube));
     }
 
     #[test]
