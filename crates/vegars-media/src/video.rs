@@ -440,7 +440,9 @@ impl VideoReader {
     /// Give up on the GPU: decode in software from where the reader was.
     fn fall_back_to_software(&mut self) -> bool {
         let Ok(decoder) = open_decoder(&self.parameters, None, self.threads) else { return false };
-        self.seek(self.resume_at());
+        if !self.seek(self.resume_at()) && self.start_over().is_err() {
+            return false;
+        }
         self.decoder = decoder;
         self.hardware = None;
         self.reopened = true;
@@ -513,8 +515,12 @@ impl VideoReader {
         let (mut sought, mut earlier) = (None, SEEK_AHEAD * self.step);
         let lost = self.last.is_none() && self.draining;
         if !self.still && (lost || !self.goes_on_to(target)) {
-            sought = Some(target);
-            self.seek(target);
+            if self.seek(target) {
+                sought = Some(target);
+            } else {
+                // Trying can have lost the place, in a raw video for example.
+                self.start_over()?;
+            }
         }
         loop {
             let frame = self.advance()?;
@@ -607,8 +613,6 @@ impl VideoReader {
     fn seek(&mut self, target: i64) -> bool {
         let seconds = target as f64 / self.frame_rate() + self.start as f64 * self.time_base;
         let timestamp = (seconds * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
-        // A failed seek (unseekable stream) leaves the reader where it was:
-        // decoding simply continues from there.
         let moved = self.input.seek(timestamp, ..timestamp + 1).is_ok();
         if moved {
             self.decoder.flush();
@@ -627,7 +631,7 @@ impl VideoReader {
                     // FFmpeg turns to software by itself when the GPU cannot
                     // decode this very stream (its profile, its size...), but
                     // on a single thread.
-                    if self.threads > 1 && self.seek(self.resume_at()) && self.fall_back_to_software() {
+                    if self.threads > 1 && self.fall_back_to_software() {
                         continue;
                     }
                 }
@@ -1153,6 +1157,27 @@ mod tests {
         }
         drop(reader);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_raw_video_is_read_again_to_go_elsewhere() {
+        // FFmpeg cannot seek in it. The graphics card refuses the second one.
+        for format in ["yuv420p", "yuv444p"] {
+            let source = "testsrc2=size=320x180:rate=25:duration=12";
+            let coding = ["-pix_fmt", format, "-c:v", "libx264", "-g", "25"];
+            let Some(path) = testutil::make_coded_video("raw.h264", source, &coding) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            for open in [VideoReader::open, VideoReader::open_fast] {
+                let mut reader = open(&path).unwrap();
+                for seconds in [0, 6, 0, 11, 2] {
+                    let index = reader.frame_index_at(Time::from_secs(seconds));
+                    assert_eq!(reader.frame_at(index).unwrap().unwrap().index, index, "{format}");
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]
