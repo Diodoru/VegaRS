@@ -8,7 +8,7 @@ use ffmpeg_next::format::sample::{Sample, Type as SampleType};
 use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::software::resampling;
-use ffmpeg_next::{frame, ChannelLayout};
+use ffmpeg_next::{frame, ChannelLayout, Dictionary};
 
 use crate::error::MediaError;
 use crate::packets::next_packet;
@@ -21,6 +21,16 @@ const RESAMPLER_SLACK: usize = 4096;
 /// An output frame in the store format with room for `capacity` samples.
 fn output_frame(capacity: usize) -> frame::Audio {
     frame::Audio::new(Sample::I16(SampleType::Packed), capacity, ChannelLayout::STEREO)
+}
+
+/// How to bring a sound of the given `layout` to stereo. By itself, the
+/// resampler plays a single channel 3 dB lower than it is on both sides.
+fn mix_options(layout: ChannelLayout) -> Dictionary<'static> {
+    let mut options = Dictionary::new();
+    if layout == ChannelLayout::MONO {
+        options.set("rmvol", "1.4142135623730951");
+    }
+    options
 }
 
 /// Largest start offset between streams that is compensated. Anything
@@ -243,13 +253,14 @@ impl StreamDecoder {
     fn convert(&mut self, decoded: &mut frame::Audio) -> Result<frame::Audio, ffmpeg::Error> {
         let resampler = match &mut self.resampler {
             Some(resampler) => resampler,
-            none => none.insert(resampling::Context::get(
+            none => none.insert(resampling::Context::get_with(
                 decoded.format(),
                 decoded.channel_layout(),
                 decoded.rate(),
                 Sample::I16(SampleType::Packed),
                 ChannelLayout::STEREO,
                 PCM_RATE,
+                mix_options(decoded.channel_layout()),
             )?),
         };
         // Room for every sample this frame can produce at the output rate,
@@ -402,10 +413,10 @@ mod tests {
 
         let frames = decoded.len() / 2;
         assert!((frames as i64 - 48_000).abs() < 64, "decoded {frames} frames");
-        // Both channels carry the mono signal, at about its original level.
+        // Both channels carry the mono signal, at its original level.
         assert!(decoded.as_chunks::<2>().0.iter().all(|frame| (i32::from(frame[0]) - i32::from(frame[1])).abs() <= 1));
         let level = peak(&decoded);
-        assert!((0.3..0.55).contains(&level), "peak was {level}");
+        assert!((level - 0.5).abs() < 0.01, "peak was {level}");
     }
 
     #[test]
