@@ -8,7 +8,7 @@ use std::path::PathBuf;
 
 use vegars_core::{
     event_gain_at, ActiveTransition, BlendMode, Event, EventContent, MediaId, Project, TextStyle, Time, Track,
-    TrackKind, Transform2D, Transition, VideoFx,
+    TrackKind, Transform2D, Transition, VideoFx, VideoStreamInfo,
 };
 
 /// What a layer shows.
@@ -22,6 +22,8 @@ pub enum LayerContent {
         reversed: bool,
         /// Quarter turns clockwise to give to the frame.
         turns: u8,
+        /// How much wider than high the pixels of the frame are.
+        pixel_aspect: f32,
     },
     /// A flat RGBA colour (straight alpha, `0..=1`).
     Solid { color: [f32; 4] },
@@ -182,9 +184,15 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
         EventContent::Media => match event.media {
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
-                let turns = project.media(media)?.video?.turns;
-                let (source, reversed) = (event.source_time_at(time), event.is_backwards_at(time));
-                LayerContent::Media { media, source, reversed, turns }
+                let VideoStreamInfo { turns, pixel_shape: [wide, high], .. } = project.media(media)?.video?;
+                let (source, reversed) = (event.picture_time_at(time), event.is_backwards_at(time));
+                LayerContent::Media {
+                    media,
+                    source,
+                    reversed,
+                    turns,
+                    pixel_aspect: wide.max(1) as f32 / high.max(1) as f32,
+                }
             }
             None => {
                 let [r, g, b] = placeholder_rgb(content_seed(event));
@@ -323,7 +331,7 @@ mod tests {
     #[test]
     fn the_velocity_of_an_event_freezes_and_reverses_its_media() {
         let (mut project, upper, _) = two_tracks();
-        let video = VideoStreamInfo { turns: 0, width: 640, height: 360, frame_rate: FrameRate::FPS_25 };
+        let video = VideoStreamInfo::new(640, 360, FrameRate::FPS_25);
         let clip = project.add_media("clip.mp4", secs(60.0), Some(video), None);
         let id = add(&mut project, upper, "clip", 0.0, 10.0);
         (project.event_mut(id).unwrap().media, project.event_mut(id).unwrap().source_offset) = (Some(clip), secs(20.0));
@@ -339,6 +347,8 @@ mod tests {
             let LayerContent::Media { source, reversed, .. } = scene.tracks[0].layers[0].content else { panic!() };
             assert!((source.as_secs_f64() - expected).abs() < 1e-6, "at {time}: {source:?}");
             assert_eq!(reversed, backwards, "at {time}");
+            // Backwards, the frame that ends there.
+            assert_eq!(source < secs(expected), backwards, "at {time}");
         }
     }
 
@@ -437,7 +447,7 @@ mod tests {
     #[test]
     fn media_events_point_into_their_source_and_audio_media_show_nothing() {
         let (mut project, upper, _) = two_tracks();
-        let video = Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        let video = Some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25));
         let clip = project.add_media("clip.mp4", secs(60.0), video, None);
         let sound = project.add_media("music.wav", secs(60.0), None, None);
         let id = add(&mut project, upper, "clip", 10.0, 10.0);
@@ -451,7 +461,7 @@ mod tests {
         let scene = build_scene(&project, secs(12.0));
         assert_eq!(
             scene.tracks[0].layers[0].content,
-            LayerContent::Media { media: clip, source: secs(9.0), reversed: false, turns: 0 }
+            LayerContent::Media { media: clip, source: secs(9.0), reversed: false, turns: 0, pixel_aspect: 1.0 }
         );
 
         project.event_mut(id).unwrap().media = Some(sound);

@@ -66,12 +66,18 @@ pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> M
     }
 }
 
-/// Bring the audio streams listed for a file already in the pool in line
-/// with what the file holds: projects saved by earlier versions only list
-/// one of them.
+/// Bring what is listed for a file already in the pool in line with what the
+/// file holds: projects saved by earlier versions only list one of its audio
+/// streams, and too short a duration, if any, for a file that does not tell it.
+/// One that was still being recorded gets longer too.
 pub fn refresh_media(project: &mut Project, path: &Path, info: &MediaInfo) {
-    for media in project.media.iter_mut().filter(|media| media.path == path && media.audio != info.audio) {
-        Arc::make_mut(media).audio = info.audio.clone();
+    for media in project.media.iter_mut().filter(|media| media.path == path) {
+        if media.audio != info.audio {
+            Arc::make_mut(media).audio = info.audio.clone();
+        }
+        if media.duration < info.duration {
+            Arc::make_mut(media).duration = info.duration;
+        }
     }
 }
 
@@ -202,12 +208,7 @@ mod tests {
     fn info(video: bool, audio: bool) -> MediaInfo {
         MediaInfo {
             duration: Time::from_secs(12),
-            video: video.then_some(VideoStreamInfo {
-                turns: 0,
-                width: 1920,
-                height: 1080,
-                frame_rate: FrameRate::FPS_25,
-            }),
+            video: video.then_some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25)),
             audio: audio
                 .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, index: usize::from(video), title: None })
                 .into_iter()
@@ -361,6 +362,18 @@ mod tests {
 
         assert_eq!(project.media[0].audio.len(), 2);
         assert_eq!(project.media[0].audio[1].title.as_deref(), Some("Micro"));
+    }
+
+    #[test]
+    fn a_recording_longer_than_was_known_gets_its_duration() {
+        // Once taken for a still, wrongly guessed, or not over when it was imported.
+        for known in [0, 8] {
+            let mut project = Project::new("test");
+            let path = Path::new("crashed.mkv");
+            project.add_media(path, Time::from_secs(known), None, None);
+            refresh_media(&mut project, path, &info(true, true));
+            assert_eq!(project.media[0].duration, Time::from_secs(12));
+        }
     }
 
     #[test]

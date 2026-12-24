@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::ids::MediaId;
-use crate::media::{AudioStreamInfo, MediaSource};
+use crate::media::{AudioStreamInfo, MediaSource, VideoStreamInfo};
 use crate::project::Project;
 
 /// The audio stream of a new file that stands for `streams[position]` of the
@@ -57,10 +57,14 @@ pub fn relink_media(project: &mut Project, source: MediaSource) -> EditResult<()
     let same = old.duration == source.duration && (old.duration > crate::Time::ZERO || old.name == source.name);
     if let (Some(old), Some(new), true) = (old.video, &mut source.video, same) {
         // The same video in another place keeps the turn it has here: clips may
-        // have been framed for it.
+        // have been framed for it. The same goes for the shape of its pixels,
+        // which are square in the projects made before it was known.
         let kept = new.turned(old.turns);
+        let shaped = old.turned(0).with_pixel_shape(new.pixel_shape).turned(old.turns);
         if (kept.width, kept.height) == (old.width, old.height) {
             *new = kept;
+        } else if old.pixel_shape == [1, 1] && (kept.width, kept.height) == (shaped.width, shaped.height) {
+            *new = VideoStreamInfo { frame_rate: new.frame_rate, ..old };
         }
     }
     project.media[position] = Arc::new(source);
@@ -106,7 +110,6 @@ pub fn remove_media(project: &mut Project, ids: &[MediaId]) -> EditResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::media::VideoStreamInfo;
     use crate::project::testutil::*;
     use crate::time::{FrameRate, Time};
     use crate::track::TrackKind;
@@ -115,8 +118,7 @@ mod tests {
         AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: title.map(str::to_owned) }
     }
 
-    const VIDEO: Option<VideoStreamInfo> =
-        Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+    const VIDEO: Option<VideoStreamInfo> = Some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25));
 
     fn file(id: MediaId, path: &str, video: Option<VideoStreamInfo>, audio: Vec<AudioStreamInfo>) -> MediaSource {
         MediaSource { id, path: path.into(), name: path.into(), duration: Time::from_secs(60), video, audio }
@@ -193,7 +195,7 @@ mod tests {
     fn a_media_is_turned_and_stays_so_when_it_moves() {
         use crate::media::{turned_uv, VideoStreamInfo};
         let mut project = Project::new("test");
-        let video = VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25, turns: 0 };
+        let video = VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25);
         let id = project.add_media("a.mp4", crate::Time::from_secs(5), Some(video), []);
         let shown = |project: &Project| project.media(id).unwrap().video.map(|v| (v.width, v.height, v.turns)).unwrap();
         // An old project, whose file asks for a turn it never had.
@@ -217,5 +219,30 @@ mod tests {
         assert_eq!(turned_uv(1, [1.0, 0.0]), [0.0, 0.0]);
         assert_eq!(turned_uv(2, [1.0, 1.0]), [0.0, 0.0]);
         assert_eq!(turned_uv(3, [0.0, 1.0]), [0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_media_keeps_its_shape_when_it_moves() {
+        // A DV video, as older projects saw it, as it is now, and saved again
+        // with square pixels.
+        let flat = VideoStreamInfo::new(720, 576, FrameRate::FPS_25);
+        let dv = flat.with_pixel_shape([16, 11]);
+        let square = VideoStreamInfo::new(1047, 576, FrameRate::FPS_25);
+        // What the project knows, the new file, and what is kept.
+        let cases = [
+            (flat, dv, flat),
+            (flat.turned(1), dv, flat.turned(1)),
+            (flat, dv.turned(1), flat),
+            (dv.turned(1), dv, dv.turned(1)),
+            // The same picture, from pixels of another shape.
+            (dv.turned(1), square, square.turned(1)),
+            (square.turned(1), dv, dv.turned(1)),
+        ];
+        for (known, new, kept) in cases {
+            let mut project = Project::new("test");
+            let id = project.add_media("D:/dv.avi", Time::from_secs(60), Some(known), []);
+            relink_media(&mut project, file(id, "E:/dv.avi", Some(new), vec![])).unwrap();
+            assert_eq!(project.media(id).unwrap().video, Some(kept), "{known:?} given {new:?}");
+        }
     }
 }
