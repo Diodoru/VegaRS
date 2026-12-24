@@ -594,6 +594,24 @@ fn every_transition_starts_with_one_picture_and_ends_with_the_other() {
 }
 
 #[test]
+fn a_slide_ends_without_the_first_picture_beside_the_second() {
+    let mut frames = Frames::default();
+    frames.0.insert(MediaId(1), halves(RED, GREEN));
+    // Higher than wide: most of the frame is empty.
+    frames.0.insert(MediaId(2), frame(1, 4, PixelLayout::Rgba, vec![[255; 16].to_vec()]));
+    let slide = Transition { kind: TransitionKind::Slide, direction: Direction::Left };
+    let scene = |progress| {
+        let scene = TransitionScene { transition: slide, progress, outgoing: media(1), incoming: media(2) };
+        Scene { tracks: vec![TrackScene { level: 1.0, transition: Some(scene), ..Default::default() }] }
+    };
+    let Some(end) = render_with(&scene(0.999), &mut frames, (64, 36)) else { return };
+    assert!(close(end.centre(), [1.0; 3]) && close(end.at(4, 18), [0.0; 3]), "{:?}", end.at(4, 18));
+    // Half-way, it covers the half of the frame it is on.
+    let half = render_with(&scene(0.5), &mut frames, (64, 36)).unwrap();
+    assert!(close(half.at(4, 18), RED) && close(half.at(36, 18), [0.0; 3]));
+}
+
+#[test]
 fn transitions_go_through_what_their_name_says() {
     use Direction::{Down, Left, Right};
     let Some(black) = transition(TransitionKind::DipToBlack, Left, 0.5) else { return };

@@ -343,8 +343,10 @@ fn fs_transition(in: VertexOutput) -> @location(0) vec4<f32> {
             return outgoing(uv - direction * p) + incoming(uv + direction * (1.0 - p));
         }
         case 4: {
-            let above = incoming(uv + direction * (1.0 - p));
-            return above + outgoing(uv) * (1.0 - above.a);
+            // The new frame covers the old one whole, even where it is empty:
+            // what would show through it would go at once at the end.
+            let place = uv + direction * (1.0 - p);
+            return incoming(place) + outgoing(uv) * (1.0 - inside(place));
         }
         case 5: {
             let old = textureSampleLevel(tex0, samp, zoomed(uv, 1.0 + 2.0 * p), 0.0);
