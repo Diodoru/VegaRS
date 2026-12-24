@@ -3,10 +3,12 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::event::Event;
 use crate::files::{follow, way_to};
 use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
@@ -95,8 +97,12 @@ fn read_json(json: &str) -> Result<File, PersistError> {
     if header.version > VERSION {
         return Err(PersistError::UnsupportedVersion(header.version));
     }
-    let file: File = serde_json::from_str(json)?;
+    let mut file: File = serde_json::from_str(json)?;
     check(&file.project)?;
+    // Both fades of an event have to fit in it: the edits rely on that.
+    for track in &mut file.project.tracks {
+        Arc::make_mut(track).events.iter_mut().for_each(Event::clamp_fades);
+    }
     Ok(file)
 }
 
@@ -272,6 +278,17 @@ mod tests {
             *damaged.pointer_mut(place).unwrap() = value;
             assert!(matches!(from_json(&damaged.to_string()), Err(PersistError::Damaged(_))), "{place}");
         }
+    }
+
+    #[test]
+    fn a_fade_longer_than_its_event_is_brought_back_inside() {
+        let (mut project, track) = project_with_track();
+        let event = add(&mut project, track, 0.0, 4.0);
+        project.event_mut(event).unwrap().fade_in.length = secs(5.0);
+        let mut loaded = from_json(&to_json(&project).unwrap()).unwrap();
+        assert_eq!(loaded.event(event).unwrap().fade_in.length, secs(4.0));
+        ops::set_fade_out(&mut loaded, event, secs(1.0)).unwrap();
+        assert_eq!(loaded.event(event).unwrap().fade_out.length, Time::ZERO);
     }
 
     #[test]
