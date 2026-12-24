@@ -45,7 +45,7 @@ const LANES: usize = 4;
 /// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
 /// On a graphics card, each holds up to 300 MB of its memory for a 4K video.
 const OPEN_DECODERS: usize = 6;
-/// Files [`FramePool`] keeps open.
+/// Files [`FramePool`] keeps open besides those of the picture being drawn.
 const OPEN_READERS: usize = 8;
 
 /// Where a decoder of a media is, to choose which one reads a frame.
@@ -546,6 +546,10 @@ impl FramePool {
     /// See [`FrameCache::next_picture`].
     pub fn next_picture(&mut self) {
         self.picture += 1;
+        // Never one of the picture just drawn: it will be needed again.
+        while self.readers.len() > OPEN_READERS && self.readers[0].lane.picture + 1 < self.picture {
+            self.readers.remove(0);
+        }
     }
 
     /// The frame of `path` shown at `source`, a position in the media. `None`
@@ -607,9 +611,6 @@ impl FramePool {
                 return None;
             }
         };
-        if self.readers.len() >= OPEN_READERS {
-            self.readers.remove(0);
-        }
         self.readers.push(OpenReader { path: Arc::from(path), lane: Lane { target: 0, picture: u64::MAX }, reader });
         Some(self.readers.len() - 1)
     }
@@ -747,6 +748,39 @@ mod tests {
         assert_eq!(pool.store.frames.values().map(BTreeMap::len).sum::<usize>(), known, "it never had to go back");
         drop(pool);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_pool_keeps_all_the_files_of_a_picture_open() {
+        let Some(original) = testutil::make_color_video("wall.mp4", "red") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let copies: Vec<PathBuf> =
+            (0..OPEN_READERS + 2).map(|index| testutil::temp_path(&format!("wall-{index}.mp4"))).collect();
+        for copy in &copies {
+            std::fs::copy(&original, copy).unwrap();
+        }
+        let mut pool = FramePool::default();
+        let mut draw = |paths: &[PathBuf], index: i64| -> Vec<Arc<Path>> {
+            pool.next_picture();
+            for path in paths {
+                assert_eq!(pool.frame(path, secs((index as f64 + 0.5) / 25.0)).unwrap().index, index);
+            }
+            pool.readers.iter().map(|open| Arc::clone(&open.path)).collect()
+        };
+        // Each opening makes its own copy of the path.
+        let first = draw(&copies, 0);
+        assert_eq!(first.len(), copies.len());
+        for index in 1..4 {
+            let open = draw(&copies, index);
+            assert!(open.iter().zip(&first).all(|(open, first)| Arc::ptr_eq(open, first)), "picture {index}");
+        }
+        // Those that are no longer drawn are closed.
+        draw(&copies[..1], 4);
+        assert_eq!(draw(&copies[..1], 5).len(), OPEN_READERS);
+        drop(pool);
+        copies.iter().chain([&original]).for_each(|path| std::fs::remove_file(path).unwrap());
     }
 
     #[test]
