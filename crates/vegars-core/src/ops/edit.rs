@@ -265,7 +265,7 @@ pub(crate) fn clips_of(project: &Project, ids: &[EventId]) -> Vec<Vec<(TrackId, 
 /// Where the source would be at the time zero of the timeline, for events that
 /// play it at the same rate in the same direction: what two of them have to
 /// keep between them to stay in time.
-fn anchor(event: &Event) -> Time {
+pub(crate) fn anchor(event: &Event) -> Time {
     if event.reversed {
         event.source_offset + event.end().scale(event.rate)
     } else {
@@ -274,7 +274,7 @@ fn anchor(event: &Event) -> Time {
 }
 
 /// How long two events are played together, if they are.
-fn shared(a: &Event, b: &Event) -> Time {
+pub(crate) fn shared(a: &Event, b: &Event) -> Time {
     a.end().min(b.end()) - a.start.max(b.start)
 }
 

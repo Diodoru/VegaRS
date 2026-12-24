@@ -1,10 +1,12 @@
 //! Edits of the velocity envelopes of video events.
 
+use std::collections::HashMap;
+
 use crate::envelope::{self, EnvelopePoint};
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventContent};
 use crate::ids::EventId;
-use crate::ops::edit::are_in_time;
+use crate::ops::edit::{anchor, are_in_time, shared};
 use crate::project::Project;
 use crate::time::{Time, TICKS_PER_SECOND};
 use crate::track::TrackKind;
@@ -103,19 +105,25 @@ pub fn add_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
 /// Take their velocity envelope away from events. A picture grouped with its sound,
 /// that went on at a constant speed, is in time with it again.
 pub fn clear_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    let has_sound = |id: &EventId| {
-        let Some(picture) = project.event(*id).filter(|event| event.group.is_some()) else { return false };
+    let sound_of = |id: &EventId| {
+        let picture = project.event(*id).filter(|event| event.group.is_some() && !project.ignore_groups)?;
         let sounds = project.tracks.iter().filter(|track| track.kind == TrackKind::Audio);
-        sounds.flat_map(|track| &track.events).any(|sound| sound.group == picture.group && are_in_time(picture, sound))
+        let own = |sound: &&Event| (sound.group, sound.media) == (picture.group, picture.media);
+        let sounds = sounds.flat_map(|track| &track.events).filter(own).filter(|sound| are_in_time(picture, sound));
+        Some((*id, anchor(sounds.max_by_key(|sound| shared(picture, sound))?)))
     };
-    let with_sound: Vec<EventId> = ids.iter().copied().filter(|id| !project.ignore_groups && has_sound(id)).collect();
+    let sounds: HashMap<EventId, Time> = ids.iter().filter_map(sound_of).collect();
     for_each_picture(project, ids, |event| {
         let first = event.velocity.first().map_or(Time::ZERO, |point| point.time);
-        if first < Time::ZERO && with_sound.contains(&event.id) {
-            // The part that a cut left out changed where the picture is as well.
+        if let Some(sound) = sounds.get(&event.id).filter(|_| first < Time::ZERO) {
+            // The part that a cut left out changed where the picture is as well,
+            // before or after the event was reversed. It did not when the envelope
+            // was pasted from another event: the sound tells.
             let forward = Time::from_secs_f64(velocity::travelled(&event.velocity, first, Time::ZERO));
             let late = (-first - forward).scale(event.rate);
-            event.source_offset += if event.reversed { -late } else { late };
+            let gap = anchor(event) - *sound;
+            let changes = [Time::ZERO, late, -late].into_iter();
+            event.source_offset += changes.min_by_key(|change| (gap + *change).ticks().abs()).unwrap_or_default();
         }
         event.velocity.clear();
     })
@@ -391,6 +399,22 @@ mod tests {
                     "cut at {cut}, reversed {reversed}: {picture} and {sound}"
                 );
             }
+            // Reversed since the cut.
+            let mut turned = project.clone();
+            let parts = crate::ops::split_at(&mut turned, secs(15.0), &[id]).unwrap();
+            let gap = |project: &Project, of: &[EventId]| {
+                anchor(project.event(of[1]).unwrap()) - anchor(project.event(of[0]).unwrap())
+            };
+            reverse_events(&mut turned, &parts[..1]).unwrap();
+            clear_velocity(&mut turned, &parts).unwrap();
+            assert_eq!(gap(&turned, &parts), secs(0.2), "reversed {reversed}, then once more");
+            // An envelope that was cut, but on another event.
+            let mut pasted = project.clone();
+            clear_velocity(&mut pasted, &[id]).unwrap();
+            let whole = pasted.clone();
+            pasted.event_mut(id).unwrap().velocity = vec![point(-7.0, 1.0), point(-5.0, 0.0), point(0.0, 0.0)];
+            clear_velocity(&mut pasted, &[id]).unwrap();
+            assert_eq!(pasted, whole);
             // Without a sound, it goes on from what it shows.
             let mut project = alone;
             let part = split_event(&mut project, id, secs(15.0)).unwrap();
