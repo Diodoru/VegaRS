@@ -5,12 +5,14 @@ use std::ptr;
 use std::sync::Once;
 
 use ffmpeg_next as ffmpeg;
+use ffmpeg_next::format::context::Input;
 use ffmpeg_next::format::stream::Disposition;
 use ffmpeg_next::media::Type;
 use ffmpeg_next::Rational;
 use vegars_core::{AudioStreamInfo, FrameRate, Time, VideoStreamInfo, TICKS_PER_SECOND};
 
 use crate::error::MediaError;
+use crate::packets::next_packet;
 use crate::video::{is_image_path, VideoReader};
 
 /// What a media file contains.
@@ -95,12 +97,17 @@ fn turns(path: &Path) -> u8 {
     reader.turns()
 }
 
+/// Whether a file, just opened, holds a single packet.
+fn is_single_picture(input: &mut Input) -> bool {
+    matches!(next_packet(input), Ok(Some(_))) && matches!(next_packet(input), Ok(None))
+}
+
 /// Read the duration and the properties of the main video stream and of
 /// every audio stream.
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     init();
     let on_error = MediaError::ffmpeg(path);
-    let input = ffmpeg::format::input(path).map_err(&on_error)?;
+    let mut input = ffmpeg::format::input(path).map_err(&on_error)?;
 
     // An embedded cover picture is reported as a video stream: ignore it.
     let video = input
@@ -156,7 +163,10 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             .unwrap_or(Time::ZERO)
     };
 
-    if is_image_path(path) {
+    // A picture without sound is a photo in any format, such as GIF, unless
+    // the file wants it to stay.
+    let brief = duration < Time::from_secs(1);
+    if is_image_path(path) || audio.is_empty() && brief && is_single_picture(&mut input) {
         // A still image is a one-frame video to FFmpeg: it lasts as long as
         // the event showing it.
         return Ok(MediaInfo { duration: Time::ZERO, video, audio: Vec::new(), main_audio: None });
@@ -274,6 +284,26 @@ mod tests {
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height), (64, 48));
         assert_eq!((info.duration, info.audio, info.main_audio), (Time::ZERO, vec![], None));
+    }
+
+    #[test]
+    fn a_single_picture_is_a_photo_in_any_format() {
+        for name in ["logo.gif", "scan.tif"] {
+            let Some(path) = testutil::make_test_image(name, "green") else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let info = probe(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(info.unwrap().duration, Time::ZERO, "{name}");
+        }
+        // Moving, or held as long as the file says.
+        for (source, seconds) in [("testsrc=rate=10:duration=0.5", 0.5), ("testsrc=rate=1/4:duration=4", 4.0)] {
+            let path = testutil::make_coded_video("moving.gif", source, &[]).unwrap();
+            let info = probe(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(info.unwrap().duration.as_secs_f64(), seconds);
+        }
     }
 
     #[test]
