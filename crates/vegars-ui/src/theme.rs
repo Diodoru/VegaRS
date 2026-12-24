@@ -59,6 +59,8 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
+    // Whatever the mode of Windows, which is only known with the first frame.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(visuals);
 }
 
@@ -82,6 +84,18 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_is_dark_whatever_the_mode_of_windows() {
+        for system_theme in [egui::Theme::Dark, egui::Theme::Light].map(Some) {
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            let output = ctx.run_ui(egui::RawInput { system_theme, ..Default::default() }, |ui| {
+                assert_eq!((ui.visuals().panel_fill, ui.visuals().text_color()), (PANEL, TEXT), "{system_theme:?}");
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
 
     #[test]
     fn shade_darkens_and_lightens() {
