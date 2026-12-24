@@ -13,6 +13,8 @@ use crate::icons::{icon_button, Icon};
 use crate::theme;
 
 const COLOR_STRIP: f32 = 6.0;
+/// Kind of gesture, for merging the edits of a drag into one undo step.
+const LEVEL: u64 = 0x4C45_5645_4C00_0000;
 
 /// Colours offered by "Couleur de la piste".
 pub const TRACK_COLORS: [[u8; 3]; 10] = [
@@ -37,9 +39,6 @@ struct Rename {
 /// Interaction state of the headers that outlives a frame.
 #[derive(Default)]
 pub struct HeaderState {
-    /// A level slider being dragged: the track and its level before the
-    /// drag. The level changes live and becomes one undo step on release.
-    level_drag: Option<(TrackId, f32)>,
     /// The track being dragged to another place of the list.
     moved: Option<TrackId>,
     /// Inline rename in progress.
@@ -277,33 +276,12 @@ fn header_contents(ui: &mut Ui, editor: &mut Editor, track: &Track, index: usize
     let mut level = track.level;
     ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(40.0);
     let response = ui.add(Slider::new(&mut level, range).show_value(false)).on_hover_text(hint);
-    if response.drag_started() {
-        state.level_drag = Some((track.id, track.level));
-    }
     if response.changed() {
-        match state.level_drag {
-            // Live feedback during the drag, outside the undo history.
-            Some((dragged, _)) if dragged == track.id => {
-                if let Ok(track) = editor.project.track_mut(track.id) {
-                    track.level = level;
-                }
-            }
-            _ => {
-                editor.apply(Edit::SetTrackLevel { track: track.id, level });
-            }
-        }
+        editor.apply_live(Edit::SetTrackLevel { track: track.id, level }, LEVEL ^ track.id.0);
     }
-    if response.drag_stopped() {
-        if let Some((dragged, original)) = state.level_drag.take() {
-            // Rewind the live changes, then record the whole drag as one edit.
-            let released = editor.project.track(dragged).map(|track| track.level);
-            if let (Some(released), Ok(track)) = (released, editor.project.track_mut(dragged)) {
-                track.level = original;
-                if (released - original).abs() > f32::EPSILON {
-                    editor.apply(Edit::SetTrackLevel { track: dragged, level: released });
-                }
-            }
-        }
+    // From the keyboard, each press is an edit of its own.
+    if response.drag_stopped() || (response.changed() && !response.dragged()) {
+        editor.end_live();
     }
 }
 
