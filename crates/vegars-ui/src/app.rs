@@ -789,6 +789,11 @@ impl eframe::App for VegarsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.leaving = Some(Leave::Quit);
         }
+        if self.leaving == Some(Leave::Quit) && !self.has_something_to_lose() {
+            // What the question was about has ended.
+            self.leaving = None;
+            self.leave(Leave::Quit, ctx, now);
+        }
         self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
@@ -1024,6 +1029,20 @@ mod tests {
         // Until it stops without closing.
         drop(second);
         assert!(bench.start().recovery.is_open());
+    }
+
+    #[test]
+    fn a_minimised_window_closes_when_the_last_render_ends() {
+        let bench = Bench::new("minimised");
+        let mut app = bench.start();
+        assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+        // The question about the renders has no answer, and they have just ended.
+        app.leaving = Some(Leave::Quit);
+        assert!(run_minimised(&mut app).contains(&ViewportCommand::Close) && app.allow_close);
+        // Changes that are not saved wait for the answer.
+        app.leaving = Some(Leave::Quit);
+        app.editor.add_marker(Instant::now());
+        assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
     }
 
     #[test]
