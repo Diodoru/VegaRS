@@ -263,6 +263,35 @@ fn luts_apply_to_layers_and_to_adjustments() {
 }
 
 #[test]
+fn files_are_read_again_when_they_changed() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    let path = std::env::temp_dir().join(format!("vegars-lut-again-{}.cube", std::process::id()));
+    let fx =
+        VideoFx { lut: Some(vegars_core::LutUse { id: vegars_core::LutId(1), amount: 1.0 }), ..Default::default() };
+    let layer = Layer { fx, lut: Some(path.clone()), ..solid([1.0; 3], 1.0) };
+    let scene = Scene { tracks: vec![track(vec![layer])] };
+    // A table that turns everything into one level of grey.
+    let write = |level: &str| {
+        std::fs::write(&path, format!("LUT_3D_SIZE 2\n{}", format!("{level} {level} {level}\n").repeat(8)))
+    };
+    let mut shown = || {
+        compositor.retry_failed();
+        compositor.render(&scene, &mut Frames::default(), 1.0);
+        compositor.read_pixels()[0]
+    };
+    // Missing at first, then there, written again, and gone: it stays as it was.
+    assert_eq!(shown(), 255);
+    write("0.2").unwrap();
+    assert_eq!(shown(), 51);
+    write("0.60").unwrap();
+    assert_eq!(shown(), 153);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(shown(), 153);
+}
+
+#[test]
 fn an_adjustment_event_grades_the_tracks_below_it_only() {
     let fx = VideoFx { saturation: 0.0, ..Default::default() };
     let adjust = |amount| TrackScene {

@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use vegars_core::{TextAlign, TextStyle};
@@ -32,15 +32,24 @@ fn default_font() -> Option<FontArc> {
     FontArc::try_from_slice(epaint_default_fonts::UBUNTU_LIGHT).ok()
 }
 
+/// The fonts read so far; `None` for the files that cannot be read as one.
+fn font_files() -> MutexGuard<'static, HashMap<PathBuf, Option<FontArc>>> {
+    static FONTS: OnceLock<Mutex<HashMap<PathBuf, Option<FontArc>>>> = OnceLock::new();
+    FONTS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 /// The font in the file at `path`, read once and kept. `None` if the file
 /// cannot be read as a font.
 fn font_file(path: &Path) -> Option<FontArc> {
-    static FONTS: OnceLock<Mutex<HashMap<PathBuf, Option<FontArc>>>> = OnceLock::new();
-    let mut fonts = FONTS.get_or_init(Default::default).lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    fonts
+    font_files()
         .entry(path.to_owned())
         .or_insert_with(|| std::fs::read(path).ok().and_then(|bytes| FontArc::try_from_vec(bytes).ok()))
         .clone()
+}
+
+/// Forget the fonts that could not be read, for them to be tried again.
+pub(crate) fn retry_failed_fonts() {
+    font_files().retain(|_, font| font.is_some());
 }
 
 /// A rectangle of pixels, `left..right` by `top..bottom`.
@@ -530,6 +539,16 @@ mod tests {
         other.style.font = Some(font.path.clone());
         let drawn = rasterize(&other);
         assert!(ink_bounds(&drawn).is_some(), "{} drew nothing", font.path.display());
+
+        // A missing one that is back is used, once told to look for it again.
+        let path = std::env::temp_dir().join(format!("vegars-font-{}.ttf", std::process::id()));
+        missing.style.font = Some(path.clone());
+        assert!(rasterize(&missing) == reference);
+        std::fs::copy(&font.path, &path).unwrap();
+        retry_failed_fonts();
+        let back = rasterize(&missing);
+        std::fs::remove_file(&path).unwrap();
+        assert!(back == drawn);
     }
 
     #[test]
