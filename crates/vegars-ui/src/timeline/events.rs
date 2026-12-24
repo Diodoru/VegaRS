@@ -3,7 +3,7 @@
 
 use egui::{pos2, Align2, Color32, FontId, Painter, Pos2, Rect, Stroke, StrokeKind};
 use vegars_core::{
-    Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind, TrackOverlaps,
+    Channels, Event, EventContent, EventId, FadeCurve, OverlapKind, Project, Time, Track, TrackKind, TrackOverlaps,
 };
 
 use std::sync::{Arc, RwLock};
@@ -108,6 +108,7 @@ fn paint_event(
     let base = match event.content {
         EventContent::Adjustment if track.mute => theme::mix(theme::ADJUSTMENT, theme::LANE, 0.6),
         EventContent::Adjustment => theme::ADJUSTMENT,
+        _ if event.muted && !track.mute => theme::mix(event_color(track), theme::LANE, 0.6),
         _ => event_color(track),
     };
     let visible = rect.intersect(layout.tracks);
@@ -214,8 +215,8 @@ pub fn pan_crop_button(event_rect: Rect) -> Option<Rect> {
     })
 }
 
-/// Title of an event: its name, followed by its speed and direction when
-/// they are not the normal ones.
+/// Title of an event: its name, followed by its speed, its direction and what is
+/// heard of it when they are not the normal ones.
 pub fn event_title(event: &Event) -> String {
     let mut title = event.name.clone();
     if (event.rate - 1.0).abs() > 1e-9 {
@@ -223,6 +224,14 @@ pub fn event_title(event: &Event) -> String {
     }
     if event.reversed {
         title.push_str("  (inversé)");
+    }
+    match event.channels {
+        Channels::Both => {}
+        Channels::Left => title.push_str("  (canal gauche)"),
+        Channels::Right => title.push_str("  (canal droit)"),
+    }
+    if event.muted {
+        title.push_str("  (muet)");
     }
     title
 }
@@ -556,6 +565,8 @@ mod tests {
         event.rate = 2.0;
         event.reversed = true;
         assert_eq!(event_title(&event), "Clip  (2.00x)  (inversé)");
+        (event.rate, event.reversed, event.channels, event.muted) = (1.0, false, Channels::Left, true);
+        assert_eq!(event_title(&event), "Clip  (canal gauche)  (muet)");
     }
 
     #[test]
