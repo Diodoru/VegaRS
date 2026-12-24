@@ -386,6 +386,18 @@ impl Editor {
         self.history.redo_label().map(|label| label_fr(&label).to_owned())
     }
 
+    /// Where a command at the cursor acts: on the nearest frame, or right on the
+    /// cut the cursor was sent to. Whole files end between two frames.
+    pub(crate) fn edit_point(&self, now: Instant) -> Time {
+        let at = self.playhead(now);
+        let on_a_cut = self.project.all_events().any(|event| event.start == at || event.end() == at);
+        if on_a_cut {
+            at
+        } else {
+            self.quantize(at)
+        }
+    }
+
     /// The selection, if it holds something that `at` cuts. Otherwise the user
     /// has moved on: what is under the cursor counts.
     fn selection_at(&self, at: Time) -> Vec<EventId> {
@@ -398,7 +410,7 @@ impl Editor {
     /// `S`: split the selection, or every event under the cursor. The selection
     /// goes on to the right parts, for the next cut to act on the same tracks.
     pub fn split(&mut self, now: Instant) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         let selection = self.selection_at(at);
         let mut cut = self.cut_by(at, &selection);
         // Inside a crossfade, they only become shorter.
@@ -447,7 +459,7 @@ impl Editor {
     /// `Alt+[` / `Alt+]`: trim the start (or the end) of the selected events
     /// to the cursor. Without a selection, the events under the cursor.
     pub fn trim_to_cursor(&mut self, now: Instant, start: bool) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         let ids = self.selection_at(at);
         if ids.is_empty() {
             self.status = "Aucun événement sous le curseur".to_owned();
@@ -466,7 +478,7 @@ impl Editor {
     /// Freeze the picture under the cursor until the end of its event: that of
     /// the selected events, or of every video event under the cursor.
     pub fn freeze_frame(&mut self, now: Instant) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         let ids = if self.selection.is_empty() {
             self.project.events_at(at)
         } else {
@@ -505,7 +517,7 @@ impl Editor {
 
     /// `M`: drop a marker at the cursor (or at the playhead while playing).
     pub fn add_marker(&mut self, now: Instant) {
-        let time = self.quantize(self.playhead(now));
+        let time = self.edit_point(now);
         self.apply(Edit::AddMarker { time, label: String::new() });
     }
 
@@ -551,7 +563,7 @@ impl Editor {
     /// `I`: the time selection starts at the cursor (or at the playhead while
     /// playing). It ends where it did, or at the end of the project.
     pub fn mark_in(&mut self, now: Instant) {
-        let start = self.quantize(self.playhead(now));
+        let start = self.edit_point(now);
         let end = self.time_selection.map(|selection| selection.1).filter(|end| *end > start);
         self.select_time(start, end.unwrap_or_else(|| self.project.duration()));
     }
@@ -559,7 +571,7 @@ impl Editor {
     /// `O`: the time selection ends at the cursor. It starts where it did, or
     /// at the start of the project.
     pub fn mark_out(&mut self, now: Instant) {
-        let end = self.quantize(self.playhead(now));
+        let end = self.edit_point(now);
         let start = self.time_selection.map(|selection| selection.0).filter(|start| *start < end);
         self.select_time(start.unwrap_or(Time::ZERO), end);
     }
@@ -1559,6 +1571,59 @@ mod tests {
         };
         let ids = takes.iter().map(add).collect();
         (editor, ids)
+    }
+
+    /// Start and end of each clip of the first track, in seconds.
+    fn spans(editor: &Editor) -> Vec<(f64, f64)> {
+        let events = &editor.project.tracks[0].events;
+        events.iter().map(|event| (event.start.as_secs_f64(), event.end().as_secs_f64())).collect()
+    }
+
+    #[test]
+    fn commands_act_right_on_a_cut_that_falls_between_two_frames() {
+        let now = Instant::now();
+        // At 25 fps, the nearest frame is after the first cut, and before the second one.
+        for cut in [12.345, 12.335] {
+            let at_the_cut = || {
+                let (mut editor, ids) = editor_with_takes(&[(0.0, cut), (cut, 10.0)]);
+                editor.go_to_cut(now, true);
+                assert_eq!(editor.cursor, secs(cut));
+                (editor, ids)
+            };
+            let whole = [(0.0, cut), (cut, cut + 10.0)];
+            let (mut editor, ids) = at_the_cut();
+            editor.split(now);
+            assert_eq!(spans(&editor), whole, "split");
+            for (selected, start) in [(0, false), (1, true)] {
+                editor.select_only(ids[selected]);
+                editor.trim_to_cursor(now, start);
+                assert_eq!(spans(&editor), whole, "trim");
+            }
+            editor.add_marker(now);
+            assert_eq!(editor.project.markers[0].time, secs(cut));
+            let (mut editor, ids) = at_the_cut();
+            editor.select_only(ids[1]);
+            editor.freeze_frame(now);
+            let frozen = [0, 1].map(|index| !editor.project.event(ids[index]).unwrap().velocity.is_empty());
+            assert_eq!(frozen, [false, true], "{}", editor.status);
+        }
+        // Anywhere else, on the nearest frame.
+        let (mut editor, _) = editor_with_takes(&[(0.0, 10.0)]);
+        editor.cursor = secs(5.015);
+        editor.split(now);
+        assert_eq!(spans(&editor), [(0.0, 5.0), (5.0, 10.0)]);
+    }
+
+    #[test]
+    fn what_lies_from_cut_to_cut_is_removed_whole() {
+        let (mut editor, _) = editor_with_takes(&[(0.0, 12.345), (12.345, 9.99), (22.335, 10.0)]);
+        let now = Instant::now();
+        editor.go_to_cut(now, true);
+        editor.mark_in(now);
+        editor.go_to_cut(now, true);
+        editor.mark_out(now);
+        editor.delete_and_close();
+        assert_eq!(spans(&editor), [(0.0, 12.345), (12.345, 22.345)]);
     }
 
     #[test]
