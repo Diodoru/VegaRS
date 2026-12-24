@@ -61,7 +61,8 @@ enum Drag {
     Level {
         id: EventId,
         track_index: usize,
-        /// Level under the pointer when the drag started.
+        /// Level under the pointer when the drag started. The line can be a few
+        /// pixels away.
         grab_level: f32,
     },
     /// Dragging a keyframe of the level envelope.
@@ -77,6 +78,8 @@ enum Drag {
         part: EnvelopeHit,
         /// Velocity under the pointer when the drag started.
         grab_value: f32,
+        /// Height from a constant velocity to the pointer when the drag started.
+        grab_offset: f32,
     },
     /// Dragging the envelope of a track, or one of its points.
     TrackEnvelope {
@@ -97,6 +100,8 @@ enum Drag {
 #[derive(Default)]
 pub struct Interaction {
     drag: Option<Drag>,
+    /// Where the button was pressed, until the pointer moves.
+    pressed_at: Option<Pos2>,
     /// Edit that will be committed if the drag ends now.
     pending: Option<Edit>,
     /// Project with the pending edit applied, for painting.
@@ -179,6 +184,7 @@ impl Interaction {
     /// - on an event: move, trim, fade or level, depending on the zone.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
+        self.pressed_at = Some(pos);
         if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
             let Some((start, end)) = hit.mark.span(&editor.project) else { return };
             let grabbed = if hit.part == Part::End { end } else { start };
@@ -241,13 +247,15 @@ impl Interaction {
             Zone::FadeOut => Drag::Fade { id: hit.event, fade_in: false },
             Zone::EnvelopePoint(index) => Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index },
             Zone::Velocity(part) => {
-                let grab_value = plot(editor, layout, hit.event, hit.track_index)
-                    .map_or(1.0, |(area, ..)| velocity::y_to_value(area, pos.y));
-                Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value }
+                let Some((area, _, event)) = plot(editor, layout, hit.event, hit.track_index) else { return };
+                let grab_value = velocity::y_to_value(area, pos.y);
+                let line = event.velocity.first().map_or(pos.y, |first| velocity::value_to_y(area, first.value));
+                let grab_offset = pos.y - line;
+                Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value, grab_offset }
             }
             Zone::EnvelopeLine => {
                 let grab_level = plot(editor, layout, hit.event, hit.track_index)
-                    .map_or(1.0, |(area, max_level, _)| envelope::y_to_level(area, pos.y, max_level));
+                    .map_or(1.0, |(area, max_level, _)| envelope::unclamped_level(area, pos.y, max_level));
                 Drag::Level { id: hit.event, track_index: hit.track_index, grab_level }
             }
         });
@@ -256,6 +264,13 @@ impl Interaction {
     /// Follow the pointer during a drag.
     pub fn update(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         let Some(drag) = self.drag.clone() else { return };
+        // A long press is a drag for egui, even if the pointer does not move:
+        // what was pressed a few pixels off its line or its edge must not jump.
+        let selects = matches!(drag, Drag::Marquee { .. } | Drag::TimeSelect { .. });
+        if self.pressed_at == Some(pos) && !selects {
+            return;
+        }
+        self.pressed_at = None;
         let pointer_time = layout.x_to_time(&editor.view, pos.x);
         self.snap_line = None;
         self.level_readout = None;
@@ -263,13 +278,15 @@ impl Interaction {
         let edit = match drag {
             Drag::Level { id, track_index, grab_level } => {
                 let Some((area, max_level, event)) = plot(editor, layout, id, track_index) else { return };
-                let level = envelope::y_to_level(area, pos.y, max_level);
-                let kind = editor.project.tracks[track_index].kind;
+                let level = envelope::unclamped_level(area, pos.y, max_level);
                 if event.envelope.is_empty() {
-                    self.level_readout = Some(format_level(kind, level));
-                    Edit::SetEventGain { ids: vec![id], gain: level }
+                    // The line stays as far from the pointer as it was grabbed.
+                    let gain = (event.gain + (level - grab_level)).clamp(0.0, max_level);
+                    self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, gain));
+                    Edit::SetEventGain { ids: vec![id], gain }
                 } else {
-                    Edit::OffsetEnvelope { id, delta: level - grab_level }
+                    let delta = level.clamp(0.0, max_level) - grab_level.clamp(0.0, max_level);
+                    Edit::OffsetEnvelope { id, delta }
                 }
             }
             Drag::EnvelopePoint { id, track_index, index } => {
@@ -280,7 +297,7 @@ impl Interaction {
                 self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, value));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
             }
-            Drag::Velocity { id, track_index, part, grab_value } => {
+            Drag::Velocity { id, track_index, part, grab_value, grab_offset } => {
                 let Some((area, _, event)) = plot(editor, layout, id, track_index) else { return };
                 let value = velocity::y_to_value(area, pos.y);
                 match part {
@@ -292,7 +309,9 @@ impl Interaction {
                     }
                     EnvelopeHit::Line => {
                         let delta = if let [only] = event.velocity.as_slice() {
-                            // A constant speed goes right under the pointer.
+                            // A constant speed stays as far from the pointer as it
+                            // was grabbed, and goes to the remarkable ones.
+                            let value = velocity::y_to_value(area, pos.y - grab_offset);
                             self.level_readout = Some(velocity::value_text(value));
                             value - only.value
                         } else {
@@ -978,6 +997,63 @@ mod tests {
         assert_eq!(editor.project.event(id).unwrap().gain, 0.5);
         assert_eq!(span(&editor.project, id), (10.0, 20.0));
         assert_eq!(editor.undo_label().as_deref(), Some("Niveau de l'événement"));
+    }
+
+    #[test]
+    fn a_line_grabbed_beside_it_keeps_its_value_until_it_is_dragged_up_or_down() {
+        let (mut editor, layout) = fixture();
+        let [picture, slowed, sound] = [0, 1, 2].map(|track| add(&mut editor, track, 10.0, 20.0));
+        let normal = EnvelopePoint { time: Time::ZERO, value: 1.0, curve: Default::default() };
+        editor.project.event_mut(slowed).unwrap().velocity = vec![normal];
+        editor.project.event_mut(picture).unwrap().gain = 0.5;
+        let value = |editor: &Editor, id: EventId| {
+            let event = editor.project.event(id).unwrap();
+            event.velocity.first().map_or(event.gain, |only| only.value)
+        };
+        for (track, id, low, high) in [(0, picture, 0.0, 1.0), (1, slowed, -1.0, 3.0), (2, sound, 0.0, 2.0)] {
+            let before = value(&editor, id);
+            // The three lines are half-way up their plot area.
+            for from in [42.0, 48.0] {
+                let drag = |editor: &mut Editor, seconds: f64, y: f32| {
+                    let mut interaction = Interaction::default();
+                    begin(&mut interaction, editor, &layout, (20.0, track, from), NONE);
+                    update(&mut interaction, editor, &layout, (seconds, track, y), NONE);
+                    interaction.finish(editor);
+                };
+                drag(&mut editor, 26.0, from);
+                assert_eq!((value(&editor, id), editor.undo_label()), (before, None));
+                for (y, end) in [(500.0, low), (-500.0, high)] {
+                    drag(&mut editor, 20.0, y);
+                    assert_eq!(value(&editor, id), end);
+                    editor.undo();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_press_without_a_move_edits_nothing() {
+        let (mut editor, layout) = fixture();
+        let point = EnvelopePoint { time: secs(5.0), value: 0.5, curve: Default::default() };
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        editor.project.event_mut(id).unwrap().envelope = vec![point];
+        // Close enough to stick to it.
+        add(&mut editor, 1, 20.5, 10.0);
+        let before = editor.project.clone();
+        // An edge, a fade, a keyframe and the event, a few pixels off.
+        for (seconds, y) in [(10.5, 60.0), (10.5, 5.0), (15.4, 48.0), (17.0, 60.0)] {
+            let mut interaction = Interaction::default();
+            begin(&mut interaction, &mut editor, &layout, (seconds, 0, y), NONE);
+            update(&mut interaction, &mut editor, &layout, (seconds, 0, y), NONE);
+            interaction.finish(&mut editor);
+            assert!(editor.project == before && editor.undo_label().is_none(), "at {seconds} s, {y} px");
+        }
+        // On the ruler, it goes there as a click does.
+        let mut interaction = Interaction::default();
+        let pos = pos2(layout.time_to_x(&editor.view, secs(40.0)), layout.ruler.center().y);
+        interaction.begin(&mut editor, &layout, pos, NONE);
+        interaction.update(&mut editor, &layout, pos, NONE);
+        assert_eq!(editor.cursor, secs(40.0));
     }
 
     #[test]

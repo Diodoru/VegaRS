@@ -27,7 +27,7 @@ pub fn value_text(value: f32) -> String {
     }
 }
 
-fn value_to_y(area: Rect, value: f32) -> f32 {
+pub fn value_to_y(area: Rect, value: f32) -> f32 {
     let fraction = (value - MIN_VELOCITY) / (MAX_VELOCITY - MIN_VELOCITY);
     area.bottom() - area.height() * fraction.clamp(0.0, 1.0)
 }
