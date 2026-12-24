@@ -81,8 +81,8 @@ pub struct VideoFrame {
     pub full_range: bool,
     pub planes: Vec<Vec<u8>>,
     /// When it is shown, from the start of the stream and in units of the index
-    /// rate of its reader (see [`VideoReader::frame_rate`]). For a constant frame
-    /// rate, its number.
+    /// rate of its reader (see [`VideoReader::frame_rate`]). For a usual and
+    /// constant frame rate, its number.
     pub index: i64,
     /// When the next frame takes its place; `i64::MAX` for the last one.
     pub end: i64,
@@ -224,8 +224,8 @@ fn stream_turns(stream: &ffmpeg::format::stream::Stream) -> u8 {
 
 /// Frames further ahead than this are reached by seeking rather than by decoding.
 const SEEK_AHEAD: i64 = 64;
-/// Finest index rate for the files whose frames come at irregular times, per
-/// second. Some give their clock, a thousand or more, as their frame rate.
+/// Index rate for the files whose frames come at irregular times, per second.
+/// Some give their clock, a thousand or more, as their frame rate.
 const FINEST_RATE: i32 = 240;
 
 /// Sequential and random access to the frames of the main video stream of a file.
@@ -256,6 +256,9 @@ pub struct VideoReader {
     next: Option<VideoFrame>,
     /// Where the last seek went.
     sought: i64,
+    /// Where the next frame is if it does not tell: after the last one decoded.
+    /// `None` after a seek.
+    follows: Option<i64>,
     /// The decoder was changed, and what it was reading is read again.
     reopened: bool,
     /// To open a decoder again, in software, if the hardware one fails.
@@ -290,6 +293,10 @@ fn open_decoder(
     threads: usize,
 ) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
     let mut context = codec::context::Context::from_parameters(parameters.clone())?;
+    // What a file cuts out on the left would else be left in, for the pixels to
+    // be aligned in memory.
+    // SAFETY: the context is valid and not opened.
+    unsafe { (*context.as_mut_ptr()).flags |= ffmpeg::ffi::AV_CODEC_FLAG_UNALIGNED as i32 };
     match hardware {
         // More threads there would only take more of the memory of the card.
         Some(device) => device.attach(&mut context),
@@ -311,22 +318,42 @@ fn as_f64(rational: Rational) -> f64 {
 
 /// The rate frames are numbered at. Average rates are useless for that when
 /// frames come at irregular times, as phones and screen recorders write them:
-/// `finest` is one that tells their times apart.
+/// `finest` is one that tells their times apart. It does not when it is a clock,
+/// when it is that of the first frames and others come faster later, or when it
+/// is an average too, which gives rates that no camera has. [`FINEST_RATE`] is
+/// used then, but for constant rates that are rare, such as 47.952: their frames
+/// would fall between its indices.
 fn index_rate(average: Rational, finest: Rational) -> Rational {
     let [slow, fast] = [average, finest].map(as_f64);
+    let fine = Rational::new(FINEST_RATE, 1);
+    let is_usual = |rate: f64| {
+        let slow_motion = rate >= 100.0;
+        slow_motion || FrameRate::STANDARD.iter().any(|usual| (usual.as_f64() / rate - 1.0).abs() < 0.001)
+    };
+    let is_whole = |number: f64| (number - number.round()).abs() < 0.001;
+    let is_constant = (slow / fast - 1.0).abs() < 0.001 && (is_whole(fast) || is_whole(fast * 1.001));
+    let is_rare = is_constant && !is_whole(as_f64(fine) / fast);
     match (slow > 0.0, fast > 0.0) {
-        (true, true) if fast < slow * 0.99 => average,
-        (true, true) if fast > slow.max(f64::from(FINEST_RATE)) * 1.01 => {
-            if slow > f64::from(FINEST_RATE) {
+        (true, true) if fast < slow * 0.99 || fast > slow.max(as_f64(fine)) * 1.01 => {
+            if slow > as_f64(fine) {
                 average
             } else {
-                Rational::new(FINEST_RATE, 1)
+                fine
             }
         }
-        (_, true) => finest,
-        (true, false) => average,
+        (true, true) if is_usual(fast) || is_rare => finest,
+        (true, false) if is_usual(slow) => average,
         (false, false) => Rational::new(25, 1),
+        _ => fine,
     }
+}
+
+/// The usual rate that `rate` stands for. Matroska gives 19001/317 for 59.94: too
+/// fast by a hair, which adds up along a recording.
+fn exact_rate(rate: Rational) -> Rational {
+    let is_exact = |usual: &&FrameRate| (usual.as_f64() / as_f64(rate) - 1.0).abs() < 1e-7;
+    let exact = FrameRate::STANDARD.iter().find(is_exact);
+    exact.map_or(rate, |usual| Rational::new(usual.num as i32, usual.den as i32))
 }
 
 /// Index of the frame shown at `time`, for frames numbered at `frame_rate`.
@@ -363,12 +390,11 @@ impl VideoReader {
     fn open_with(path: &Path, accelerated: bool, threads: usize) -> Result<Self, MediaError> {
         let accelerated = accelerated && hwaccel::is_enabled(std::env::var(hwaccel::HWACCEL_VARIABLE).ok().as_deref());
         probe::init();
-        let on_error = MediaError::ffmpeg(path);
-        let input = ffmpeg::format::input(path).map_err(&on_error)?;
+        let input = probe::open(path)?;
         let (stream, parameters, time_base, start, frame_rate, step, turns) = {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
             let average = stream.avg_frame_rate();
-            let rate = index_rate(average, stream.rate());
+            let rate = exact_rate(index_rate(average, stream.rate()));
             // Without an average, as browsers record, that of most videos.
             let usual = if as_f64(average) > 0.0 { as_f64(average) } else { as_f64(rate).min(30.0) };
             let step = (as_f64(rate) / usual).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
@@ -383,7 +409,7 @@ impl VideoReader {
         let (decoder, hardware) = match hardware.as_ref().map(|device| open_decoder(&parameters, Some(device), threads))
         {
             Some(Ok(decoder)) => (decoder, hardware),
-            _ => (open_decoder(&parameters, None, threads).map_err(&on_error)?, None),
+            _ => (open_decoder(&parameters, None, threads).map_err(MediaError::ffmpeg(path))?, None),
         };
         Ok(Self {
             path: path.to_owned(),
@@ -402,6 +428,7 @@ impl VideoReader {
             last: None,
             next: None,
             sought: 0,
+            follows: Some(0),
             reopened: false,
             parameters,
             threads,
@@ -421,7 +448,9 @@ impl VideoReader {
     /// Give up on the GPU: decode in software from where the reader was.
     fn fall_back_to_software(&mut self) -> bool {
         let Ok(decoder) = open_decoder(&self.parameters, None, self.threads) else { return false };
-        self.seek(self.resume_at());
+        if !self.seek(self.resume_at()) && self.start_over().is_err() {
+            return false;
+        }
         self.decoder = decoder;
         self.hardware = None;
         self.reopened = true;
@@ -440,13 +469,14 @@ impl VideoReader {
         FrameRate::new(numerator.unsigned_abs(), denominator.unsigned_abs())
     }
 
-    /// Units of the frame indices, per second: the frame rate, when it is
-    /// constant.
+    /// Units of the frame indices, per second: the frame rate, when it is a
+    /// usual and constant one.
     pub fn frame_rate(&self) -> f64 {
         as_f64(self.frame_rate)
     }
 
-    /// Indices from one frame to the next, usually: 1 for a constant frame rate.
+    /// Indices from one frame to the next, usually: 1 for a usual and constant
+    /// frame rate.
     pub fn step(&self) -> i64 {
         self.step
     }
@@ -493,8 +523,12 @@ impl VideoReader {
         let (mut sought, mut earlier) = (None, SEEK_AHEAD * self.step);
         let lost = self.last.is_none() && self.draining;
         if !self.still && (lost || !self.goes_on_to(target)) {
-            sought = Some(target);
-            self.seek(target);
+            if self.seek(target) {
+                sought = Some(target);
+            } else {
+                // Trying can have lost the place, in a raw video for example.
+                self.start_over()?;
+            }
         }
         loop {
             let frame = self.advance()?;
@@ -576,10 +610,10 @@ impl VideoReader {
 
     /// Read the file again from its beginning.
     fn start_over(&mut self) -> Result<(), MediaError> {
-        self.input = ffmpeg::format::input(&self.path).map_err(MediaError::ffmpeg(&self.path))?;
+        self.input = probe::open(&self.path)?;
         self.decoder.flush();
         self.draining = false;
-        (self.last, self.next, self.sought) = (None, None, 0);
+        (self.last, self.next, self.sought, self.follows) = (None, None, 0, Some(0));
         Ok(())
     }
 
@@ -587,13 +621,11 @@ impl VideoReader {
     fn seek(&mut self, target: i64) -> bool {
         let seconds = target as f64 / self.frame_rate() + self.start as f64 * self.time_base;
         let timestamp = (seconds * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
-        // A failed seek (unseekable stream) leaves the reader where it was:
-        // decoding simply continues from there.
         let moved = self.input.seek(timestamp, ..timestamp + 1).is_ok();
         if moved {
             self.decoder.flush();
             self.draining = false;
-            (self.last, self.next, self.sought) = (None, None, target);
+            (self.last, self.next, self.sought, self.follows) = (None, None, target, None);
         }
         moved
     }
@@ -607,7 +639,7 @@ impl VideoReader {
                     // FFmpeg turns to software by itself when the GPU cannot
                     // decode this very stream (its profile, its size...), but
                     // on a single thread.
-                    if self.threads > 1 && self.seek(self.resume_at()) && self.fall_back_to_software() {
+                    if self.threads > 1 && self.fall_back_to_software() {
                         continue;
                     }
                 }
@@ -618,7 +650,11 @@ impl VideoReader {
                     }
                     return Ok(None);
                 }
-                return Ok(self.convert());
+                match self.place() {
+                    Some(index) => return Ok(self.convert(index)),
+                    // The seek led too far to know: it will go back further.
+                    None => continue,
+                }
             }
             if self.draining {
                 return Ok(None);
@@ -638,16 +674,39 @@ impl VideoReader {
         }
     }
 
+    /// Index of the frame just decoded. A few do not tell their time, in MPEG
+    /// files: they come after the one before, if there is one.
+    fn place(&mut self) -> Option<i64> {
+        if self.still {
+            return Some(0);
+        }
+        let index = match self.raw.timestamp().or(self.raw.pts()) {
+            Some(timestamp) => {
+                let at = (timestamp - self.start) as f64 * self.time_base * self.frame_rate();
+                if self.step > 1 && self.frame_rate == Rational::new(FINEST_RATE, 1) {
+                    // Its start can fall between two indices. That is where a
+                    // project looks for it, or was cut: it takes the first one,
+                    // give or take the rounding of its clock. Not more than a bit:
+                    // the slowest ones count the frames, and round nothing.
+                    let rounding = 0.5 * self.time_base * self.frame_rate();
+                    (at + rounding.min(0.1)).floor() as i64
+                } else {
+                    at.round() as i64
+                }
+            }
+            None => self.follows?,
+        };
+        self.follows = Some(index + self.step);
+        Some(index)
+    }
+
     /// Turn the raw decoded frame into a [`VideoFrame`].
-    fn convert(&mut self) -> Option<VideoFrame> {
+    fn convert(&mut self, index: i64) -> Option<VideoFrame> {
         let raw = if self.use_downloaded { &self.downloaded } else { &self.raw };
         if self.still {
             let matrix = raw.side_data(frame::side_data::Type::DisplayMatrix);
             self.turns = matrix.map_or(self.turns, |matrix| turns_of(matrix.data()));
         }
-        let timestamp = raw.timestamp().or(raw.pts()).unwrap_or(self.start);
-        let seconds = (timestamp - self.start) as f64 * self.time_base;
-        let index = if self.still { 0 } else { (seconds * self.frame_rate()).round() as i64 };
         let (width, height) = (raw.width(), raw.height());
         if width == 0 || height == 0 {
             return None;
@@ -813,6 +872,24 @@ mod tests {
     }
 
     #[test]
+    fn what_a_file_cuts_out_is_not_shown() {
+        // Red, with 40 pixels of green on the left and 60 lines of it at the top.
+        let Some(path) = testutil::make_cropped_video("cropped.mp4") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        for open in [VideoReader::open, VideoReader::open_accelerated] {
+            let frame = open(&path).unwrap().frame_at(5).unwrap().unwrap();
+            assert_eq!((frame.width, frame.height), (600, 420));
+            for (x, y) in [(0, 0), (599, 0), (0, 419), (599, 419)] {
+                let [red, green, ..] = frame.rgba_at(x, y);
+                assert!(red > 0.8 && green < 0.2, "({x}, {y}) of {:?}: {red}, {green}", frame.layout);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_stream_the_gpu_cannot_decode_is_reported_as_software() {
         // GPUs decode H.264, but not with full resolution chroma: a device
         // opens for the codec, then FFmpeg finds out it cannot be used.
@@ -907,6 +984,80 @@ mod tests {
         assert_eq!(rate((960, 1), (960, 1)), (960, 1));
         assert_eq!(rate((960, 1), (90_000, 1)), (960, 1));
         assert_eq!((rate((25, 1), (0, 1)), rate((0, 0), (0, 0))), ((25, 1), (25, 1)));
+        // Slow motion, fields, and the clock of a phone.
+        assert_eq!([rate((11_997, 100), (120, 1)), rate((25, 1), (50, 1))], [(120, 1), (50, 1)]);
+        assert_eq!(rate((2953, 100), (120, 1)), (120, 1));
+        // The first frames came slower than the others; then an average that a
+        // copy to another format took for the rate; then nothing sure.
+        assert_eq!(rate((4500, 169), (24, 1)), (240, 1));
+        assert_eq!(rate((4500, 169), (4500, 169)), (240, 1));
+        assert_eq!([rate((15, 1), (15, 1)), rate((0, 0), (30, 1))], [(240, 1); 2]);
+        // Constant ones that few videos have, also as copied to MKV.
+        for rare in [(48_000, 1001), (7001, 146), (90_000, 1001), (55, 1)] {
+            assert_eq!(rate(rare, rare), rare);
+        }
+    }
+
+    #[test]
+    fn a_rate_rounded_by_its_container_is_the_usual_one() {
+        let exact = |num, den| exact_rate(Rational::new(num, den));
+        assert_eq!(exact(19_001, 317), Rational::new(60_000, 1001));
+        for (num, den) in [(60_000, 1001), (30_000, 1001), (25, 1), (240, 1), (7001, 146), (2997, 100)] {
+            assert_eq!(exact(num, den), Rational::new(num, den));
+        }
+    }
+
+    #[test]
+    fn every_frame_is_shown_at_its_time() {
+        // Four seconds at a rate, then two at another, as phones do when the light
+        // changes; then rare rates. Each picture is a grey that tells its number,
+        // modulo 8.
+        for (name, first, second, per) in [
+            ("faster.mp4", 24, 30, 1),
+            ("faster.mp4", 30, 60, 1),
+            ("faster.mp4", 25, 50, 1),
+            ("faster.mp4", 30_000, 60_000, 1001),
+            ("rare.mp4", 48_000, 48_000, 1001),
+            ("rare.mkv", 48_000, 48_000, 1001),
+            ("rare.avi", 15, 15, 1),
+        ] {
+            let slow = 4 * first / per;
+            let mut source = format!(
+                "color=black:size=160x120:rate={second}/{per}:duration=8,format=yuv420p,\
+                 geq=lum='40+20*mod(N,8)':cb=128:cr=128,trim=end_frame={}",
+                slow + 2 * second / per
+            );
+            let mut coding = vec!["-c:v", "libx264", "-bf", "0"];
+            if first != second {
+                let seconds = format!("if(lt(N,{slow}),N/{first},{slow}/{first}+(N-{slow})/{second})");
+                source += &format!(",settb=1/240000,setpts='240000*{per}*{seconds}+0.5'");
+                coding.extend(["-fps_mode", "passthrough", "-enc_time_base", "1:240000"]);
+            }
+            let Some(path) = testutil::make_coded_video(name, &source, &coding) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let mut reader = VideoReader::open(&path).unwrap();
+            // At each picture of a project that has the second rate.
+            let faster = slow * second / first;
+            let number = |picture: i32| {
+                if picture < faster {
+                    picture * first / second
+                } else {
+                    picture - faster + slow
+                }
+            };
+            let project = FrameRate::new(second as u32, per as u32);
+            let mut is_wrong = |picture: &i32| {
+                let index = reader.frame_index_at(Time::from_frames(i64::from(*picture), project));
+                let grey = reader.frame_at(index).unwrap().unwrap().planes[0][60 * 160 + 80];
+                (i32::from(grey) - 40 - 20 * (number(*picture) % 8)).abs() > 8
+            };
+            let wrong: Vec<i32> = (0..faster + 2 * second / per).filter(|picture| is_wrong(picture)).collect();
+            drop(reader);
+            std::fs::remove_file(&path).unwrap();
+            assert!(wrong.is_empty(), "{name}, from {first} to {second} per {per} seconds: {wrong:?}");
+        }
     }
 
     #[test]
@@ -1005,6 +1156,45 @@ mod tests {
             }
         }
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_frame_that_does_not_tell_its_time_is_not_the_first_one() {
+        // A seek near the end of this file leads to such a frame.
+        let source = "testsrc2=size=320x240:rate=30000/1001:duration=10.01";
+        let coding = ["-c:v", "mpeg2video", "-g", "15", "-bf", "2", "-b:v", "2M", "-f", "vob"];
+        let Some(path) = testutil::make_coded_video("untimed.mpg", source, &coding) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = VideoReader::open(&path).unwrap();
+        let step = reader.step();
+        for number in [297, 100, 20] {
+            assert_eq!(reader.frame_at(number * step).unwrap().unwrap().index, number * step);
+        }
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_raw_video_is_read_again_to_go_elsewhere() {
+        // FFmpeg cannot seek in it. The graphics card refuses the second one.
+        for format in ["yuv420p", "yuv444p"] {
+            let source = "testsrc2=size=320x180:rate=25:duration=12";
+            let coding = ["-pix_fmt", format, "-c:v", "libx264", "-g", "25"];
+            let Some(path) = testutil::make_coded_video("raw.h264", source, &coding) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            for open in [VideoReader::open, VideoReader::open_fast] {
+                let mut reader = open(&path).unwrap();
+                for seconds in [0, 6, 0, 11, 2] {
+                    let index = reader.frame_index_at(Time::from_secs(seconds));
+                    assert_eq!(reader.frame_at(index).unwrap().unwrap().index, index, "{format}");
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 
     #[test]

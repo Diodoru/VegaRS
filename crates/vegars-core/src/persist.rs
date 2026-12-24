@@ -200,7 +200,7 @@ mod tests {
         let media = project.add_media(
             "C:/footage/take 01.mp4",
             secs(60.0),
-            Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::NTSC_29_97 }),
+            Some(VideoStreamInfo::new(1920, 1080, FrameRate::NTSC_29_97)),
             [
                 AudioStreamInfo { sample_rate: 48_000, channels: 2, index: 1, title: Some("Jeu".into()) },
                 AudioStreamInfo { sample_rate: 44_100, channels: 1, index: 2, title: None },

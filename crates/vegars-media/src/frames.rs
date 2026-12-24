@@ -35,17 +35,21 @@ const REVERSE_BATCH: i64 = 48;
 const SHARE: usize = 2;
 /// How far from the requested frame a substitute may be, in frames.
 const NEAREST: i64 = 6;
+/// Pictures per second to expect at least. The recording of a screen can hardly
+/// move, then be busy: what its average leads to would not fit in memory.
+const SLOWEST: f64 = 24.0;
 /// Default memory budget of the cache.
 pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Pictures drawn between two times a same frame is put back.
 const PUT_BACK_EVERY: u64 = 30;
-/// Decoders a single media can have.
-const LANES: usize = 4;
+/// Decoders a single media can have: each moment of a recording that is on
+/// screen at once needs its own, up to a split screen of three by three.
+const LANES: usize = 9;
 /// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
 /// On a graphics card, each holds up to 300 MB of its memory for a 4K video.
 const OPEN_DECODERS: usize = 6;
-/// Files [`FramePool`] keeps open.
+/// Files [`FramePool`] keeps open besides those of the picture being drawn.
 const OPEN_READERS: usize = 8;
 
 /// Where a decoder of a media is, to choose which one reads a frame.
@@ -180,7 +184,8 @@ impl Store {
 pub struct StreamInfo {
     /// Units of the frame indices, per second.
     pub frame_rate: f64,
-    /// Indices from one frame to the next, usually.
+    /// Indices from one frame to the next, usually; at most those of a video at
+    /// [`SLOWEST`] frames per second.
     pub step: i64,
     pub still: bool,
     /// Name of the GPU back-end decoding the stream, if any.
@@ -204,8 +209,6 @@ struct Shared {
 
 struct Worker {
     lane: Lane,
-    /// The frame at the target of its lane was there once.
-    was_there: bool,
     /// Picture for which it was last put back.
     put_back: Option<u64>,
     /// Last picture this media was asked for.
@@ -326,7 +329,7 @@ impl FrameCache {
         workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
         let target = index_at(source, info.frame_rate, info.still);
-        let index = {
+        {
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
                 workers.push(self.spawn(path));
@@ -335,11 +338,13 @@ impl FrameCache {
             let worker = &mut workers[index];
             let is_there = lock(&self.shared.store).peek(path, target).is_some();
             // Other videos can push it out of the store while nothing moves, or
-            // for a photo, whose target never changes: it is to be put back.
-            // One that was never there may be unreadable, and is not insisted on.
-            // Nor are photos that do not all fit, which would push each other out.
+            // for a photo, whose target never changes, before one comes back to it:
+            // it is to be put back. It is not insisted on: it may be unreadable, or
+            // one of several photos that do not all fit, which would push each other
+            // out.
+            let comes_back = worker.lane.picture.saturating_add(1) < picture;
             let rested = worker.put_back.is_none_or(|last| picture > last + PUT_BACK_EVERY);
-            let lost = worker.lane.target == target && worker.was_there && !is_there && rested;
+            let lost = worker.lane.target == target && !is_there && (comes_back || rested);
             if lost {
                 worker.put_back = Some(picture);
             }
@@ -353,13 +358,9 @@ impl FrameCache {
                 request.generation += 1;
                 wake.notify_one();
             }
-            index
-        };
+        }
 
-        let path: Arc<Path> = Arc::from(path);
-        let found = lock(&self.shared.store).nearest(&path, target, NEAREST * info.step);
-        workers[index].was_there = found.as_ref().is_some_and(|frame| frame.covers(target));
-        found
+        lock(&self.shared.store).nearest(&Arc::from(path), target, NEAREST * info.step)
     }
 
     fn spawn(&self, path: &Path) -> Worker {
@@ -373,15 +374,7 @@ impl FrameCache {
             .ok();
         // Not used for any picture yet.
         let used = self.picture.load(Ordering::Relaxed);
-        Worker {
-            lane: Lane { target: 0, picture: u64::MAX },
-            was_there: false,
-            put_back: None,
-            used,
-            request,
-            info,
-            thread,
-        }
+        Worker { lane: Lane { target: 0, picture: u64::MAX }, put_back: None, used, request, info, thread }
     }
 }
 
@@ -430,7 +423,7 @@ fn decode_loop(
     };
     let mut stream = StreamInfo {
         frame_rate: reader.frame_rate(),
-        step: reader.step(),
+        step: reader.step().min((reader.frame_rate() / SLOWEST).ceil() as i64),
         still: reader.is_still(),
         hardware: reader.hardware(),
     };
@@ -546,6 +539,10 @@ impl FramePool {
     /// See [`FrameCache::next_picture`].
     pub fn next_picture(&mut self) {
         self.picture += 1;
+        // Never one of the picture just drawn: it will be needed again.
+        while self.readers.len() > OPEN_READERS && self.readers[0].lane.picture + 1 < self.picture {
+            self.readers.remove(0);
+        }
     }
 
     /// The frame of `path` shown at `source`, a position in the media. `None`
@@ -607,9 +604,6 @@ impl FramePool {
                 return None;
             }
         };
-        if self.readers.len() >= OPEN_READERS {
-            self.readers.remove(0);
-        }
         self.readers.push(OpenReader { path: Arc::from(path), lane: Lane { target: 0, picture: u64::MAX }, reader });
         Some(self.readers.len() - 1)
     }
@@ -715,8 +709,10 @@ mod tests {
         assert_eq!(choose_lane(&[lane(42, 3), lane(9000, 2)], 3, 9001), Some(1));
         // The very same frame twice in a picture is read once.
         assert_eq!(choose_lane(&[lane(42, 3)], 3, 42), Some(0));
-        // There is a limit: past it they are shared.
-        let busy = [lane(0, 5), lane(100, 5), lane(200, 5), lane(300, 5)];
+        // The parts of a split screen have one each, up to a limit: past it they
+        // are shared.
+        let busy: Vec<Lane> = (0..9).map(|part| lane(part * 100, 5)).collect();
+        assert_eq!(choose_lane(&busy[..8], 5, 190), None);
         assert_eq!(choose_lane(&busy, 5, 190), Some(2));
     }
 
@@ -747,6 +743,39 @@ mod tests {
         assert_eq!(pool.store.frames.values().map(BTreeMap::len).sum::<usize>(), known, "it never had to go back");
         drop(pool);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_pool_keeps_all_the_files_of_a_picture_open() {
+        let Some(original) = testutil::make_color_video("wall.mp4", "red") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let copies: Vec<PathBuf> =
+            (0..OPEN_READERS + 2).map(|index| testutil::temp_path(&format!("wall-{index}.mp4"))).collect();
+        for copy in &copies {
+            std::fs::copy(&original, copy).unwrap();
+        }
+        let mut pool = FramePool::default();
+        let mut draw = |paths: &[PathBuf], index: i64| -> Vec<Arc<Path>> {
+            pool.next_picture();
+            for path in paths {
+                assert_eq!(pool.frame(path, secs((index as f64 + 0.5) / 25.0)).unwrap().index, index);
+            }
+            pool.readers.iter().map(|open| Arc::clone(&open.path)).collect()
+        };
+        // Each opening makes its own copy of the path.
+        let first = draw(&copies, 0);
+        assert_eq!(first.len(), copies.len());
+        for index in 1..4 {
+            let open = draw(&copies, index);
+            assert!(open.iter().zip(&first).all(|(open, first)| Arc::ptr_eq(open, first)), "picture {index}");
+        }
+        // Those that are no longer drawn are closed.
+        draw(&copies[..1], 4);
+        assert_eq!(draw(&copies[..1], 5).len(), OPEN_READERS);
+        drop(pool);
+        copies.iter().chain([&original]).for_each(|path| std::fs::remove_file(path).unwrap());
     }
 
     #[test]
@@ -881,6 +910,33 @@ mod tests {
     }
 
     #[test]
+    fn a_recording_that_gets_busy_keeps_the_frame_on_screen() {
+        // Pictures of a screen at 5 frames per second for 20 seconds, then at 60.
+        let source = "testsrc2=size=160x90:rate=60,trim=end_frame=220,settb=1/90000,\
+                      setpts='90000*if(lt(N,100),N/5,20+(N-100)/60)'";
+        let coding =
+            ["-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-pix_fmt", "yuv420p", "-c:v", "libx264"];
+        let Some(path) = testutil::make_coded_video("busy.mp4", source, &coding) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // As many of them fit as there would be in 4K.
+        let cache = FrameCache::with_budget(41 * 160 * 90 * 3 / 2);
+        let (wake, woken) = crossbeam_channel::unbounded();
+        cache.set_waker(move || wake.send(()).unwrap_or_default());
+        let is_shown = || {
+            let frame = cache.frame(&path, secs(20.5), false);
+            frame.is_some_and(|frame| frame.covers(index_at(secs(20.5), cache.info(&path).unwrap().frame_rate, false)))
+        };
+        wait_until(is_shown);
+        // Until everything ahead is decoded.
+        while woken.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        assert!(is_shown());
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn a_still_image_is_its_single_frame_at_any_position() {
         let Some(path) = testutil::make_test_image("frames.png", "blue") else {
             eprintln!("ffmpeg executable not found: skipped");
@@ -911,6 +967,37 @@ mod tests {
         }
         drop(cache);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_photo_gone_past_before_it_was_decoded_is_shown_when_one_comes_back() {
+        let make = |name, color| testutil::make_test_image(name, color);
+        let (Some(first), Some(second)) = (make("past-1.png", "red"), make("past-2.png", "blue")) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // Room for one of them.
+        let cache = FrameCache::with_budget(64 * 48 * 4);
+        let (wake, woken) = crossbeam_channel::unbounded();
+        cache.set_waker(move || wake.send(()).unwrap_or_default());
+        let see = |path: &Path| {
+            cache.next_picture();
+            cache.frame(path, Time::ZERO, false).is_some()
+        };
+        // Asked for once it is open, then decoded while it is not looked at.
+        see(&first);
+        wait_until(|| cache.info(&first).is_some());
+        see(&first);
+        wait_until(|| cache.bytes() > 0);
+        wait_until(|| see(&second));
+
+        // Nothing moves any more: it is only drawn again when something is ready.
+        woken.try_iter().for_each(drop);
+        while !see(&first) {
+            woken.recv_timeout(Duration::from_secs(20)).expect("it never comes");
+        }
+        drop(cache);
+        [first, second].iter().for_each(|path| std::fs::remove_file(path).unwrap());
     }
 
     #[test]

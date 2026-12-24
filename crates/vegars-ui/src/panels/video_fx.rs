@@ -585,12 +585,7 @@ mod tests {
     fn pictures_fit_or_fill_the_frame_at_the_cursor() {
         let mut editor = Editor::default();
         (editor.project.settings.width, editor.project.settings.height) = (1080, 1920);
-        let video = vegars_core::VideoStreamInfo {
-            turns: 0,
-            width: 1920,
-            height: 1080,
-            frame_rate: vegars_core::FrameRate::FPS_25,
-        };
+        let video = vegars_core::VideoStreamInfo::new(1920, 1080, vegars_core::FrameRate::FPS_25);
         let media = editor.project.add_media("a.mp4", Time::from_secs(10), Some(video), []);
         let track = editor.project.tracks[0].id;
         let ids = [0, 20].map(|start| {

@@ -47,6 +47,13 @@ fn supports(codec: *const AVCodec, kind: AVHWDeviceType) -> bool {
         .any(|(methods, device)| methods & METHOD_HW_DEVICE_CTX != 0 && device == kind)
 }
 
+/// Whether the pictures of `codec` can come out wrong of a device of type `kind`,
+/// without any error. With NVDEC, they are those of a VP8 video that changes
+/// size, as browsers record a window, and those of a few variants of MPEG-4.
+fn gets_wrong(codec: codec::Id, kind: AVHWDeviceType) -> bool {
+    kind == AVHWDeviceType::AV_HWDEVICE_TYPE_CUDA && matches!(codec, codec::Id::VP8 | codec::Id::MPEG4)
+}
+
 /// An open hardware device.
 pub struct HwDevice {
     device: *mut AVBufferRef,
@@ -59,7 +66,8 @@ impl HwDevice {
         let decoder = ffmpeg::decoder::find(codec)?;
         // SAFETY: the pointer of a found decoder is valid for the whole program.
         let decoder = unsafe { decoder.as_ptr() };
-        candidates().iter().copied().filter(|kind| supports(decoder, *kind)).find_map(|kind| {
+        let usable = |kind: &AVHWDeviceType| supports(decoder, *kind) && !gets_wrong(codec, *kind);
+        candidates().iter().copied().filter(usable).find_map(|kind| {
             let mut device = ptr::null_mut();
             // SAFETY: `device` receives a new reference on success and stays null on failure.
             let status = unsafe { ffi::av_hwdevice_ctx_create(&mut device, kind, ptr::null(), ptr::null_mut(), 0) };
@@ -100,7 +108,8 @@ pub fn is_hardware_frame(frame: &frame::Video) -> bool {
 }
 
 /// Download a GPU frame into `target` (NV12 for 8-bit video), with its
-/// timestamps and colour properties. Returns whether it worked.
+/// timestamps and colour properties, and without what the file cuts out.
+/// Returns whether it worked.
 pub fn download(source: &frame::Video, target: &mut frame::Video) -> bool {
     // SAFETY: both frames are valid; `target` is emptied first, as the
     // transfer allocates its buffers.
@@ -108,6 +117,7 @@ pub fn download(source: &frame::Video, target: &mut frame::Video) -> bool {
         ffi::av_frame_unref(target.as_mut_ptr());
         ffi::av_hwframe_transfer_data(target.as_mut_ptr(), source.as_ptr(), 0) >= 0
             && ffi::av_frame_copy_props(target.as_mut_ptr(), source.as_ptr()) >= 0
+            && ffi::av_frame_apply_cropping(target.as_mut_ptr(), ffi::AV_FRAME_CROP_UNALIGNED as i32) >= 0
     }
 }
 
@@ -135,5 +145,9 @@ mod tests {
         crate::probe::init();
         // PNG is never decoded on a GPU.
         assert!(HwDevice::open_for(codec::Id::PNG).is_none());
+        // Nor these on Windows, where NVDEC would be the only one to take them.
+        for codec in [codec::Id::VP8, codec::Id::MPEG4] {
+            assert!(!cfg!(windows) || HwDevice::open_for(codec).is_none(), "{codec:?}");
+        }
     }
 }
