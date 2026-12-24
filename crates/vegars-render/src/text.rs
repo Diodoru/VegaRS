@@ -108,11 +108,13 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     for y in 0..h {
         for x in 0..w {
             // The edge crosses a pixel partly covered: it is that much closer.
-            // Strokes thinner than a pixel have nothing but such pixels.
+            // Strokes thinner than a pixel have nothing but such pixels. The
+            // rasteriser leaves traces of its roundings between the strokes:
+            // what is too little to be seen is not covered.
             let covered = coverage[(region.top + y) * width + region.left + x];
             if covered >= 0.5 {
                 field[y * w + x] = 0.0;
-            } else if covered > 0.0 {
+            } else if covered > 1.0 / 255.0 {
                 field[y * w + x] = (1.0 - covered) * (1.0 - covered);
             }
         }
@@ -439,6 +441,19 @@ mod tests {
         assert!(filled.0 > b.0 + 2 && filled.2 < b.2 - 2);
         // The fill itself has not moved.
         assert_eq!(bounds_of(&plain, |pixel| pixel == [255, 200, 0, 255]), Some(filled));
+    }
+
+    #[test]
+    fn the_outline_leaves_the_inside_of_the_letters_empty() {
+        // How much is drawn, in pixels, with an outline of so many pixels.
+        let surface = |pixels: f32| -> f32 {
+            let mut spec = TextSpec { size: 0.5, ..spec("Bonjour", [0.5, 0.5]) };
+            spec.style.outline_width = pixels / 90.0;
+            rasterize(&spec).pixels.as_chunks::<4>().0.iter().map(|pixel| f32::from(pixel[3]) / 255.0).sum()
+        };
+        // Each pixel more goes around the letters: it adds about as much as the one before.
+        let (first, second) = (surface(1.0) - surface(0.0), surface(2.0) - surface(1.0));
+        assert!(first < second * 1.5, "{first} then {second}");
     }
 
     #[test]
