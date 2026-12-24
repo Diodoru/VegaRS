@@ -291,6 +291,9 @@ fn render_to_file(
     let heard = (request.range.0 - margin, request.range.1 + margin);
     stretched.prepare(&request.project, &sources, heard);
     while stretched.is_busy() {
+        if progress.is_cancelled() {
+            return Ok(false);
+        }
         thread::sleep(Duration::from_millis(5));
         stretched.prepare(&request.project, &sources, heard);
     }
@@ -688,6 +691,34 @@ mod tests {
         assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
         assert!(probe(&request.path).is_ok() && !unfinished_path(&request.path).exists());
         std::fs::remove_file(&request.path).unwrap();
+    }
+
+    #[test]
+    fn a_render_that_stretches_sounds_can_be_cancelled() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("stretching.mp4");
+        let (track, media) = (request.project.tracks[1].id, request.project.tracks[1].events[0].media);
+        for store in request.audio.values_mut() {
+            *store = Arc::new(PcmStore::from_samples(&[1000; 96_000 * 25]));
+        }
+        // Many speeds of the same sound: more than ten seconds of work.
+        for step in 0..100 {
+            let spec = EventSpec {
+                name: "tone".into(),
+                media,
+                start: Time::from_secs(i64::from(step) + 2),
+                length: secs(1.0),
+                source_offset: Time::ZERO,
+            };
+            let id = request.project.add_event(track, spec).unwrap();
+            request.project.event_mut(id).unwrap().rate = 1.1 + 0.01 * f64::from(step);
+        }
+        request.range.1 = secs(102.0);
+        let progress = Progress::default();
+        progress.cancel();
+        let start = Instant::now();
+        assert_eq!(export(device, queue, &request, &progress), Outcome::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
