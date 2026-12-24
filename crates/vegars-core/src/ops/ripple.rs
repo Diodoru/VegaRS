@@ -91,10 +91,15 @@ pub(crate) fn shift_after(
         for marker in project.markers.iter_mut().filter(|m| m.time >= from) {
             marker.time = (marker.time + delta).max(Time::ZERO);
         }
-        for region in project.regions.iter_mut().filter(|r| r.start >= from) {
-            let length = region.end - region.start;
-            region.start = (region.start + delta).max(Time::ZERO);
-            region.end = region.start + length;
+        for region in &mut project.regions {
+            if region.start >= from {
+                let length = region.end - region.start;
+                region.start = (region.start + delta).max(Time::ZERO);
+                region.end = region.start + length;
+            } else if region.end > from && region.end + delta > region.start {
+                // Its end is that of something that moves.
+                region.end += delta;
+            }
         }
     }
 }
@@ -765,6 +770,30 @@ mod tests {
         assert_eq!(markers, [5.0, 10.0, 15.0].map(secs));
         let regions: Vec<_> = project.regions.iter().map(|region| (region.start, region.end)).collect();
         assert_eq!(regions, [(secs(5.0), secs(15.0)), (secs(12.0), secs(14.0))]);
+    }
+
+    #[test]
+    fn a_region_covers_what_is_added_in_it() {
+        use crate::ops::marker::add_region;
+        use crate::ops::move_events;
+        let (mut project, track) = project_with_track();
+        let clips = [0.0, 10.0, 20.0].map(|start| add(&mut project, track, start, 10.0));
+        for (start, end) in [(0.0, 10.0), (2.0, 30.0), (10.0, 20.0)] {
+            add_region(&mut project, secs(start), secs(end), "").unwrap();
+        }
+        (project.auto_ripple, project.ripple_scope) = (true, RippleScope::AllTracks);
+        let before = project.clone();
+        let regions = |project: &Project| -> Vec<_> {
+            project.regions.iter().map(|region| (region.start.as_secs_f64(), region.end.as_secs_f64())).collect()
+        };
+        let added = insert_event(&mut project, track, spec(10.0, 5.0)).unwrap();
+        assert_eq!(regions(&project), [(0.0, 10.0), (2.0, 35.0), (15.0, 25.0)]);
+        delete_events(&mut project, &[added]).unwrap();
+        assert_eq!(project.regions, before.regions);
+        move_events(&mut project, &clips[1..2], secs(3.0), 0).unwrap();
+        assert_eq!(regions(&project), [(0.0, 10.0), (2.0, 33.0), (13.0, 23.0)]);
+        move_events(&mut project, &clips[1..2], secs(-3.0), 0).unwrap();
+        assert_eq!(project.regions, before.regions);
     }
 
     #[test]
