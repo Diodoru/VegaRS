@@ -90,6 +90,17 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// The media it shows.
+    pub fn media(&self) -> impl Iterator<Item = MediaId> + '_ {
+        let sides = self.tracks.iter().filter_map(|track| track.transition.as_ref());
+        let sides = sides.flat_map(|transition| [&transition.outgoing, &transition.incoming]);
+        let layers = self.tracks.iter().flat_map(|track| &track.layers).chain(sides);
+        layers.filter_map(|layer| match layer.content {
+            LayerContent::Media { media, .. } => Some(media),
+            _ => None,
+        })
+    }
+
     /// The scene before any effect: no grade, no LUT, no blur, no adjustment.
     /// Keys and masks stay, for they make the picture rather than its look.
     pub fn without_effects(mut self) -> Self {

@@ -597,3 +597,39 @@ fn the_picture_of_another_file_does_not_stand_in() {
     assert!(close(shown(&source("b/plan.mp4"), &[]), [0.0; 3]));
     assert!(close(shown(&first, &[]), [0.0; 3]), "it is gone for good");
 }
+
+#[test]
+fn memory_does_not_grow_with_the_number_of_media() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    // Photos of 64 MB each.
+    let photos: Vec<_> =
+        (0..12).map(|_| frame(4096, 4096, PixelLayout::Rgba, vec![vec![0; 4096 * 4096 * 4]])).collect();
+    for (index, photo) in photos.iter().enumerate() {
+        let mut frames = Frames(HashMap::from([(MediaId(index as u64), Arc::clone(photo))]));
+        compositor.render(&Scene { tracks: vec![track(vec![media(index as u64)])] }, &mut frames, 1.0);
+    }
+    let kept = photos.iter().filter(|photo| Arc::strong_count(photo) > 1).count();
+    assert!((1..=8).contains(&kept), "{kept} photos kept");
+}
+
+#[test]
+fn every_photo_on_screen_stays_there_while_waiting() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    // Six photos of 64 MB together, more than is kept of those gone by.
+    let photo = |id: u64| (MediaId(id), frame(4096, 4096, PixelLayout::Rgba, vec![vec![200; 4096 * 4096 * 4]]));
+    let photos: HashMap<_, _> = (0..6).map(photo).collect();
+    let scene = Scene { tracks: (0..6).map(|id| track(vec![media(id)])).collect() };
+    compositor.render(&scene, &mut Frames(photos.clone()), 1.0);
+    // None is ready for the next pictures: each still has its last one.
+    for _ in 0..3 {
+        compositor.render(&scene, &mut Frames::default(), 1.0);
+        // Here, with its texture, and as the last frame of its media.
+        assert!(photos.values().all(|photo| Arc::strong_count(photo) == 3));
+    }
+    compositor.render(&Scene::default(), &mut Frames::default(), 1.0);
+    assert_eq!(photos.values().filter(|photo| Arc::strong_count(photo) == 3).count(), 4);
+}
