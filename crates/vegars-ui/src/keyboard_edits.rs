@@ -38,7 +38,7 @@ impl Editor {
     pub fn go_to_cut(&mut self, now: Instant, forward: bool) {
         let from = self.playhead(now);
         // The ends of a picture and of its sound can be a hair apart.
-        let near = Time::from_ticks(self.project.settings.frame_rate.frame_duration().ticks() / 2);
+        let near = self.half_a_frame();
         let edges = self.project.all_events().flat_map(|event| [event.start, event.end()]).chain([Time::ZERO]);
         let found = if forward {
             edges.filter(|edge| *edge > from + near).min()
@@ -49,6 +49,10 @@ impl Editor {
             Some(edge) => self.seek(now, edge),
             None => self.status = "Aucune coupe de ce côté".to_owned(),
         }
+    }
+
+    fn half_a_frame(&self) -> Time {
+        Time::from_ticks(self.project.settings.frame_rate.frame_duration().ticks() / 2)
     }
 
     /// Move the selected events by a number of frames.
@@ -64,7 +68,9 @@ impl Editor {
 
     /// Select every event that starts at the cursor or after it.
     pub fn select_to_end(&mut self, now: Instant) {
-        let from = self.quantize(self.playhead(now));
+        // Whole files end between two frames: the cursor can be on the first
+        // picture of an event that starts a hair before.
+        let from = self.playhead(now) - self.half_a_frame();
         let ids: Vec<_> = self.project.all_events().filter(|event| event.start >= from).map(|event| event.id).collect();
         self.status = format!("{} événement(s) sélectionné(s) jusqu'à la fin", ids.len());
         self.set_selection(ids);
@@ -183,5 +189,27 @@ mod tests {
         editor.cursor = editor.project.tracks[0].events[1].start;
         editor.select_to_end(Instant::now());
         assert_eq!(editor.selection().len(), 6);
+    }
+
+    #[test]
+    fn the_clip_at_the_cursor_is_selected_even_between_two_frames() {
+        let mut editor = Editor::default();
+        let track = editor.project.tracks[0].id;
+        let mut add = |start: f64, length: f64| {
+            let (start, length) = (secs(start), secs(length));
+            let spec =
+                vegars_core::EventSpec { name: "clip".into(), media: None, start, length, source_offset: Time::ZERO };
+            editor.project.add_event(track, spec).unwrap()
+        };
+        let ids = [add(0.0, 12.345), add(12.345, 10.0), add(22.345, 10.0)];
+        // Right on the cut, then on the first picture of the clip.
+        for cursor in [12.345, 12.36] {
+            editor.cursor = secs(cursor);
+            editor.select_to_end(Instant::now());
+            assert_eq!(editor.selection(), &ids[1..], "from {cursor}");
+        }
+        editor.cursor = secs(12.4);
+        editor.select_to_end(Instant::now());
+        assert_eq!(editor.selection(), &ids[2..]);
     }
 }
