@@ -361,20 +361,26 @@ fn pictures_keep_their_shape_and_their_transparency() {
 }
 
 #[test]
-fn what_is_transparent_does_not_darken_the_edges() {
-    // White shapes over white: a logo, black where it is transparent as most
-    // tools write it, and a title.
-    let logo =
-        (0..64).flat_map(|n| if (2..6).contains(&(n % 8)) && (2..6).contains(&(n / 8)) { [255; 4] } else { [0; 4] });
-    let mut frames = Frames(HashMap::from([(MediaId(1), frame(8, 8, PixelLayout::Rgba, vec![logo.collect()]))]));
-    for shape in [media(1), title("WAM", 0.4)] {
+fn the_colour_of_what_is_transparent_does_not_show_at_the_edges() {
+    // Shapes over their own colour: a white logo, black where it is transparent
+    // as most tools write it, the opposite, and a white title.
+    let logo = |shape: [u8; 4], around: [u8; 4]| {
+        let is_shape = |n| (2..6).contains(&(n % 8)) && (2..6).contains(&(n / 8));
+        let texels = (0..64).flat_map(|n| if is_shape(n) { shape } else { around });
+        frame(8, 8, PixelLayout::Rgba, vec![texels.collect()])
+    };
+    let mut frames = Frames(HashMap::from([
+        (MediaId(1), logo([255; 4], [0; 4])),
+        (MediaId(2), logo([0, 0, 0, 255], [255, 255, 255, 0])),
+    ]));
+    for (shape, light) in [(media(1), 1.0), (media(2), 0.0), (title("WAM", 0.4), 1.0)] {
         for scale in [0.4, 1.0, 1.7] {
             let transform = Transform2D { scale: [scale; 2], rotation: 10.0, ..Default::default() };
             let shape = Layer { transform, ..shape.clone() };
-            let scene = Scene { tracks: vec![track(vec![solid([1.0; 3], 1.0)]), track(vec![shape])] };
+            let scene = Scene { tracks: vec![track(vec![solid([light; 3], 1.0)]), track(vec![shape])] };
             let Some(picture) = render_with(&scene, &mut frames, (160, 90)) else { return };
-            let darkest = picture.pixels.iter().min().unwrap();
-            assert!(*darkest >= 253, "{darkest} at {scale}");
+            let wrong = (0..160 * 90).map(|n| picture.at(n % 160, n / 160)).find(|pixel| !close(*pixel, [light; 3]));
+            assert_eq!(wrong, None, "over {light}, at {scale}");
         }
     }
 }
