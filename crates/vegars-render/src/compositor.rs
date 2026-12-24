@@ -59,7 +59,7 @@ fn trim_to<T>(frames: &mut Vec<T>, budget: usize, least: usize, frame: impl Fn(&
     }
     frames.drain(..extra);
 }
-/// Rasterised titles kept on the GPU.
+/// Rasterised titles kept on the GPU, unless a picture shows more.
 const TEXT_TEXTURES: usize = 8;
 /// Taps on each side of the centre in the blur shader.
 const BLUR_TAPS: f32 = 16.0;
@@ -222,6 +222,7 @@ pub struct Compositor {
     targets: Option<Targets>,
     /// Uploaded frames, keyed by the address of the frame they hold alive.
     frames: Vec<(Arc<VideoFrame>, Arc<Picture>)>,
+    /// Titles, most recently used last.
     texts: Vec<(TextSpec, Arc<Picture>)>,
     /// Last frame drawn for each media, shown while the next one is decoding;
     /// most recently used last.
@@ -536,15 +537,16 @@ impl Compositor {
     }
 
     fn text_picture(&mut self, spec: TextSpec) -> Arc<Picture> {
-        if let Some((_, picture)) = self.texts.iter().find(|(cached, _)| *cached == spec) {
-            return Arc::clone(picture);
-        }
-        let picture = Arc::new(self.rgba_picture(&rasterize(&spec)));
+        let known = self.texts.iter().position(|(cached, _)| *cached == spec).map(|index| self.texts.remove(index).1);
+        let picture = known.unwrap_or_else(|| Arc::new(self.rgba_picture(&rasterize(&spec))));
         self.texts.push((spec, Arc::clone(&picture)));
-        if self.texts.len() > TEXT_TEXTURES {
-            self.texts.remove(0);
-        }
         picture
+    }
+
+    /// The titles it keeps, by the address of their pictures.
+    #[cfg(test)]
+    pub(crate) fn kept_titles(&self) -> Vec<*const ()> {
+        self.texts.iter().map(|(_, picture)| Arc::as_ptr(picture).cast()).collect()
     }
 
     /// The LUT in the file at `path`, read the first time it is asked for.
@@ -858,6 +860,9 @@ impl Compositor {
         }
         self.pass(&self.present, &targets.output_view, false, &Params::new(), &[&targets.accum.view]);
         self.targets = Some(targets);
+        // Those of this picture are all kept: the next one needs them too.
+        let extra = self.texts.len().saturating_sub(scene.titles().max(TEXT_TEXTURES));
+        self.texts.drain(..extra);
     }
 
     /// Convert the picture last rendered to NV12 (BT.709, video range), as

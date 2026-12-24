@@ -540,6 +540,25 @@ fn titles_are_drawn_over_the_picture() {
 }
 
 #[test]
+fn titles_are_kept_from_a_picture_to_the_next_however_many() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(64, 36);
+    let scene = |count: usize| {
+        let titles = (0..count).map(|n| track(vec![title(&n.to_string(), 0.2)]));
+        Scene { tracks: titles.collect() }
+    };
+    compositor.render(&scene(12), &mut Frames::default(), 1.0);
+    let drawn = compositor.kept_titles();
+    assert_eq!(drawn.len(), 12);
+    compositor.render(&scene(12), &mut Frames::default(), 1.0);
+    assert_eq!(compositor.kept_titles(), drawn, "none was drawn again");
+    // Once they are gone, only the last ones stay.
+    compositor.render(&scene(1), &mut Frames::default(), 1.0);
+    assert_eq!(compositor.kept_titles().len(), 8);
+}
+
+#[test]
 fn resizing_reports_when_the_output_texture_changes() {
     let Some((device, queue)) = device() else { return };
     let mut compositor = Compositor::new(device, queue);
