@@ -158,6 +158,8 @@ impl Clock for OutputClock {
             None => "Sortie audio : celle de Windows par défaut".to_owned(),
         });
         self.chosen = device;
+        // Whatever comes of it is to be told, even if there was no sound before.
+        self.place = Place::Wanted;
         self.reopen(now);
     }
 
@@ -332,6 +334,15 @@ mod tests {
         assert!(clock.take_notice().unwrap().contains("de retour"));
         sync(&mut clock, at(12));
         assert_eq!(desk.opened.borrow().len(), 1);
+    }
+
+    #[test]
+    fn choosing_a_device_that_fails_is_told_even_without_sound() {
+        let start = Instant::now();
+        let mut clock = Desk::with(&[]).clock(start, None);
+        clock.take_notice();
+        clock.choose_output(start, Some(device("casque")));
+        assert!(clock.take_notice().unwrap().contains("sans son"));
     }
 
     #[test]
