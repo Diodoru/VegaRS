@@ -20,6 +20,12 @@ use crate::stretch::StretchMap;
 /// Decoded audio of the media used by a project, stream by stream.
 pub type Sources = HashMap<AudioSource, PcmSnapshot>;
 
+/// Whether an event plays its source at the speed it was recorded at. One that
+/// was stretched and brought back can miss it by a rounding.
+fn at_normal_speed(event: &Event) -> bool {
+    (event.rate - 1.0).abs() < 1e-6
+}
+
 /// What identifies a part of a stretched sound. The place of an event is not
 /// in it: those that play the same part, such as the two sides of a cut, share
 /// it and go on from one another.
@@ -35,7 +41,7 @@ impl StretchKey {
     /// or none if it plays its source as it is: at normal speed, without pitch
     /// preservation, or without media.
     fn of(event: &Event, (from, to): (Time, Time)) -> impl Iterator<Item = Self> {
-        let source = event.audio_source().filter(|_| event.preserve_pitch && (event.rate - 1.0).abs() >= 1e-6);
+        let source = event.audio_source().filter(|_| event.preserve_pitch && !at_normal_speed(event));
         let part_at = |time: Time| {
             let elapsed = if event.reversed { event.end() - time } else { time - event.start };
             let seconds = event.source_offset.as_secs_f64() / event.rate + elapsed.as_secs_f64();
@@ -416,7 +422,7 @@ fn mix_events(
         let source_offset = event.source_offset.as_secs_f64();
         let (offset, pace) = match pitch_kept {
             Some(_) => (source_offset / event.rate, 1.0),
-            None => (source_offset, event.rate),
+            None => (source_offset, if at_normal_speed(event) { 1.0 } else { event.rate }),
         };
         let [open_start, open_end] = open_edges(track, event);
         heard = true;
@@ -436,7 +442,7 @@ fn mix_events(
             }
             let time_of = |index: usize| start + step * index as f64;
             let read_at = |time: f64| {
-                if event.rate == 1.0 {
+                if pace == 1.0 {
                     // Whole samples apart: reading between two of them would
                     // dull the sound, for ten millionths of a second.
                     let whole = |seconds: f64| (seconds * f64::from(PCM_RATE)).round() / f64::from(PCM_RATE);
@@ -1171,16 +1177,46 @@ mod tests {
     #[test]
     fn a_sound_keeps_its_treble_wherever_it_is() {
         // Every other sample: the highest pitch there is. At 29.97 frames per
-        // second, a clip rarely starts on a whole sample.
+        // second, a clip rarely starts on a whole sample. The second speed is
+        // that of a clip stretched by its edge, then brought back.
         let samples: Vec<i16> = (0..96_000).flat_map(|n| [if n % 2 == 0 { 16_000 } else { -16_000 }; 2]).collect();
         let source = PcmStore::from_samples(&samples).snapshot();
         let mut fixture = Fixture::new();
         let start = Time::from_frames(7, vegars_core::FrameRate::NTSC_29_97).as_secs_f64();
         let event = fixture.add(source, start, 1.5);
-        for reversed in [false, true] {
-            fixture.project.event_mut(event).unwrap().reversed = reversed;
+        for (reversed, rate) in [(false, 1.0), (true, 1.0), (false, 1.0 - f64::EPSILON)] {
+            let playing = fixture.project.event_mut(event).unwrap();
+            (playing.reversed, playing.rate) = (reversed, rate);
             let heard = fixture.left(1.0, 512);
             assert!(heard.iter().all(|sample| (sample.abs() - 0.488).abs() < 0.01), "{:?}", &heard[..4]);
+        }
+    }
+
+    #[test]
+    fn a_stretched_sound_keeps_its_treble_wherever_it_is() {
+        let mut seed = 1_u32;
+        let noise = |_| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            [((seed >> 16) / 3) as i16 - 10_922; 2]
+        };
+        let source = PcmStore::from_samples(&(0..192_000).flat_map(noise).collect::<Vec<_>>()).snapshot();
+        for reversed in [false, true] {
+            // Placed one frame after the other at 29.97 frames per second.
+            let treble = [0, 1, 2, 3, 4].map(|frame| {
+                let mut fixture = Fixture::new();
+                let start = Time::from_frames(frame, vegars_core::FrameRate::NTSC_29_97).as_secs_f64();
+                let event = fixture.add(source.clone(), start, 3.0);
+                let playing = fixture.project.event_mut(event).unwrap();
+                (playing.rate, playing.reversed) = (1.25, reversed);
+                let mut cache = StretchCache::default();
+                stretch(&mut cache, &fixture.project, &fixture.sources);
+                let mut out = vec![0.0; 48_000];
+                mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 1.0, 1.0 / RATE, &mut out);
+                // That of the difference between neighbours.
+                (out.windows(3).map(|samples| (samples[2] - samples[0]).powi(2)).sum::<f32>() / 48_000.0).sqrt()
+            });
+            let most = treble.iter().copied().fold(0.0, f32::max);
+            assert!(treble.iter().all(|level| *level > most * 0.95), "{treble:?}");
         }
     }
 }
