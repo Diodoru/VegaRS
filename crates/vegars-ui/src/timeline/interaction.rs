@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use egui::{Modifiers, Pos2};
+use egui::{Modifiers, Pos2, Vec2};
 use vegars_core::{Edit, EditError, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
 
 use super::envelope::{self, EnvelopeHit};
@@ -138,6 +138,9 @@ pub struct Interaction {
     began_on: Option<Project>,
     /// Where the button was pressed, until the pointer moves.
     pressed_at: Option<Pos2>,
+    /// From the keyframe being dragged to the pointer. It is kept: a keyframe
+    /// grabbed beside its centre must not jump.
+    keyframe_offset: Vec2,
     /// Edit that will be committed if the drag ends now.
     pending: Option<Edit>,
     /// Project with the pending edit applied, for painting.
@@ -238,6 +241,8 @@ impl Interaction {
         let envelope = track_envelope::hit(&editor.project, layout, &editor.view, pos);
         if let Some(hit) = envelope.filter(|_| editor.show_envelopes && !modifiers.shift) {
             let grab_value = track_envelope::value_under(editor, layout, hit.track, hit.kind, pos.y).unwrap_or(0.0);
+            let keyframe = track_envelope::point_position(editor, layout, hit);
+            self.keyframe_offset = keyframe.map_or(Vec2::ZERO, |at| pos - at);
             self.drag = Some(Drag::TrackEnvelope { hit, grab_value });
             return;
         }
@@ -282,12 +287,20 @@ impl Interaction {
             Zone::RightEdge => Drag::Edge { id: hit.event, left: false },
             Zone::FadeIn => Drag::Fade { id: hit.event, fade_in: true },
             Zone::FadeOut => Drag::Fade { id: hit.event, fade_in: false },
-            Zone::EnvelopePoint(index) => Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index },
+            Zone::EnvelopePoint(index) => {
+                let Some((area, max_level, event)) = plot(editor, layout, hit.event, hit.track_index) else { return };
+                let keyframes = envelope::point_positions(layout, &editor.view, event, area, max_level);
+                self.keyframe_offset = keyframes.get(index).map_or(Vec2::ZERO, |at| pos - *at);
+                Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index }
+            }
             Zone::Velocity(part) => {
                 let Some((area, _, event)) = plot(editor, layout, hit.event, hit.track_index) else { return };
                 let grab_value = velocity::y_to_value(area, pos.y);
                 let line = event.velocity.first().map_or(pos.y, |first| velocity::value_to_y(area, first.value));
                 let grab_offset = pos.y - line;
+                let keyframe = velocity::points(layout, &editor.view, event, area)
+                    .find(|(index, _)| part == EnvelopeHit::Point(*index));
+                self.keyframe_offset = keyframe.map_or(Vec2::ZERO, |(_, at)| pos - at);
                 Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value, grab_offset }
             }
             Zone::EnvelopeLine => {
@@ -311,6 +324,7 @@ impl Interaction {
             return;
         }
         self.pressed_at = None;
+        let pos = pos - self.keyframe_offset;
         let pointer_time = layout.x_to_time(&editor.view, pos.x);
         self.snap_line = None;
         self.level_readout = None;
@@ -1222,6 +1236,50 @@ mod tests {
         update(&mut interaction, &mut editor, &layout, (19.0, 0, 32.0), NONE);
         interaction.finish(&mut editor);
         assert_eq!(editor.project.event(id).unwrap().envelope, vec![point(4.0, 0.0), point(8.0, 0.75)]);
+    }
+
+    #[test]
+    fn a_keyframe_grabbed_beside_its_centre_does_not_jump() {
+        use vegars_core::{Envelope, EnvelopeKind};
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let [level, speed, _] = [0, 1, 2].map(|track| add(&mut editor, track, 10.0, 20.0));
+        let kind = EnvelopeKind::Volume;
+        // Each one is half-way up its plot area, 20 s from the start.
+        let point = |at: f64, value| EnvelopePoint { time: secs(at), value, curve: Default::default() };
+        editor.project.event_mut(level).unwrap().envelope = vec![point(10.0, 0.5)];
+        editor.project.event_mut(speed).unwrap().velocity = vec![point(10.0, 1.0)];
+        let track = editor.project.tracks[2].id;
+        let mut volume = Envelope::new(kind);
+        volume.set_point(point(20.0, 1.0));
+        editor.project.track_mut(track).unwrap().envelopes = vec![volume];
+        let keyframe = |editor: &Editor, index: usize| {
+            let point = match index {
+                0 => editor.project.event(level).unwrap().envelope[0],
+                1 => editor.project.event(speed).unwrap().velocity[0],
+                _ => editor.project.track(track).unwrap().envelope(kind).unwrap().points()[0],
+            };
+            // In thousandths: heights are not exact.
+            (point.time, (point.value * 1000.0).round())
+        };
+        for (index, middle) in [(0, 45.0), (1, 45.0), (2, 38.0)] {
+            let (time, value) = keyframe(&editor, index);
+            for (x, y) in [(0.3, 4.0), (-0.3, -4.0)] {
+                let from = (20.0 + x, index, middle + y);
+                let drag = |editor: &mut Editor, seconds: f64, pixels: f32| {
+                    let mut interaction = Interaction::default();
+                    begin(&mut interaction, editor, &layout, from, NONE);
+                    update(&mut interaction, editor, &layout, (from.0 + seconds, index, from.2 + pixels), NONE);
+                    interaction.finish(editor);
+                    let moved = keyframe(editor, index);
+                    editor.undo();
+                    moved
+                };
+                assert_eq!(drag(&mut editor, 5.0, 0.0), (time + secs(5.0), value), "sideways, {index}");
+                let (same_time, lower) = drag(&mut editor, 0.0, 13.0);
+                assert!(same_time == time && lower < value, "down, {index}");
+            }
+        }
     }
 
     #[test]

@@ -124,6 +124,14 @@ pub fn value_under(editor: &Editor, layout: &Layout, track: TrackId, kind: Envel
     Some(y_to_value(area(layout, &editor.view, index), kind, y))
 }
 
+/// Where the point that `hit` designates is on screen.
+pub fn point_position(editor: &Editor, layout: &Layout, hit: Hit) -> Option<Pos2> {
+    let EnvelopeHit::Point(index) = hit.part else { return None };
+    let point = editor.project.track(hit.track)?.envelope(hit.kind)?.points().get(index)?;
+    let area = area(layout, &editor.view, editor.project.track_index(hit.track)?);
+    Some(pos2(layout.time_to_x(&editor.view, point.time), value_to_y(area, hit.kind, point.value)))
+}
+
 /// A double-click adds a point to the line, or removes the point it is on.
 pub fn double_click(editor: &mut Editor, hit: Hit, time: Time) {
     let Hit { track, kind, part } = hit;
