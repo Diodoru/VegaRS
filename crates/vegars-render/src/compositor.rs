@@ -146,6 +146,9 @@ struct Target {
 
 struct Targets {
     size: (u32, u32),
+    /// Aspect ratio of the frame: that of the project, which the size has only
+    /// give or take the rounding of its sides.
+    aspect: f32,
     accum: Target,
     /// Second composite target, swapped with `accum` by the passes that read
     /// it: adjustments and blend modes.
@@ -421,6 +424,7 @@ impl Compositor {
         let output = self.device.create_texture(&Self::texture_descriptor(size, OUTPUT_FORMAT, false));
         self.targets = Some(Targets {
             size,
+            aspect: size.0 as f32 / size.1 as f32,
             accum: target(),
             spare: target(),
             track: target(),
@@ -434,6 +438,14 @@ impl Compositor {
         // Titles are rasterised for a frame size.
         self.texts.clear();
         true
+    }
+
+    /// Give the frame the shape of a project of this size, when the output is
+    /// not at its size. To be called after [`Self::resize`].
+    pub fn set_shape(&mut self, width: u32, height: u32) {
+        if let Some(targets) = &mut self.targets {
+            targets.aspect = width.max(1) as f32 / height.max(1) as f32;
+        }
     }
 
     /// The finished picture, for display.
@@ -672,14 +684,13 @@ impl Compositor {
         &mut self,
         layer: &Layer,
         frames: &mut dyn FrameSource,
-        frame_size: (u32, u32),
+        targets: &Targets,
     ) -> Option<(Params, Option<Arc<Picture>>, f32)> {
-        let frame_aspect = frame_size.0 as f32 / frame_size.1 as f32;
         let mut params = Params::new().with_fx(&layer.fx);
         match &layer.content {
             LayerContent::Solid { color } => {
                 params.color = *color;
-                Some((params, None, frame_aspect))
+                Some((params, None, targets.aspect))
             }
             LayerContent::Text { text, size, color, position, style } => {
                 let spec = TextSpec {
@@ -688,11 +699,11 @@ impl Compositor {
                     color: *color,
                     position: *position,
                     style: style.clone(),
-                    frame: frame_size,
+                    frame: targets.size,
                 };
                 let picture = self.text_picture(spec);
                 params.row0[3] = picture.mode;
-                Some((params, Some(picture), frame_aspect))
+                Some((params, Some(picture), targets.aspect))
             }
             LayerContent::Media { media, source, reversed, turns, pixel_aspect } => {
                 let known = self.last.iter().position(|(id, _)| id == media).map(|index| self.last.remove(index).1);
@@ -713,10 +724,8 @@ impl Compositor {
     /// Draw `layer` alone in the `layer` target: its picture, graded, placed
     /// and blurred. Returns whether there was a picture.
     fn draw_layer(&mut self, targets: &Targets, layer: &Layer, frames: &mut dyn FrameSource, blur_scale: f32) -> bool {
-        let size = targets.size;
-        let frame_aspect = size.0 as f32 / size.1 as f32;
-        let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, size) else { return false };
-        let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, frame_aspect);
+        let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, targets) else { return false };
+        let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, targets.aspect);
         params = params.with_key(&layer.fx.key).with_mask(&layer.fx.mask, aspect);
         params.row0[..3].copy_from_slice(&[a, b, tx]);
         params.row1[..3].copy_from_slice(&[c, d, ty]);
@@ -725,7 +734,7 @@ impl Compositor {
         self.pass_with_lut(&self.content, &targets.layer.view, true, &params, &views, lut.as_deref());
         let radius = layer.fx.blur * blur_scale;
         if radius > 0.05 {
-            self.blur_pass(&targets.layer.view, &targets.scratch.view, size, radius);
+            self.blur_pass(&targets.layer.view, &targets.scratch.view, targets.size, radius);
         }
         true
     }
@@ -799,7 +808,7 @@ impl Compositor {
                     if radius > 0.05 {
                         self.blur_pass(&targets.spare.view, &targets.scratch.view, size, radius);
                     }
-                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, size.0 as f32 / size.1 as f32);
+                    let mut mix = Params::new().with_mask(&adjustment.fx.mask, targets.aspect);
                     mix.misc[1] = adjustment.amount;
                     let both = [&targets.accum.view, &targets.spare.view];
                     self.pass(&self.masked, &targets.scratch.view, false, &mix, &both);

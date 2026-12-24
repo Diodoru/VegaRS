@@ -276,6 +276,7 @@ fn render_to_file(
     let _ = progress.encoder.set(encoder.video_encoder());
     let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
+    compositor.set_shape(request.project.settings.width, request.project.settings.height);
     let mut readback = crate::readback::Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
     // Missing from the start, as the user was told. One that goes later is an error.
@@ -732,6 +733,40 @@ mod tests {
 
         // Missing from the start: the user was told, and goes on without it.
         assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        std::fs::remove_file(&request.path).unwrap();
+    }
+
+    #[test]
+    fn a_clip_in_the_shape_of_the_project_fills_a_smaller_render() {
+        let Some((device, queue)) = device() else { return };
+        let render = |request: &ExportRequest| {
+            assert_eq!(export(device.clone(), queue.clone(), request, &Progress::default()), Outcome::Finished);
+        };
+        // An ultrawide screen, and a recording of it, which is itself a render.
+        let mut recording = request("recording.mp4");
+        (recording.project.settings.width, recording.project.settings.height) = (344, 144);
+        recording.settings = PRESETS[4].settings(&recording.project);
+        recording.range.1 = secs(0.2);
+        render(&recording);
+        let mut request = request("smaller.mp4");
+        (request.project.settings.width, request.project.settings.height) = (3440, 1440);
+        let video = probe(&recording.path).unwrap().video;
+        let media = Some(request.project.add_media(&recording.path, secs(0.2), video, None));
+        let track = request.project.tracks[0].id;
+        let (start, length) = (secs(2.0), secs(0.2));
+        let spec = EventSpec { name: "recording".into(), media, start, length, source_offset: Time::ZERO };
+        request.project.add_event(track, spec).unwrap();
+        request.settings = PRESETS[3].settings(&request.project);
+        request.range = (start, start + Time::from_frames(1, request.settings.frame_rate));
+        render(&request);
+
+        // 1280 by 535.8 pixels, but an even number of them.
+        let frame = VideoReader::open(&request.path).unwrap().frame_at(0).unwrap().unwrap();
+        assert_eq!((frame.width, frame.height), (1280, 534));
+        for x in [0, 1, 640, 1278, 1279] {
+            assert!(frame.rgba_at(x, 267)[0] > 0.9, "column {x}: {:?}", frame.rgba_at(x, 267));
+        }
+        std::fs::remove_file(&recording.path).unwrap();
         std::fs::remove_file(&request.path).unwrap();
     }
 
