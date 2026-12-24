@@ -91,15 +91,24 @@ pub enum Action {
 }
 
 /// Read this frame's shortcuts and run them, in the Trimmer when they are for
-/// it. Does nothing while a text field has the keyboard. File commands are
-/// returned to the caller.
+/// it. While a text field has the keyboard, they only save the project. File
+/// commands are returned to the caller.
 pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, now: Instant) -> Vec<FileAction> {
-    if ctx.egui_wants_keyboard_input() || editor.choosing_shortcut {
+    if editor.choosing_shortcut {
         return Vec::new();
     }
-    let bindings = editor.keymap.bindings();
-    ctx.input_mut(|input| input.events.iter_mut().for_each(|event| read_digit(event, &bindings)));
-    let mut actions = clipboard_actions(ctx);
+    let mut bindings = editor.keymap.bindings();
+    let mut actions = Vec::new();
+    if ctx.egui_wants_keyboard_input() {
+        // Ctrl+S means nothing to a text. With Alt as well, it is AltGr: a character.
+        bindings.retain(|(shortcut, action)| {
+            let saves = matches!(action, Action::File(FileAction::Save | FileAction::SaveAs));
+            saves && shortcut.ctrl && !shortcut.alt
+        });
+    } else {
+        ctx.input_mut(|input| input.events.iter_mut().for_each(|event| read_digit(event, &bindings)));
+        actions = clipboard_actions(ctx);
+    }
     ctx.input_mut(|input| {
         let pressed = bindings.iter().filter(|(shortcut, _)| input.consume_key(shortcut.modifiers(), shortcut.key));
         actions.extend(pressed.map(|(_, action)| *action));
@@ -255,6 +264,31 @@ mod tests {
         assert!(text.contains("whatever"), "{text}");
         frame(&ctx, &mut editor, vec![Event::Cut], true);
         assert_eq!(count(&editor), 16);
+    }
+
+    #[test]
+    fn the_project_can_be_saved_while_a_text_is_typed() {
+        use egui::Modifiers;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut text = "titre".to_owned();
+        let mut press = |key, modifiers| {
+            let press = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            let mut asked = Vec::new();
+            for events in [vec![], vec![press]] {
+                let output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                    asked.extend(handle(ui.ctx(), &mut editor, &mut Trimmer::default(), Instant::now()));
+                    ui.add(egui::TextEdit::singleline(&mut text).id(egui::Id::unique("field"))).request_focus();
+                });
+                output.drop_without_applying_deltas();
+            }
+            (asked, editor.project.markers.len())
+        };
+        assert_eq!(press(Key::S, Modifiers::COMMAND), (vec![FileAction::Save], 0));
+        assert_eq!(press(Key::S, Modifiers::COMMAND | Modifiers::SHIFT), (vec![FileAction::SaveAs], 0));
+        // The other shortcuts are about the text.
+        assert_eq!(press(Key::O, Modifiers::COMMAND), (vec![], 0));
+        assert_eq!(press(Key::M, Modifiers::NONE), (vec![], 0));
     }
 
     #[test]
