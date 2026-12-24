@@ -358,6 +358,23 @@ mod tests {
     }
 
     #[test]
+    fn the_tab_can_be_folded_to_nothing() {
+        let mut main = Editor::default();
+        let mut trimmer = opened(&main, None);
+        let ctx = egui::Context::default();
+        for half in (1..60).rev() {
+            let size = egui::vec2(half as f32 / 2.0, 400.0);
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, ..Default::default() }, |ui| {
+                egui::CentralPanel::no_frame().show(ui, |ui| {
+                    crate::panels::trimmer::show(ui, &mut trimmer, None, &mut main, Instant::now());
+                });
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
     fn an_event_opens_on_what_it_plays() {
         let mut editor = Editor::default();
         let media = editor.project.add_media("a.mp4", secs(60), info().video, []);

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use egui::{pos2, Align2, FontId, Rect, Stroke, Ui};
+use egui::{pos2, Align2, FontId, Rect, Response, Stroke, Ui};
 
 use vegars_core::{Edit, MasterBus, MasterLimiter};
 
@@ -77,6 +77,10 @@ const GESTURE: u64 = 0x4D41_5354_4552_0000;
 fn master_settings(ui: &mut Ui, editor: &mut Editor) {
     let before = editor.project.master;
     let mut master = before;
+    // A press that takes the keyboard away from a number has begun something else.
+    let ended = |response: &Response| {
+        (response.drag_stopped() || response.lost_focus()) && !response.ctx.input(|input| input.pointer.any_down())
+    };
     ui.horizontal_wrapped(|ui| {
         ui.checkbox(&mut master.limiter.enabled, "Limiteur")
             .on_hover_text("Empêche le mixage de saturer, sans le déformer (lecture et rendu)");
@@ -88,7 +92,7 @@ fn master_settings(ui: &mut Ui, editor: &mut Editor) {
             .custom_parser(parse_number)
             .suffix(" dB");
         let response = ui.add_enabled(master.limiter.enabled, ceiling).on_hover_text("Plafond (crête réelle)");
-        if response.drag_stopped() || response.lost_focus() {
+        if ended(&response) {
             editor.end_live();
         }
     });
@@ -107,7 +111,7 @@ fn master_settings(ui: &mut Ui, editor: &mut Editor) {
             .custom_parser(parse_number)
             .suffix(" LUFS");
         let response = ui.add_enabled(normalise, value);
-        if response.drag_stopped() || response.lost_focus() {
+        if ended(&response) {
             editor.end_live();
         }
         master.loudness = normalise.then_some(target);

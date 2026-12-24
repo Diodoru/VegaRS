@@ -208,7 +208,9 @@ pub fn show(ui: &Ui, editor: &mut Editor, frame: Rect, now: Instant) {
         }
     }
     let drag: Option<Drag> = ui.data(|data| data.get_temp(id)).filter(|drag: &Drag| drag.id == event.id);
-    if let (Some(drag), Some(pos), true) = (&drag, response.interact_pointer_pos(), response.dragged()) {
+    // The mouse can still move in the frame of the release.
+    let dragged = response.dragged() || response.drag_stopped();
+    if let (Some(drag), Some(pos), true) = (&drag, response.interact_pointer_pos(), dragged) {
         follow(editor, &event, &shown, drag, pos, now);
     }
     if response.drag_stopped() {
@@ -334,7 +336,8 @@ mod tests {
         fn drag(&mut self, from: Pos2, to: Pos2) {
             self.frame(vec![egui::Event::PointerMoved(from)]);
             self.button(from, true);
-            for step in 1..=4 {
+            // The last quarter comes in the frame of the release.
+            for step in 1..=3 {
                 self.frame(vec![egui::Event::PointerMoved(from + (to - from) * (step as f32 / 4.0))]);
             }
             self.button(to, false);
