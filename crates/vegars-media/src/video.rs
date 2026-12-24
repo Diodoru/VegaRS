@@ -256,6 +256,9 @@ pub struct VideoReader {
     next: Option<VideoFrame>,
     /// Where the last seek went.
     sought: i64,
+    /// Where the next frame is if it does not tell: after the last one decoded.
+    /// `None` after a seek.
+    follows: Option<i64>,
     /// The decoder was changed, and what it was reading is read again.
     reopened: bool,
     /// To open a decoder again, in software, if the hardware one fails.
@@ -405,6 +408,7 @@ impl VideoReader {
             last: None,
             next: None,
             sought: 0,
+            follows: Some(0),
             reopened: false,
             parameters,
             threads,
@@ -582,7 +586,7 @@ impl VideoReader {
         self.input = probe::open(&self.path)?;
         self.decoder.flush();
         self.draining = false;
-        (self.last, self.next, self.sought) = (None, None, 0);
+        (self.last, self.next, self.sought, self.follows) = (None, None, 0, Some(0));
         Ok(())
     }
 
@@ -596,7 +600,7 @@ impl VideoReader {
         if moved {
             self.decoder.flush();
             self.draining = false;
-            (self.last, self.next, self.sought) = (None, None, target);
+            (self.last, self.next, self.sought, self.follows) = (None, None, target, None);
         }
         moved
     }
@@ -621,7 +625,11 @@ impl VideoReader {
                     }
                     return Ok(None);
                 }
-                return Ok(self.convert());
+                match self.place() {
+                    Some(index) => return Ok(self.convert(index)),
+                    // The seek led too far to know: it will go back further.
+                    None => continue,
+                }
             }
             if self.draining {
                 return Ok(None);
@@ -641,16 +649,30 @@ impl VideoReader {
         }
     }
 
+    /// Index of the frame just decoded. A few do not tell their time, in MPEG
+    /// files: they come after the one before, if there is one.
+    fn place(&mut self) -> Option<i64> {
+        if self.still {
+            return Some(0);
+        }
+        let index = match self.raw.timestamp().or(self.raw.pts()) {
+            Some(timestamp) => {
+                let seconds = (timestamp - self.start) as f64 * self.time_base;
+                (seconds * self.frame_rate()).round() as i64
+            }
+            None => self.follows?,
+        };
+        self.follows = Some(index + self.step);
+        Some(index)
+    }
+
     /// Turn the raw decoded frame into a [`VideoFrame`].
-    fn convert(&mut self) -> Option<VideoFrame> {
+    fn convert(&mut self, index: i64) -> Option<VideoFrame> {
         let raw = if self.use_downloaded { &self.downloaded } else { &self.raw };
         if self.still {
             let matrix = raw.side_data(frame::side_data::Type::DisplayMatrix);
             self.turns = matrix.map_or(self.turns, |matrix| turns_of(matrix.data()));
         }
-        let timestamp = raw.timestamp().or(raw.pts()).unwrap_or(self.start);
-        let seconds = (timestamp - self.start) as f64 * self.time_base;
-        let index = if self.still { 0 } else { (seconds * self.frame_rate()).round() as i64 };
         let (width, height) = (raw.width(), raw.height());
         if width == 0 || height == 0 {
             return None;
@@ -1025,6 +1047,24 @@ mod tests {
                 assert!(frame.is_some_and(|frame| frame.covers(index)), "frame {index}");
             }
         }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_frame_that_does_not_tell_its_time_is_not_the_first_one() {
+        // A seek near the end of this file leads to such a frame.
+        let source = "testsrc2=size=320x240:rate=30000/1001:duration=10.01";
+        let coding = ["-c:v", "mpeg2video", "-g", "15", "-bf", "2", "-b:v", "2M", "-f", "vob"];
+        let Some(path) = testutil::make_coded_video("untimed.mpg", source, &coding) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = VideoReader::open(&path).unwrap();
+        let step = reader.step();
+        for number in [297, 100, 20] {
+            assert_eq!(reader.frame_at(number * step).unwrap().unwrap().index, number * step);
+        }
+        drop(reader);
         std::fs::remove_file(&path).unwrap();
     }
 
