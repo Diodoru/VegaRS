@@ -93,7 +93,8 @@ impl ExportRequest {
         // In whole numbers: one more would show what comes after the range.
         let length = (self.range.1 - self.range.0).max(Time::ZERO);
         let whole = length.to_frames(self.settings.frame_rate);
-        let covers_all = Time::from_frames(whole, self.settings.frame_rate) >= length;
+        // Some rates have frames that are not a whole number of ticks.
+        let covers_all = Time::from_frames(whole, self.settings.frame_rate) + Time::from_ticks(1) >= length;
         (whole + i64::from(!covers_all)).max(0) as u64
     }
 }
