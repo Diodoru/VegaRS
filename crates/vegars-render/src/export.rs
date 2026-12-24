@@ -278,6 +278,8 @@ fn render_to_file(
     stretched.prepare(&request.project, &sources, true);
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
+    // On a whole sample, for the sources to be played as they are.
+    let sound_start = (start.as_secs_f64() * f64::from(EXPORT_AUDIO_RATE)).round() / f64::from(EXPORT_AUDIO_RATE);
     let audio_rate = f64::from(EXPORT_AUDIO_RATE);
     let mut project = request.project.clone();
     let mut gain = 1.0;
@@ -322,7 +324,7 @@ fn render_to_file(
             let audio_due = (((index + 1) as f64 / settings.frame_rate.as_f64()) * audio_rate).round() as u64;
             let samples = audio_due.saturating_sub(audio_written) as usize;
             step.sound.resize(samples * 2, 0.0);
-            let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
+            let block_start = sound_start + audio_written as f64 / audio_rate;
             let seconds = 1.0 / audio_rate;
             mixer.mix(&project, &sources, Some(&stretched), block_start, seconds, &mut step.sound);
             audio_written = audio_due;

@@ -424,8 +424,9 @@ fn mix_events(
     let frames = out.len() / 2;
     let end = start + step * frames as f64;
     let (low, high) = (Time::from_secs_f64(start.min(end)), Time::from_secs_f64(start.max(end)));
-    // Index of the first frame at or past `time`, in playing order.
-    let frame_at = |time: Time| (((time.as_secs_f64() - start) / step - 1e-6).ceil().max(0.0) as usize).min(frames);
+    // Index of the first frame at or past `time`, in playing order. Hours into a
+    // timeline, a position is only known to a small part of a frame.
+    let frame_at = |time: Time| (((time.as_secs_f64() - start) / step - 1e-3).ceil().max(0.0) as usize).min(frames);
     let breaks = level_breaks(track, low, high);
     let mut heard = false;
     let playing = |event: &&Event| !event.muted && event.start < high && low < event.end();
@@ -452,6 +453,16 @@ fn mix_events(
             }
             let time_of = |index: usize| start + step * index as f64;
             let source_at = |time: f64| {
+                if event.rate == 1.0 {
+                    // Whole samples apart: reading between two of them would
+                    // dull the sound, for ten millionths of a second.
+                    let whole = |seconds: f64| (seconds * f64::from(PCM_RATE)).round() / f64::from(PCM_RATE);
+                    return if event.reversed {
+                        whole(source_offset + event_end) - time
+                    } else {
+                        whole(source_offset - event_start) + time
+                    };
+                }
                 let elapsed = if event.reversed { event_end - time } else { time - event_start };
                 source_offset + elapsed * event.rate
             };
@@ -1075,5 +1086,38 @@ mod tests {
         let limited = fixture.left(1.0, 48_000);
         assert!(limited.iter().all(|sample| (0.4..0.502).contains(sample)));
         assert!(near(limited[47_999], 0.5));
+    }
+
+    #[test]
+    fn no_sample_is_missed_far_along_the_timeline() {
+        for (from, rate) in [(600.0, 48_000.0), (3600.0, 48_000.0), (1800.0, 44_100.0), (10_000.0, 48_000.0)] {
+            let mut fixture = Fixture::new();
+            fixture.add(constant(16_384, 16_384, 30.0), from, 30.0);
+            let mut mixer = Mixer::new(rate as u32);
+            // Even when the position is added up, as it used to be.
+            let (step, mut position) = (1.0 / rate, from + 0.5);
+            for block in 0..2000 {
+                let mut out = vec![0.0; 512];
+                mixer.mix(&fixture.project, &fixture.sources, None, position, step, &mut out);
+                assert!(out.iter().all(|sample| near(*sample, 0.5)), "block {block} from {from} at {rate}");
+                position += step * 256.0;
+            }
+        }
+    }
+
+    #[test]
+    fn a_sound_keeps_its_treble_wherever_it_is() {
+        // Every other sample: the highest pitch there is. At 29.97 frames per
+        // second, a clip rarely starts on a whole sample.
+        let samples: Vec<i16> = (0..96_000).flat_map(|n| [if n % 2 == 0 { 16_000 } else { -16_000 }; 2]).collect();
+        let source = PcmStore::from_samples(&samples).snapshot();
+        let mut fixture = Fixture::new();
+        let start = Time::from_frames(7, vegars_core::FrameRate::NTSC_29_97).as_secs_f64();
+        let event = fixture.add(source, start, 1.5);
+        for reversed in [false, true] {
+            fixture.project.event_mut(event).unwrap().reversed = reversed;
+            let heard = fixture.left(1.0, 512);
+            assert!(heard.iter().all(|sample| (sample.abs() - 0.488).abs() < 0.01), "{:?}", &heard[..4]);
+        }
     }
 }
