@@ -795,6 +795,18 @@ impl Editor {
         }
     }
 
+    /// The sounds a command about sound acts on: those selected or, when only
+    /// pictures are, those that go with them.
+    pub fn target_sounds(&self) -> Vec<EventId> {
+        let selected = self.selected_of_kind(TrackKind::Audio);
+        if !selected.is_empty() {
+            return selected;
+        }
+        let on_audio =
+            |id: &EventId| self.project.find_event(*id).is_some_and(|(track, _)| track.kind == TrackKind::Audio);
+        self.project.expand_groups(&self.selection).into_iter().filter(on_audio).collect()
+    }
+
     // --- Selection --------------------------------------------------------
 
     pub fn selection(&self) -> &[EventId] {
@@ -1067,6 +1079,9 @@ fn label_fr(label: &str) -> &str {
         "Velocity" => "Vélocité",
         "Delete Velocity Point" => "Supprimer le point de vélocité",
         "Preserve Pitch" => "Conserver la hauteur",
+        "Mute Event" => "Couper le son du clip",
+        "Unmute Event" => "Rétablir le son du clip",
+        "Event Channels" => "Canal du clip",
         "Slip" => "Glisser le contenu",
         "Event Level" => "Niveau de l'événement",
         "Envelope Point" => "Point d'enveloppe",
@@ -1874,5 +1889,28 @@ mod tests {
         assert_eq!(editor.project.tracks[0].height, 150.0);
         editor.redo();
         assert_eq!(editor.project.tracks[0].height, 150.0);
+    }
+
+    #[test]
+    fn sound_commands_reach_the_sounds_of_the_selected_pictures() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let grouped = |editor: &Editor, kind| {
+            let track = editor.project.tracks.iter().find(|track| track.kind == kind).unwrap();
+            track.events.iter().find(|event| event.group.is_some()).unwrap().clone()
+        };
+        let (picture, sound) = (grouped(&editor, TrackKind::Video), grouped(&editor, TrackKind::Audio));
+        assert_eq!(picture.group, sound.group);
+        editor.select_only(picture.id);
+        assert_eq!(editor.target_sounds(), [sound.id]);
+        editor.select_only(sound.id);
+        assert_eq!(editor.target_sounds(), [sound.id]);
+        editor.apply(Edit::SetMuted { ids: editor.target_sounds(), muted: true });
+        assert_eq!(editor.undo_label().as_deref(), Some("Couper le son du clip"));
+        assert!(editor.project.event(sound.id).unwrap().muted && !editor.project.event(picture.id).unwrap().muted);
+        // Ignoring groups, a picture is on its own.
+        editor.project.ignore_groups = true;
+        editor.select_only(picture.id);
+        assert!(editor.target_sounds().is_empty());
     }
 }

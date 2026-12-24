@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
-use crate::event::{Event, MAX_RATE, MIN_RATE};
+use crate::event::{Channels, Event, MAX_RATE, MIN_RATE};
 use crate::fade::FadeCurve;
 use crate::ids::{EventId, TrackId};
 use crate::ops::ripple::{self, Gap};
@@ -320,6 +320,16 @@ pub(crate) fn play_as_one(project: &mut Project, clips: &[Vec<(TrackId, Event)>]
 /// Choose whether the given events keep their pitch when time-stretched.
 pub fn set_preserve_pitch(project: &mut Project, ids: &[EventId], preserve: bool) -> EditResult<()> {
     for_each_event(project, ids, |event| event.preserve_pitch = preserve)
+}
+
+/// Silence the given audio events, or have them heard again.
+pub fn set_muted(project: &mut Project, ids: &[EventId], muted: bool) -> EditResult<()> {
+    for_each_event(project, ids, |event| event.muted = muted)
+}
+
+/// Choose which channels of their sound the given audio events play.
+pub fn set_channels(project: &mut Project, ids: &[EventId], channels: Channels) -> EditResult<()> {
+    for_each_event(project, ids, |event| event.channels = channels)
 }
 
 /// Slip: move the content of the events (and of their group members) by
