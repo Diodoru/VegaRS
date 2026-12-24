@@ -8,11 +8,14 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // Also tells that the libraries shipped with the application are there:
     // without them it does not get this far.
-    if std::env::args().nth(1).as_deref() == Some("--version") {
+    let mut arguments = std::env::args_os().skip(1).peekable();
+    if arguments.peek().is_some_and(|argument| argument == "--version") {
         println!("VegaRS {}", env!("CARGO_PKG_VERSION"));
         return ExitCode::SUCCESS;
     }
-    match std::panic::catch_unwind(vegars_ui::run) {
+    // The files to open, wherever they are named from.
+    let files = arguments.map(|file| std::path::absolute(&file).unwrap_or(file.into())).collect();
+    match std::panic::catch_unwind(|| vegars_ui::run(files)) {
         Ok(Ok(())) => ExitCode::SUCCESS,
         Ok(Err(error)) => {
             vegars_ui::show_failure(Some(&error));

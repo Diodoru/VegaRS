@@ -4,11 +4,20 @@
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 
+use vegars_core::persist::PROJECT_EXTENSION;
 use vegars_core::Time;
 
-use crate::editor::Editor;
+use crate::editor::{Editor, Leave};
 use crate::import::Placement;
 use crate::panels::explorer::media_extensions;
+use crate::recovery;
+use crate::subtitles::is_subtitles;
+
+/// Whether `file` is a project, or the automatic backup of one.
+pub fn is_project(file: &Path) -> bool {
+    file.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION))
+        || recovery::protected_project(file, None).is_some()
+}
 
 /// Files being placed one after the other. How long one lasts is only known
 /// once it was read: the next one waits for it.
@@ -19,6 +28,24 @@ pub struct Sequence {
 }
 
 impl Editor {
+    /// Take files given by the system, dropped on the window or named when
+    /// VegaRS was started: a project is opened, once the current one can be left;
+    /// media and subtitles are placed from the cursor on.
+    pub fn open_files(&mut self, files: Vec<PathBuf>) {
+        if let Some(project) = files.iter().rfind(|file| is_project(file)) {
+            // The rest would go with the project that is left.
+            self.leave_request = Some(Leave::Open(project.clone()));
+            return;
+        }
+        let (subtitles, media): (Vec<_>, Vec<_>) = files.into_iter().partition(|file| is_subtitles(file));
+        for file in &subtitles {
+            self.import_subtitles(file);
+        }
+        if !media.is_empty() {
+            self.import_in_sequence(media, self.cursor);
+        }
+    }
+
     /// Ask for files to add to the project media.
     pub fn ask_media_to_import(&mut self) {
         let extensions = media_extensions();
@@ -92,6 +119,22 @@ mod tests {
         let path = folder.join(name);
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn a_project_among_the_files_is_opened() {
+        let mut editor = Editor::default();
+        let open = |editor: &mut Editor, files: &[&str]| {
+            editor.open_files(files.iter().map(PathBuf::from).collect());
+            editor.leave_request.take()
+        };
+        for file in ["D:/films/voyage.vrs", "D:/films/Voyage.VRS", "D:/films/voyage.vrs.bak"] {
+            assert_eq!(open(&mut editor, &["Z:/a.mp4", file]), Some(Leave::Open(file.into())));
+            assert!(editor.sequence.is_none(), "nothing goes to the project that is left");
+        }
+        assert_eq!(open(&mut editor, &[]), None);
+        assert_eq!(open(&mut editor, &["Z:/vegars/a.mp4", "Z:/vegars/notes.bak"]), None);
+        assert!(editor.sequence.is_some());
     }
 
     #[test]
