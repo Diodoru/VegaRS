@@ -803,9 +803,14 @@ impl Editor {
     }
 
     /// The selected events that live on tracks of `kind`, in selection order.
+    /// Asked at each frame: they are not looked for one by one, there can be
+    /// thousands of them.
     pub fn selected_of_kind(&self, kind: TrackKind) -> Vec<EventId> {
-        let on_kind = |id: &EventId| self.project.find_event(*id).is_some_and(|(track, _)| track.kind == kind);
-        self.selection.iter().copied().filter(on_kind).collect()
+        let selected: HashSet<EventId> = self.selection.iter().copied().collect();
+        let tracks = self.project.tracks.iter().filter(|track| track.kind == kind);
+        let ids = tracks.flat_map(|track| track.events.iter().map(|event| event.id));
+        let on_kind: HashSet<EventId> = ids.filter(|id| selected.contains(id)).collect();
+        self.selection.iter().copied().filter(|id| on_kind.contains(id)).collect()
     }
 
     /// Tick or untick "keep the pitch" for the selected audio events: on for
@@ -879,8 +884,8 @@ impl Editor {
     }
 
     fn prune_selection(&mut self) {
-        let project = &self.project;
-        self.selection.retain(|id| project.event(*id).is_some());
+        let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
+        self.selection.retain(|id| known.contains(id));
     }
 
     // --- Transport --------------------------------------------------------
@@ -1761,6 +1766,23 @@ mod tests {
 
         assert!(editor.selection().is_empty());
         assert_eq!(editor.project.all_events().count(), 0);
+    }
+
+    #[test]
+    fn thousands_of_selected_events_are_sorted_out_at_once() {
+        let takes: Vec<(f64, f64)> = (0..8000).map(|index| (f64::from(index), 1.0)).collect();
+        let (mut editor, ids) = editor_with_takes(&takes);
+        editor.select_all();
+        let track = editor.project.tracks[0].id;
+        // What a frame does while a slider is dragged.
+        let quickest = (0..5).map(|step| {
+            let start = Instant::now();
+            assert_eq!(editor.selected_of_kind(TrackKind::Video), ids);
+            editor.apply_live(Edit::SetTrackLevel { track, level: step as f32 / 10.0 }, 1);
+            start.elapsed()
+        });
+        // Looked for one by one, they take many times longer.
+        assert!(quickest.min().unwrap() < Duration::from_millis(25));
     }
 
     #[test]
