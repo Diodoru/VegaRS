@@ -10,6 +10,7 @@ pub mod attributes_dialog;
 pub mod audio;
 pub mod audio_output;
 pub mod autosave;
+pub mod chapters;
 pub mod cleanup;
 pub mod clipboard;
 pub mod collect;
