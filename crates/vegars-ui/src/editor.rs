@@ -1811,7 +1811,7 @@ mod tests {
 
     #[test]
     fn thousands_of_selected_events_are_sorted_out_at_once() {
-        let takes: Vec<(f64, f64)> = (0..8000).map(|index| (f64::from(index), 1.0)).collect();
+        let takes: Vec<(f64, f64)> = (0..30_000).map(|index| (f64::from(index), 1.0)).collect();
         let (mut editor, ids) = editor_with_takes(&takes);
         editor.select_all();
         let track = editor.project.tracks[0].id;
@@ -1822,8 +1822,9 @@ mod tests {
             editor.apply_live(Edit::SetTrackLevel { track, level: step as f32 / 10.0 }, 1);
             start.elapsed()
         });
-        // Looked for one by one, they take many times longer.
-        assert!(quickest.min().unwrap() < Duration::from_millis(25));
+        // Looked for one by one, they take seconds. The limit is far from both: the
+        // computer can be slow or busy.
+        assert!(quickest.min().unwrap() < Duration::from_millis(400));
     }
 
     #[test]
