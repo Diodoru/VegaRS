@@ -28,8 +28,8 @@ pub const DEFAULT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 const PROXY_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Ends every complete file. Change it with the format, or when decoding gives
-/// another sound: 02 fills the gaps with silence.
-const MAGIC: &[u8; 8] = b"VRSAUD02";
+/// another sound: 02 fills the gaps with silence, 03 the one before a late start.
+const MAGIC: &[u8; 8] = b"VRSAUD03";
 const EXTENSION: &str = "audio";
 const PROXY_EXTENSION: &str = "proxy";
 const UNFINISHED: &str = "part";
