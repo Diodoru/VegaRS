@@ -732,12 +732,12 @@ mod tests {
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
             while dialog.queue.is_busy() || editor.library.is_busy() || !opened {
                 assert!(std::time::Instant::now() < deadline, "{}", editor.status);
+                dialog.run(&ctx, &mut editor, Some(gpu.clone()));
                 if !opened && (!once_rendered || editor.precompositions.are_waiting()) {
                     // As the application does.
                     opened = editor.open_project(&film, std::time::Instant::now());
                     dialog.project_replaced(&editor);
                 }
-                dialog.run(&ctx, &mut editor, Some(gpu.clone()));
                 editor.poll_media();
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
