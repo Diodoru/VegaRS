@@ -256,24 +256,45 @@ mod tests {
         assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (19.0, 28.0, 1.0)]);
     }
 
+    /// Clips of one recording, each a picture and its sound, grouped.
+    fn recorded(clips: [[(f64, f64); 2]; 2]) -> (Project, [TrackId; 2]) {
+        let (mut project, video) = project_with_track();
+        let voice = project.add_track(TrackKind::Audio, "Voix");
+        let media = project.add_media("prise.mkv", secs(60.0), None, None);
+        for [picture, sound] in clips {
+            let ids = [(video, picture), (voice, sound)].map(|(track, (start, end))| {
+                let id = add(&mut project, track, start, end - start);
+                let event = project.event_mut(id).unwrap();
+                (event.media, event.source_offset) = (Some(media), secs(start));
+                id
+            });
+            group_events(&mut project, &ids).unwrap();
+        }
+        (project, [video, voice])
+    }
+
+    #[test]
+    fn a_silence_that_ends_in_a_dissolve_leaves_the_sound_in_time() {
+        // The sound of the second clip starts before its picture, or after it.
+        for start in [8.2, 9.2] {
+            for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+                let (mut project, tracks) = recorded([[(0.0, 10.0); 2], [(9.0, 20.0), (start, 20.0)]]);
+                cut_ranges(&mut project, tracks[1], &[(secs(8.5), secs(9.5))], scope).unwrap();
+                for track in tracks {
+                    assert_eq!(parts(&project, track), [(0.0, 8.5, 0.0), (8.5, 19.0, 9.5)], "{start}, {scope:?}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_silence_next_to_a_cut_leaves_the_pictures_joined_as_they_were() {
         // The sound of the first clip goes on under the next one, or that of the
         // next one starts early; the pictures are cut straight, or dissolve.
         for (cut, silence) in [(12.0, 10.5), (8.0, 8.5)] {
             for dissolve in [0.0, 0.4] {
-                let (mut project, video) = project_with_track();
-                let voice = project.add_track(TrackKind::Audio, "Voix");
-                let media = project.add_media("prise.mkv", secs(60.0), None, None);
-                for [picture, sound] in [[(0.0, 10.0), (0.0, cut)], [(10.0 - dissolve, 20.0), (cut, 20.0)]] {
-                    let ids = [(video, picture), (voice, sound)].map(|(track, (start, end))| {
-                        let id = add(&mut project, track, start, end - start);
-                        let event = project.event_mut(id).unwrap();
-                        (event.media, event.source_offset) = (Some(media), secs(start));
-                        id
-                    });
-                    group_events(&mut project, &ids).unwrap();
-                }
+                let clips = [[(0.0, 10.0), (0.0, cut)], [(10.0 - dissolve, 20.0), (cut, 20.0)]];
+                let (mut project, [video, voice]) = recorded(clips);
                 // Another silence before it cuts the first picture in two.
                 let ranges = [(4.0, 5.0), (silence, silence + 1.0)].map(|(from, to)| (secs(from), secs(to)));
                 cut_ranges(&mut project, voice, &ranges, RippleScope::AffectedTracks).unwrap();
