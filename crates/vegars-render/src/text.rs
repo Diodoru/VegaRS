@@ -84,7 +84,9 @@ fn distance_pass(values: &mut [f32], hull: &mut Vec<usize>, bounds: &mut Vec<f32
     for q in 1..n {
         loop {
             let p = hull[hull.len() - 1];
-            let meet = ((source[q] + (q * q) as f32) - (source[p] + (p * p) as f32)) / (2.0 * (q - p) as f32);
+            // Without the squares of `q` and `p`: in a long picture, they would
+            // leave no room for the fractions.
+            let meet = (source[q] - source[p]) / (2.0 * (q - p) as f32) + (q + p) as f32 / 2.0;
             if meet <= bounds[hull.len() - 1] && hull.len() > 1 {
                 hull.pop();
                 bounds.pop();
@@ -515,6 +517,21 @@ mod tests {
         // Each pixel more goes around the letters: it adds about as much as the one before.
         let (first, second) = (surface(1.0) - surface(0.0), surface(2.0) - surface(1.0));
         assert!(first < second * 1.5, "{first} then {second}");
+    }
+
+    #[test]
+    fn outlines_are_as_exact_far_down_a_long_title_as_at_the_top() {
+        // The same soft disc at both ends of a long picture.
+        let (width, height, down) = (24, 8192, 8000);
+        let mut coverage = vec![0.0; width * height];
+        for (x, y) in (0..width).flat_map(|x| (0..24).map(move |y| (x, y))) {
+            let covered = (5.3 - (x as f32 - 11.6).hypot(y as f32 - 11.8)).clamp(0.0, 1.0);
+            coverage[y * width + x] = covered;
+            coverage[(y + down) * width + x] = covered;
+        }
+        let far = distances(&coverage, width, Region { left: 0, top: 0, right: width, bottom: height });
+        let apart = (0..24 * width).map(|at| (far[at] - far[at + down * width]).abs()).fold(0.0, f32::max);
+        assert!(apart < 0.01, "{apart} pixels");
     }
 
     #[test]
