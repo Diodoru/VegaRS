@@ -115,8 +115,7 @@ mod tests {
         AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: title.map(str::to_owned) }
     }
 
-    const VIDEO: Option<VideoStreamInfo> =
-        Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+    const VIDEO: Option<VideoStreamInfo> = Some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25));
 
     fn file(id: MediaId, path: &str, video: Option<VideoStreamInfo>, audio: Vec<AudioStreamInfo>) -> MediaSource {
         MediaSource { id, path: path.into(), name: path.into(), duration: Time::from_secs(60), video, audio }
@@ -193,7 +192,7 @@ mod tests {
     fn a_media_is_turned_and_stays_so_when_it_moves() {
         use crate::media::{turned_uv, VideoStreamInfo};
         let mut project = Project::new("test");
-        let video = VideoStreamInfo { width: 1920, height: 1080, frame_rate: FrameRate::FPS_25, turns: 0 };
+        let video = VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25);
         let id = project.add_media("a.mp4", crate::Time::from_secs(5), Some(video), []);
         let shown = |project: &Project| project.media(id).unwrap().video.map(|v| (v.width, v.height, v.turns)).unwrap();
         // An old project, whose file asks for a turn it never had.

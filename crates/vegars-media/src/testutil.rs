@@ -199,6 +199,13 @@ pub fn make_held_video(name: &str, uneven: bool) -> Option<PathBuf> {
     run_ffmpeg(name, &[arguments.as_slice(), &["-pix_fmt", "yuv420p", "-c:v", "libx264"]].concat())
 }
 
+/// Two frames of a video whose pixels have the given shape.
+pub fn make_shaped_video(size: &str, shape: &str) -> Option<PathBuf> {
+    let source = format!("testsrc=size={size}:rate=25:duration=0.08,setsar={shape}");
+    let name = format!("shaped-{size}.mp4");
+    run_ffmpeg(&name, &["-f", "lavfi", "-i", &source, "-pix_fmt", "yuv420p", "-c:v", "libx264"])
+}
+
 /// Eight seconds of video with a single key frame, as recorders can write it.
 pub fn make_long_group_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=8";

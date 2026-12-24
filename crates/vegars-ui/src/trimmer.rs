@@ -247,7 +247,7 @@ mod tests {
     }
 
     fn info() -> MediaInfo {
-        let video = Some(VideoStreamInfo { turns: 0, width: 1280, height: 720, frame_rate: FrameRate::FPS_60 });
+        let video = Some(VideoStreamInfo::new(1280, 720, FrameRate::FPS_60));
         let stream = |index| vegars_core::AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: None };
         MediaInfo { duration: secs(60), video, audio: vec![stream(1), stream(2)], main_audio: Some(1) }
     }

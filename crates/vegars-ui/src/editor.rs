@@ -1200,7 +1200,7 @@ mod tests {
     }
 
     fn video_info(width: u32, height: u32, frame_rate: FrameRate) -> MediaInfo {
-        let video = Some(VideoStreamInfo { turns: 0, width, height, frame_rate });
+        let video = Some(VideoStreamInfo::new(width, height, frame_rate));
         MediaInfo { duration: secs(10.0), video, audio: Vec::new(), main_audio: None }
     }
 

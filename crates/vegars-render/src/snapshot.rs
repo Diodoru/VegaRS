@@ -79,8 +79,7 @@ mod tests {
         }
 
         // A file that cannot be read is told, not shown as black.
-        let video =
-            vegars_core::VideoStreamInfo { width: 64, height: 36, frame_rate: project.settings.frame_rate, turns: 0 };
+        let video = vegars_core::VideoStreamInfo::new(64, 36, project.settings.frame_rate);
         let media = project.add_media("Z:/vegars/gone.mp4", Time::from_secs(9), Some(video), []);
         let spec = EventSpec {
             name: "clip".into(),

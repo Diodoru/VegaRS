@@ -1,6 +1,7 @@
 //! Media inspection: duration and stream properties of a file.
 
 use std::path::Path;
+use std::ptr;
 use std::sync::Once;
 
 use ffmpeg_next as ffmpeg;
@@ -68,6 +69,22 @@ fn usual_rate(average: Rational, finest: Rational) -> Option<Rational> {
     Some(if plausible { finest } else { average })
 }
 
+/// How wide then how high the pixels of a stream are shown.
+fn pixel_shape(path: &Path, stream: &ffmpeg::format::stream::Stream) -> [u32; 2] {
+    // SAFETY: the stream is valid, and the function takes null for the rest.
+    let ratio = unsafe {
+        ffmpeg::ffi::av_guess_sample_aspect_ratio(ptr::null_mut(), stream.as_ptr().cast_mut(), ptr::null_mut())
+    };
+    let aspect = f64::from(ratio.num) / f64::from(ratio.den);
+    // Resizing often leaves a trace of its rounding, such as 1216 by 1215.
+    let square = (aspect - 1.0).abs() < 0.01;
+    // Photos give their resolution there, which programs that show them ignore.
+    if square || !(0.25..=4.0).contains(&aspect) || is_image_path(path) {
+        return [1, 1];
+    }
+    [ratio.num.unsigned_abs(), ratio.den.unsigned_abs()]
+}
+
 /// Quarter turns clockwise the pictures of `path` ask for.
 fn turns(path: &Path) -> u8 {
     let Ok(mut reader) = VideoReader::open(path) else { return 0 };
@@ -94,12 +111,8 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
             let video = decoder.decoder().video().ok()?;
             let rate = usual_rate(stream.avg_frame_rate(), stream.rate())?;
-            Some(VideoStreamInfo {
-                width: video.width(),
-                height: video.height(),
-                frame_rate: FrameRate::new(rate.numerator() as u32, rate.denominator() as u32),
-                turns: 0,
-            })
+            let rate = FrameRate::new(rate.numerator() as u32, rate.denominator() as u32);
+            Some(VideoStreamInfo::new(video.width(), video.height(), rate).with_pixel_shape(pixel_shape(path, &stream)))
         });
     let video = video.map(|video| video.turned(turns(path)));
 
@@ -175,6 +188,24 @@ mod tests {
         assert_eq!(info.audio, vec![AudioStreamInfo { sample_rate: 44_100, channels: 2, index: 0, title: None }]);
         assert_eq!((info.video, info.main_audio), (None, Some(0)));
         assert_eq!(info.duration, Time::from_millis(1500));
+    }
+
+    #[test]
+    fn the_size_of_a_video_is_the_one_it_is_shown_at() {
+        for (shape, size, expected) in [
+            ("4/3", "1440x1080", (1920, 1080, [4, 3])),
+            ("16/15", "720x576", (768, 576, [16, 15])),
+            ("1/1", "64x36", (64, 36, [1, 1])),
+            ("1216/1215", "1920x1080", (1920, 1080, [1, 1])),
+        ] {
+            let Some(path) = testutil::make_shaped_video(size, shape) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let video = probe(&path).unwrap().video.unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!((video.width, video.height, video.pixel_shape), expected);
+        }
     }
 
     #[test]
