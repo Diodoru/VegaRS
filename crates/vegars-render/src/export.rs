@@ -656,4 +656,26 @@ mod tests {
         assert!(job.path.exists());
         std::fs::remove_file(&job.path).ok();
     }
+
+    #[test]
+    fn an_encoder_that_fails_is_told_and_stops_the_rest() {
+        let request = request("refused.mp4");
+        let encoder = Mp4Encoder::create(&request.path, &request.settings).unwrap();
+        let (steps, received) = sync_channel(STEPS_AHEAD);
+        let (used, _free) = channel();
+        let progress = Progress::default();
+        let size = (request.settings.width, request.settings.height);
+        thread::scope(|scope| {
+            // It takes the queue along when it ends.
+            let encoding = scope.spawn(|| {
+                let received = received;
+                encode(encoder, size, &received, &used, &progress)
+            });
+            // A picture with nothing in it, until nobody listens.
+            while steps.send(Step::default()).is_ok() {}
+            assert!(matches!(encoding.join().unwrap(), Err(MediaError::Encoder(_))));
+        });
+        assert_eq!(progress.frames().0, 0);
+        std::fs::remove_file(&request.path).unwrap();
+    }
 }
