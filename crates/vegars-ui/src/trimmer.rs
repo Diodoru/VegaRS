@@ -180,7 +180,7 @@ impl Trimmer {
             main.status = "Ouvrez d'abord un média dans le Trimmer".to_owned();
             return;
         };
-        let at = main.quantize(main.playhead(now));
+        let at = main.edit_point(now);
         if main.insert_part(&part, Placement { at, track_index: None }) && !main.is_playing() {
             main.cursor = at + (part.end - part.start);
         }
