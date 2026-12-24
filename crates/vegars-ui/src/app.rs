@@ -13,7 +13,7 @@ use vegars_media::{media_cache, MediaCache, MediaLibrary, OutputDevice, ProxyLib
 
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio_output::OutputClock;
-use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
+use crate::autosave::{backup_of, Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::cleanup::CleanupDialog;
 use crate::collect::Collector;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
@@ -29,6 +29,7 @@ use crate::proxies::size_name;
 use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
 use crate::relink;
 use crate::render_dialog::RenderDialog;
+use crate::render_queue::same_file;
 use crate::shortcut_keys::Keymap;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::shortcuts_dialog::ShortcutsDialog;
@@ -268,7 +269,15 @@ impl VegarsApp {
             });
         match choice {
             Some(CloseChoice::Save) => {
-                self.file_action(FileAction::Save);
+                let is_backup =
+                    |project: &PathBuf| matches!(&leaving, Leave::Open(file) if same_file(file, &backup_of(project)));
+                match self.editor.project_path.clone().filter(is_backup) {
+                    // The usual command would delete the backup that is about to be opened.
+                    Some(project) => {
+                        self.editor.save_project(project);
+                    }
+                    None => self.file_action(FileAction::Save),
+                }
                 // Still dirty if the save dialog was cancelled or the save failed: stay open.
                 if !self.editor.is_dirty() {
                     self.leaving = None;
@@ -1046,6 +1055,34 @@ mod tests {
         app.leaving = Some(Leave::Quit);
         app.editor.add_marker(Instant::now());
         assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn a_backup_can_be_opened_after_saving_its_project() {
+        let bench = Bench::new("backup");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        let film = bench.dir.join("film.vrs");
+        assert!(app.editor.save_project(film.clone()));
+        // Work left by a crash, then ignored.
+        let mut lost = vegars_core::Project::new("film");
+        lost.add_track(TrackKind::Video, "une heure de travail");
+        persist::save(&lost, backup_of(&film)).unwrap();
+        app.editor.add_marker(Instant::now());
+        app.editor.leave_request = Some(Leave::Open(backup_of(&film)));
+
+        let pos = find(&mut app, &ctx, "Enregistrer").unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [Event::PointerMoved(pos), button(true), button(false)] {
+            frame(&mut app, &ctx, vec![event], "");
+        }
+        assert_eq!(app.editor.project.tracks[0].name, "une heure de travail", "{}", app.editor.status);
+        assert_eq!(app.editor.project_path.as_ref(), Some(&film));
+        assert_eq!(persist::load(&film).unwrap().markers.len(), 1);
     }
 
     #[test]
