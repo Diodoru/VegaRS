@@ -402,13 +402,15 @@ impl Editor {
         }
     }
 
-    /// The selection, if it holds something that `at` cuts. Otherwise the user
-    /// has moved on: what is under the cursor counts.
+    /// The selection, if the cursor is on something it holds, edges included.
+    /// Otherwise the user has moved on: what is under the cursor counts.
     fn selection_at(&self, at: Time) -> Vec<EventId> {
-        if self.cut_by(at, &self.selection).is_empty() {
-            return self.project.events_at(at);
+        let touched =
+            |id: &EventId| self.project.event(*id).is_some_and(|event| event.start <= at && at <= event.end());
+        if self.project.expand_groups(&self.selection).iter().any(touched) {
+            return self.selection.clone();
         }
-        self.selection.clone()
+        self.project.events_at(at)
     }
 
     /// `S`: split the selection, or every event under the cursor. The selection
@@ -1650,6 +1652,42 @@ mod tests {
         editor.cursor = secs(5.015);
         editor.split(now);
         assert_eq!(spans(&editor), [(0.0, 5.0), (5.0, 10.0)]);
+    }
+
+    #[test]
+    fn at_the_edge_of_the_selected_clip_the_others_are_left_alone() {
+        let now = Instant::now();
+        let commands: [fn(&mut Editor, Instant); 3] = [
+            |editor, now| editor.split(now),
+            |editor, now| editor.trim_to_cursor(now, true),
+            |editor, now| editor.trim_to_cursor(now, false),
+        ];
+        // On a frame, and between two frames, closer to the one before or after.
+        for cut in [12.32, 12.335, 12.345] {
+            let (mut editor, ids) = editor_with_takes(&[(0.0, cut), (cut, 10.0)]);
+            let music = editor.project.tracks.last().unwrap().id;
+            let spec = EventSpec {
+                name: "musique".into(),
+                media: None,
+                start: Time::ZERO,
+                length: secs(60.0),
+                source_offset: Time::ZERO,
+            };
+            editor.project.add_event(music, spec).unwrap();
+            editor.go_to_cut(now, true);
+            let before = editor.project.clone();
+            for selected in ids {
+                editor.select_only(selected);
+                for command in commands {
+                    command(&mut editor, now);
+                    assert!(editor.project == before, "{cut}: {}", editor.status);
+                }
+            }
+            // Nothing is selected: the music is cut.
+            editor.clear_selection();
+            editor.split(now);
+            assert_eq!(editor.project.all_events().count(), 4);
+        }
     }
 
     #[test]
