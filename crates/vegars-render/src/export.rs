@@ -7,6 +7,7 @@
 //! through atomics, so the interface stays responsive.
 
 use std::collections::HashMap;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -168,7 +169,7 @@ pub fn export(device: wgpu::Device, queue: wgpu::Queue, request: &ExportRequest,
         return Outcome::Failed("rien à rendre : la plage est vide".to_owned());
     }
     let unfinished = unfinished_path(&request.path);
-    let outcome = match render_to_file(device, queue, request, &unfinished, progress, total) {
+    let outcome = match guarded(|| render_to_file(device, queue, request, &unfinished, progress, total)) {
         Ok(true) => Outcome::Finished,
         Ok(false) => Outcome::Cancelled,
         Err(error) => Outcome::Failed(error),
@@ -187,6 +188,15 @@ pub fn export(device: wgpu::Device, queue: wgpu::Queue, request: &ExportRequest,
             unfinished.display()
         )),
     }
+}
+
+/// Do `work`, a panic being an error like any other: nobody would hear of it
+/// otherwise, and the render would seem to go on for ever.
+fn guarded<T>(work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(work)).unwrap_or_else(|panic| {
+        let told = panic.downcast_ref::<String>().map(String::as_str).or(panic.downcast_ref::<&str>().copied());
+        Err(format!("erreur inattendue : {}", told.unwrap_or("inconnue")))
+    })
 }
 
 /// Where a render is written until it is complete: what was at `path` before
@@ -305,6 +315,10 @@ impl ExportJob {
                 waker();
             })
             .ok();
+        if thread.is_none() {
+            let failed = Outcome::Failed("le rendu n'a pas pu démarrer".to_owned());
+            *outcome.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(failed);
+        }
         Self { path, progress, outcome, thread }
     }
 
@@ -382,6 +396,14 @@ mod tests {
             project,
             audio: HashMap::from([(AudioSource::main(media), store)]),
         }
+    }
+
+    #[test]
+    fn a_panic_is_a_failure_that_is_told() {
+        assert_eq!(guarded(|| Ok(3)), Ok(3));
+        let failed = guarded::<()>(|| panic!("la carte {}", "graphique"));
+        assert_eq!(failed, Err("erreur inattendue : la carte graphique".to_owned()));
+        assert_eq!(guarded::<()>(|| panic!("simple")), Err("erreur inattendue : simple".to_owned()));
     }
 
     #[test]
