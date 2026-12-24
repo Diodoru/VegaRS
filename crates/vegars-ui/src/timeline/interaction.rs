@@ -8,7 +8,7 @@
 use std::collections::HashSet;
 
 use egui::{Modifiers, Pos2};
-use vegars_core::{Edit, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
+use vegars_core::{Edit, EditError, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
 
 use super::envelope::{self, EnvelopeHit};
 use super::headers::format_level;
@@ -402,6 +402,12 @@ impl Interaction {
                 let targets = editor.snap_targets(&moving, true);
                 let (time, snapped) = editor.snap_time(pointer_time, &targets);
                 self.snap_line = snapped;
+                let edge = editor.project.event(id).map(|event| if left { event.start } else { event.end() });
+                if edge == Some(time) {
+                    // Back where it was: nothing to undo.
+                    (self.pending, self.preview) = (None, None);
+                    return;
+                }
                 match (left, modifiers.command) {
                     (true, false) => Edit::TrimStart { id, new_start: time },
                     (true, true) => Edit::StretchStart { id, new_start: time },
@@ -424,13 +430,19 @@ impl Interaction {
         };
 
         let mut preview = editor.project.clone();
-        if edit.apply(&mut preview).is_ok() {
-            self.preview = Some(preview);
-            self.pending = Some(edit);
-        } else {
+        match edit.apply(&mut preview) {
+            Ok(()) => {
+                self.preview = Some(preview);
+                self.pending = Some(edit);
+            }
+            // Back where it started.
+            Err(EditError::NothingToDo(_)) => {
+                self.preview = None;
+                self.pending = None;
+            }
             // Not applicable right now (for instance a stretch beyond 4x):
             // keep showing the last valid state.
-            self.snap_line = None;
+            Err(_) => self.snap_line = None,
         }
     }
 
@@ -448,7 +460,8 @@ impl Interaction {
 
     /// End the drag and commit its edit as a single undo step.
     pub fn finish(&mut self, editor: &mut Editor) {
-        if let Some(edit) = self.pending.take() {
+        let changes = self.preview.as_ref().is_some_and(|preview| *preview != editor.project);
+        if let Some(edit) = self.pending.take().filter(|_| changes) {
             editor.apply(edit);
         }
         self.cancel();
@@ -794,6 +807,30 @@ mod tests {
         begin(&mut interaction, &mut editor, &layout, (25.0, 0, 40.0), NONE);
         update(&mut interaction, &mut editor, &layout, (30.0, 0, 40.0), NONE);
         assert!(interaction.peek().is_none());
+    }
+
+    #[test]
+    fn a_drag_brought_back_changes_nothing() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let point = EnvelopePoint { time: secs(5.0), value: 0.5, curve: Default::default() };
+        editor.project.event_mut(id).unwrap().envelope = vec![point];
+        // Its line would be what is held.
+        editor.show_envelopes = false;
+        let before = editor.project.clone();
+        // By its body, slipping, and by an edge.
+        for (from, modifiers) in [(15.0, NONE), (15.0, Modifiers::ALT), (19.8, NONE)] {
+            let mut interaction = Interaction::default();
+            begin(&mut interaction, &mut editor, &layout, (from, 0, 40.0), modifiers);
+            let back = if from > 19.0 { 20.0 } else { from };
+            for to in [from - 2.0, back] {
+                update(&mut interaction, &mut editor, &layout, (to, 0, 40.0), modifiers);
+            }
+            interaction.finish(&mut editor);
+            assert!(editor.project == before, "from {from}");
+            assert_eq!(editor.undo_label(), None, "from {from}");
+        }
     }
 
     #[test]
