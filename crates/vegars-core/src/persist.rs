@@ -20,7 +20,8 @@ const FORMAT: &str = "vegars-project";
 /// without a word. Version 4 has velocity envelopes, for the same reason.
 /// Version 5 has effect keyframes, more curves, keying, masks and LUTs.
 /// Version 6 has turned videos, whose size would be wrong without the turn.
-const VERSION: u32 = 6;
+/// Version 7 has events that are muted, or play one channel of their sound.
+const VERSION: u32 = 7;
 
 #[derive(Debug, Error)]
 pub enum PersistError {
@@ -188,6 +189,8 @@ mod tests {
         project.event_mut(v).unwrap().media = Some(media);
         project.event_mut(a).unwrap().media = Some(media);
         project.event_mut(a).unwrap().audio_stream = Some(2);
+        project.event_mut(a).unwrap().channels = crate::Channels::Right;
+        project.event_mut(a).unwrap().muted = true;
         project.event_mut(v).unwrap().fade_out.curve = FadeCurve::Smooth;
         ops::group_events(&mut project, &[v, a]).unwrap();
         ops::stretch_event_end(&mut project, a, secs(7.5)).unwrap();
@@ -223,6 +226,7 @@ mod tests {
         let sound = &project.tracks[1].events[0];
         assert_eq!(sound.audio_source(), Some(AudioSource::main(media.id)));
         assert_eq!(project.all_events().count(), 3);
+        assert!(project.all_events().all(|event| !event.muted && event.channels == crate::Channels::Both));
         // Nothing new is applied to its sound.
         assert!(!project.master.limiter.enabled && Project::new("new").master.limiter.enabled);
 

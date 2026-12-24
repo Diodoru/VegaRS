@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use vegars_core::{MediaSource, Project, Time, TrackKind};
+use vegars_core::{Event, MediaSource, Project, Time, TrackKind};
 use vegars_media::PCM_RATE;
 use vegars_render::Cube;
 
@@ -16,7 +16,9 @@ pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) ->
     let (mut media, mut luts): (Vec<&Path>, Vec<&Path>) = (Vec::new(), Vec::new());
     let tracks = [TrackKind::Video, TrackKind::Audio].into_iter().flat_map(|kind| active_tracks(project, kind));
     for track in tracks {
-        for event in track.events.iter().filter(|event| event.start < range.1 && range.0 < event.end()) {
+        // A muted sound is not missed.
+        let needed = |event: &&Event| !event.muted && event.start < range.1 && range.0 < event.end();
+        for event in track.events.iter().filter(needed) {
             media.extend(event.media.and_then(|id| project.media(id)).map(|media| media.path.as_path()));
             if track.kind == TrackKind::Video {
                 let lut = event.fx.lut.and_then(|used| project.lut(used.id));
@@ -52,7 +54,7 @@ fn needs_more_than(
     range: (Time, Time),
     read: impl Fn(&MediaSource, Option<usize>) -> Option<Time>,
 ) -> bool {
-    active_tracks(project, TrackKind::Audio).flat_map(|track| &track.events).any(|event| {
+    active_tracks(project, TrackKind::Audio).flat_map(|track| &track.events).filter(|event| !event.muted).any(|event| {
         let (from, to) = (event.start.max(range.0), event.end().min(range.1));
         let Some(media) = event.media.and_then(|id| project.media(id)).filter(|_| from < to) else { return false };
         // Reversed, the furthest is played first.
@@ -137,6 +139,9 @@ mod tests {
         // Backwards, the end of it comes first.
         editor.project.event_mut(id).unwrap().reversed = true;
         assert!(needs(&editor.project, (0, 9), Some(45)));
+        editor.project.event_mut(id).unwrap().muted = true;
+        assert!(!needs(&editor.project, (0, 9), Some(45)));
+        editor.project.event_mut(id).unwrap().muted = false;
         editor.project.track_mut(track).unwrap().mute = true;
         assert!(!needs(&editor.project, (0, 20), Some(0)));
     }

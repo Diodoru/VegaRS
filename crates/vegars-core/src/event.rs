@@ -17,6 +17,30 @@ use crate::velocity;
 pub const MIN_RATE: f64 = 0.25;
 pub const MAX_RATE: f64 = 4.0;
 
+/// Which channels of its sound an event plays. A voice recorded on one side only
+/// is heard on both once that side is chosen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Channels {
+    /// Each on its side, as in the file.
+    #[default]
+    Both,
+    /// The left one, on both sides.
+    Left,
+    /// The right one, on both sides.
+    Right,
+}
+
+impl Channels {
+    /// What is heard of a stereo frame.
+    pub fn of(self, [left, right]: [f32; 2]) -> [f32; 2] {
+        match self {
+            Channels::Both => [left, right],
+            Channels::Left => [left; 2],
+            Channels::Right => [right; 2],
+        }
+    }
+}
+
 /// What is needed to create an event.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventSpec {
@@ -137,6 +161,12 @@ pub struct Event {
     /// [`AudioSource::stream`]); `None` for the main one.
     #[serde(default)]
     pub audio_stream: Option<usize>,
+    /// Which channels of it an audio event plays.
+    #[serde(default)]
+    pub channels: Channels,
+    /// An audio event that is not heard, on a track that is.
+    #[serde(default)]
+    pub muted: bool,
     /// Timeline position of the event start.
     pub start: Time,
     /// Timeline duration (always > 0).
@@ -200,6 +230,8 @@ impl Event {
             name: spec.name,
             media: spec.media,
             audio_stream: None,
+            channels: Channels::default(),
+            muted: false,
             start: spec.start,
             length: spec.length,
             source_offset: spec.source_offset,

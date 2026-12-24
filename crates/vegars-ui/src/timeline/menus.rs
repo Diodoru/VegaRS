@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use egui::{Button, Ui};
-use vegars_core::{Edit, EventContent, EventId, FadeCurve, Time};
+use vegars_core::{Channels, Edit, Event, EventContent, EventId, FadeCurve, Time};
 
 use super::curves::{self, PointRef};
 use super::markers::{self, Mark};
@@ -110,6 +110,7 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             ui.close();
         }
     }
+    sound_menu(ui, editor);
     let pictures: Vec<_> = editor
         .selected_of_kind(vegars_core::TrackKind::Video)
         .into_iter()
@@ -166,6 +167,41 @@ fn event_menu(ui: &mut Ui, editor: &mut Editor, now: Instant) {
             editor.relinks.requested = Some(media);
         }
     }
+}
+
+/// Channels offered by the event menu, with their French names.
+pub const CHANNEL_CHOICES: [(Channels, &str); 3] = [
+    (Channels::Both, "Stéréo, comme dans le fichier"),
+    (Channels::Left, "Gauche, des deux côtés"),
+    (Channels::Right, "Droit, des deux côtés"),
+];
+
+/// What is heard of the sounds of the selection.
+fn sound_menu(ui: &mut Ui, editor: &mut Editor) {
+    let sounds = editor.target_sounds();
+    if sounds.is_empty() {
+        return;
+    }
+    let all = |editor: &Editor, wanted: &dyn Fn(&Event) -> bool| {
+        sounds.iter().all(|id| editor.project.event(*id).is_some_and(wanted))
+    };
+    let mut muted = all(editor, &|event| event.muted);
+    let hint = "Pour ce clip seulement : la piste et les autres clips continuent";
+    if ui.checkbox(&mut muted, "Couper le son du clip").on_hover_text(hint).changed() {
+        editor.apply(Edit::SetMuted { ids: sounds.clone(), muted });
+        ui.close();
+    }
+    ui.menu_button("Canal", |ui| {
+        for (channels, name) in CHANNEL_CHOICES {
+            let current = all(editor, &|event| event.channels == channels);
+            if ui.radio(current, name).clicked() {
+                if !current {
+                    editor.apply(Edit::SetChannels { ids: sounds.clone(), channels });
+                }
+                ui.close();
+            }
+        }
+    });
 }
 
 /// Menu of an empty spot of the timeline.

@@ -14,7 +14,7 @@ use std::sync::Arc;
 use crate::audio_fx::AudioFx;
 use crate::envelope::{EnvelopeKind, EnvelopePoint};
 use crate::error::{EditError, EditResult};
-use crate::event::{EventContent, EventSpec};
+use crate::event::{Channels, EventContent, EventSpec};
 use crate::fade::FadeCurve;
 use crate::fx::{FxKey, VideoFx};
 use crate::ids::{EventId, MarkerId, RegionId, TrackId};
@@ -293,6 +293,14 @@ pub enum Edit {
         ids: Vec<EventId>,
         preserve: bool,
     },
+    SetMuted {
+        ids: Vec<EventId>,
+        muted: bool,
+    },
+    SetChannels {
+        ids: Vec<EventId>,
+        channels: Channels,
+    },
     /// `Alt` + drag: move the content inside the events.
     Slip {
         ids: Vec<EventId>,
@@ -403,6 +411,9 @@ impl Edit {
             Edit::SetVelocityPoint { .. } | Edit::OffsetVelocity { .. } => "Velocity",
             Edit::RemoveVelocityPoint { .. } => "Delete Velocity Point",
             Edit::SetPreservePitch { .. } => "Preserve Pitch",
+            Edit::SetMuted { muted: true, .. } => "Mute Event",
+            Edit::SetMuted { .. } => "Unmute Event",
+            Edit::SetChannels { .. } => "Event Channels",
             Edit::Slip { .. } => "Slip",
             Edit::Group { .. } => "Group",
             Edit::Ungroup { .. } => "Remove From Group",
@@ -503,6 +514,8 @@ impl Edit {
             Edit::RemoveVelocityPoint { id, index } => ops::velocity::remove_velocity_point(project, *id, *index)?,
             Edit::OffsetVelocity { id, delta } => ops::velocity::offset_velocity(project, *id, *delta)?,
             Edit::SetPreservePitch { ids, preserve } => ops::set_preserve_pitch(project, ids, *preserve)?,
+            Edit::SetMuted { ids, muted } => ops::set_muted(project, ids, *muted)?,
+            Edit::SetChannels { ids, channels } => ops::set_channels(project, ids, *channels)?,
             Edit::Slip { ids, delta } => ops::slip_events(project, ids, *delta)?,
             Edit::Group { ids } => {
                 ops::group_events(project, ids)?;
@@ -1007,6 +1020,8 @@ mod tests {
             Edit::Slip { ids: vec![a], delta: secs(1.0) },
             Edit::ResetRate { ids: vec![b] },
             Edit::SetPreservePitch { ids: vec![b], preserve: false },
+            Edit::SetMuted { ids: vec![b], muted: true },
+            Edit::SetChannels { ids: vec![b], channels: Channels::Left },
             Edit::AddMarker { time: secs(3.0), label: "intro".into() },
             Edit::AddRegion { start: secs(3.0), end: secs(6.0), label: "verse".into() },
             Edit::MoveMarker { id: marker, time: secs(8.0) },

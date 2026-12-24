@@ -401,7 +401,7 @@ impl Drop for ExportJob {
 mod tests {
     use std::time::{Duration, Instant};
 
-    use vegars_core::{ops, EventContent, EventSpec, TrackKind};
+    use vegars_core::{ops, Channels, EventContent, EventSpec, TrackKind};
     use vegars_media::encoders::FALLBACK;
     use vegars_media::{probe, RateControl, VideoReader};
 
@@ -559,6 +559,43 @@ mod tests {
         };
         assert!(level(0.3, 1.2) > 0.3, "tone level {}", level(0.3, 1.2));
         assert!(level(1.7, 1.95) < 0.02, "tail level {}", level(1.7, 1.95));
+    }
+
+    #[test]
+    fn a_voice_on_one_side_is_exported_on_both() {
+        let Some((device, queue)) = device() else { return };
+        // The voice on the left, a hum on the right.
+        let samples: Vec<i16> = (0..96_000)
+            .flat_map(|n| {
+                [if (n / 100) % 2 == 0 { 16_384 } else { -16_384 }, if (n / 400) % 2 == 0 { 3000 } else { -3000 }]
+            })
+            .collect();
+        let levels = |name: &str, channels: Channels, muted: bool| {
+            let mut request = request(name);
+            let sound = request.project.tracks[1].events[0].id;
+            let event = request.project.event_mut(sound).unwrap();
+            (event.channels, event.muted) = (channels, muted);
+            for store in request.audio.values_mut() {
+                *store = Arc::new(PcmStore::from_samples(&samples));
+            }
+            assert_eq!(export(device.clone(), queue.clone(), &request, &Progress::default()), Outcome::Finished);
+            let mut sound = Vec::new();
+            vegars_media::decode::decode_audio(&request.path, |block| {
+                sound.extend_from_slice(block);
+                true
+            })
+            .unwrap();
+            std::fs::remove_file(&request.path).unwrap();
+            [0, 1].map(|side| {
+                let heard = sound[48_000..96_000].iter().skip(side).step_by(2).map(|sample| f32::from(*sample).abs());
+                heard.sum::<f32>() / 24_000.0 / 32_768.0
+            })
+        };
+        let [left, right] = levels("both.mp4", Channels::Both, false);
+        assert!(left > 0.35 && right < 0.15, "{left} {right}");
+        let [left, right] = levels("left.mp4", Channels::Left, false);
+        assert!(left > 0.35 && (left - right).abs() < 0.02, "{left} {right}");
+        assert!(levels("muted.mp4", Channels::Both, true).iter().all(|level| *level < 0.001));
     }
 
     #[test]

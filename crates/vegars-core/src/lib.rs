@@ -35,7 +35,7 @@ pub use audio_fx::{AudioFx, Compressor, Ducking, EqBand, Equalizer, Gate};
 pub use crossfade::{compute_overlaps, event_gain_at, Overlap, OverlapKind, TrackOverlaps};
 pub use envelope::{Envelope, EnvelopeKind, EnvelopePoint};
 pub use error::{EditError, EditResult};
-pub use event::{Event, EventContent, EventSpec, TextAlign, TextStyle};
+pub use event::{Channels, Event, EventContent, EventSpec, TextAlign, TextStyle};
 pub use fade::{Fade, FadeCurve};
 pub use fx::{FxKey, VideoFx, Wheels};
 pub use history::{Command, Edit, EditCommand, FnCommand, History};
