@@ -167,6 +167,12 @@ fn turned(uv: vec2<f32>) -> vec2<f32> {
 // much as it is opaque: the colour of what is transparent, black most of the
 // time, would show as a line around the shapes. The result is premultiplied.
 fn picture_at(at: vec2<f32>) -> vec4<f32> {
+    // Between opaque texels, as in photos, the sampler gives the same in one read
+    // instead of four: large photos take many.
+    let mixed = textureSampleLevel(tex0, samp, at, 0.0);
+    if (mixed.a > 0.9999) {
+        return mixed;
+    }
     let last = vec2<i32>(textureDimensions(tex0)) - 1;
     let position = at * vec2<f32>(last + 1) - 0.5;
     let first = floor(position);
