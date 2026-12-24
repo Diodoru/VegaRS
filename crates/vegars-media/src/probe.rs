@@ -49,6 +49,13 @@ pub fn init() {
     });
 }
 
+/// Open a file with FFmpeg, which only takes a name in Unicode. Windows allows
+/// others, such as one cut in the middle of an emoji.
+pub(crate) fn open(path: &Path) -> Result<Input, MediaError> {
+    let name = path.to_str().ok_or_else(|| MediaError::Name(path.to_owned()))?;
+    ffmpeg::format::input(name).map_err(MediaError::ffmpeg(path))
+}
+
 /// Convert a duration expressed in `1 / time_base_den` seconds to exact ticks.
 fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
     let ticks = i128::from(value) * i128::from(time_base_num) * i128::from(TICKS_PER_SECOND);
@@ -131,7 +138,7 @@ const ENDS: u64 = 32 << 20;
 /// How long a file that does not tell it lasts, from its packets. It is a
 /// recording left by a crash or made by a browser, or a raw sound.
 fn read_length(path: &Path) -> Result<Time, MediaError> {
-    let mut input = ffmpeg::format::input(path).map_err(MediaError::ffmpeg(path))?;
+    let mut input = open(path)?;
     if input.format().name().contains("matroska") {
         if let Some(length) = read_ends(path, ENDS) {
             return Ok(length);
@@ -175,8 +182,7 @@ fn time_span(input: &mut Input) -> Result<(Time, isize), ffmpeg::Error> {
 /// every audio stream.
 pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
     init();
-    let on_error = MediaError::ffmpeg(path);
-    let mut input = ffmpeg::format::input(path).map_err(&on_error)?;
+    let mut input = open(path)?;
 
     // An embedded cover picture is reported as a video stream: ignore it.
     let video = input
@@ -435,6 +441,17 @@ mod tests {
         let result = probe(&path);
         std::fs::remove_file(&path).unwrap();
         assert!(result.is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn names_that_ffmpeg_cannot_take_are_errors() {
+        use std::os::windows::ffi::OsStringExt;
+        // Half of an emoji, as programs that cut long names leave.
+        let name = std::ffi::OsString::from_wide(&[0x76, 0x6C, 0x6F, 0x67, 0xD83C]);
+        let path = Path::new(&name).with_extension("mp4");
+        assert!(matches!(probe(&path), Err(MediaError::Name(_))));
+        assert!(matches!(VideoReader::open(&path), Err(MediaError::Name(_))));
     }
 
     #[test]
