@@ -733,7 +733,7 @@ mod tests {
             *store = Arc::new(PcmStore::from_samples(&[1000; 96_000 * 25]));
         }
         // Many speeds of the same sound: more than ten seconds of work.
-        for step in 0..100 {
+        for step in 0..1000 {
             let spec = EventSpec {
                 name: "tone".into(),
                 media,
@@ -742,9 +742,9 @@ mod tests {
                 source_offset: Time::ZERO,
             };
             let id = request.project.add_event(track, spec).unwrap();
-            request.project.event_mut(id).unwrap().rate = 1.1 + 0.01 * f64::from(step);
+            request.project.event_mut(id).unwrap().rate = 1.1 + 0.001 * f64::from(step);
         }
-        request.range.1 = secs(102.0);
+        request.range.1 = secs(1002.0);
         let progress = Progress::default();
         progress.cancel();
         let start = Instant::now();
