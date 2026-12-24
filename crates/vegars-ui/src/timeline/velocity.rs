@@ -92,10 +92,10 @@ pub fn paint(
     rect: Rect,
     hovered: Option<Zone>,
 ) {
-    let area = envelope::area(rect);
-    if event.velocity.is_empty() || area.height() < 6.0 || rect.width() < 4.0 {
+    if event.velocity.is_empty() || !envelope::is_drawn(rect) {
         return;
     }
+    let area = envelope::area(rect);
     let visible = rect.intersect(layout.tracks);
     let painter = painter.with_clip_rect(visible);
     // Below this line the picture goes backwards.
