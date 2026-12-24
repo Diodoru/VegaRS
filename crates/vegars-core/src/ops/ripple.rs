@@ -122,8 +122,6 @@ pub(crate) fn with_whole_clips<T>(
     ripple: impl FnOnce(&mut Project) -> T,
 ) -> T {
     let before = project.tracks.clone();
-    // Another clip of the group that is edited is what the edit makes of it.
-    let ours: HashSet<GroupId> = edited.iter().filter_map(|id| project.event(*id)?.group).collect();
     let done = ripple(project);
     if project.ignore_groups {
         return done;
@@ -132,26 +130,27 @@ pub(crate) fn with_whole_clips<T>(
         before.iter().flat_map(|track| &track.events).map(|event| (event.id, event.start)).collect();
     // `None` for the parts that were made meanwhile: they are where they should.
     let moved_by = |event: &Event| starts.get(&event.id).map(|start| event.start - *start);
-    // The events of the groups that something moved in, where they were.
-    let grouped = |event: &Event| event.group.filter(|group| !ours.contains(group));
     let mut first = Time::MAX;
     let mut moving: HashSet<GroupId> = HashSet::new();
     for event in project.tracks.iter().flat_map(|track| &track.events) {
         if let Some(delta) = moved_by(event).filter(|delta| *delta != Time::ZERO) {
             first = first.min(event.start - delta);
-            moving.extend(grouped(event));
+            moving.extend(event.group);
         }
     }
+    // The events of the groups that something moved in, where they were.
     let mut clips: HashMap<GroupId, Vec<Member>> = HashMap::new();
     for event in project.tracks.iter().flat_map(|track| &track.events) {
-        if let (Some(group), Some(delta)) = (grouped(event).filter(|group| moving.contains(group)), moved_by(event)) {
+        if let (Some(group), Some(delta)) = (event.group.filter(|group| moving.contains(group)), moved_by(event)) {
             let (start, end) = (event.start - delta, event.end() - delta);
             clips.entry(group).or_default().push(Member { id: event.id, media: event.media, start, end, delta });
         }
     }
     // The start of an event left behind, or that did not go as far as the rest.
     let place = |event: &Event| {
-        let (members, own) = (clips.get(&event.group?)?, moved_by(event)?);
+        // What is edited is where the edit leaves it.
+        let group = event.group.filter(|_| !edited.contains(&event.id))?;
+        let (members, own) = (clips.get(&group)?, moved_by(event)?);
         let (start, end) = (event.start - own, event.end() - own);
         // A group may hold clips that are far apart: only what is played along
         // with an event is a part of the same one.
@@ -956,6 +955,26 @@ mod tests {
             trim_group_end(&mut trimmed, first[0], secs(end)).unwrap();
             let spans: Vec<_> = next.iter().map(|id| span(&trimmed, *id)).collect();
             assert_eq!(spans, [(10.0 + moved, 20.0 + moved), (14.0 + moved, 20.0 + moved)], "to {end}");
+        }
+    }
+
+    #[test]
+    fn the_next_clip_of_an_edited_group_keeps_its_sound() {
+        use crate::ops::{trim_group_end, trim_group_start};
+        // A photo, then a clip and its sound, all in one group.
+        let (mut project, video) = project_with_track();
+        let photo = add(&mut project, video, 0.0, 5.0);
+        let clip = recorded(&mut project, video, &[[(5.0, 20.0), (5.0, 20.0)]])[0];
+        group_events(&mut project, &[photo, clip[0], clip[1]]).unwrap();
+        project.auto_ripple = true;
+        for end in [7.0, 3.0] {
+            let mut project = project.clone();
+            trim_group_end(&mut project, photo, secs(end)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id)), [(end, end + 15.0); 2]);
+            // What is edited stays where the edit leaves it.
+            trim_group_start(&mut project, clip[0], secs(end + 1.0)).unwrap();
+            trim_group_end(&mut project, clip[0], secs(end + 10.0)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id)), [(end + 1.0, end + 10.0); 2]);
         }
     }
 
