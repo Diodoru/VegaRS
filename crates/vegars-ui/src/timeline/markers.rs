@@ -27,7 +27,7 @@ const EDGE_OUTSIDE: f32 = 3.0;
 const FIELD_WIDTH: f32 = 150.0;
 
 /// A marker or a region.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Mark {
     Marker(MarkerId),
     Region(RegionId),
@@ -233,6 +233,7 @@ impl Rename {
         let left = after_number.clamp(bar.left(), (bar.right() - FIELD_WIDTH).max(bar.left()));
         let rect = Rect::from_min_size(pos2(left, bar.top()), vec2(FIELD_WIDTH, bar.height()));
         let field = egui::TextEdit::singleline(&mut self.text)
+            .id_salt(self.mark)
             .font(FontId::proportional(FONT_SIZE + 1.0))
             .margin(egui::Margin::symmetric(3, 1))
             .desired_width(FIELD_WIDTH)

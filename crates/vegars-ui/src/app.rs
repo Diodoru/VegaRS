@@ -20,7 +20,7 @@ use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
 use crate::import::{MediaDrag, Part};
-use crate::imports::is_project;
+use crate::imports::{is_project, renamed};
 use crate::logs;
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
@@ -190,11 +190,21 @@ impl VegarsApp {
         }
     }
 
+    /// Whether a render is running or about to.
+    fn is_rendering(&self) -> bool {
+        self.render.queue.is_busy() || self.editor.precompositions.are_waiting()
+    }
+
+    /// Whether quitting now would lose changes, or a render.
+    fn has_something_to_lose(&self) -> bool {
+        self.editor.is_dirty() || self.is_rendering()
+    }
+
     /// Leave the project when asked to. With unsaved changes, or renders that
     /// quitting would stop, ask what to do first.
     fn guard_leave(&mut self, ctx: &egui::Context, now: Instant) {
         let dirty = self.editor.is_dirty();
-        let rendering = self.render.queue.is_busy() || self.editor.precompositions.are_waiting();
+        let rendering = self.is_rendering();
         if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || rendering) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leaving = Some(Leave::Quit);
@@ -332,15 +342,18 @@ impl VegarsApp {
             FileAction::ImportSubtitles => self.editor.ask_subtitles_to_import(),
             FileAction::ExportSubtitles => self.editor.ask_where_to_export_subtitles(),
             FileAction::Save | FileAction::SaveAs => {
-                let known = self.editor.project_path.clone().filter(|_| action == FileAction::Save);
+                let is_ours =
+                    |path: &PathBuf| path.extension().is_some_and(|name| name.eq_ignore_ascii_case(PROJECT_EXTENSION));
+                let known = self.editor.project_path.clone().filter(|path| action == FileAction::Save && is_ours(path));
                 let chosen = known.or_else(|| {
                     let suggested = format!("{}.{PROJECT_EXTENSION}", self.editor.project.name);
                     dialog().set_title("Enregistrer le projet").set_file_name(suggested).save_file()
                 });
                 if let Some(path) = chosen {
-                    let path = path.with_extension(PROJECT_EXTENSION);
-                    if self.editor.save_project(path.clone()) {
-                        self.autosave.saved(&path);
+                    match renamed(&path, PROJECT_EXTENSION) {
+                        Ok(path) if self.editor.save_project(path.clone()) => self.autosave.saved(&path),
+                        Ok(_) => {}
+                        Err(refusal) => self.editor.status = refusal,
                     }
                 }
             }
@@ -748,10 +761,40 @@ fn ask_to_stop_renders(ctx: &egui::Context) -> Option<bool> {
     answer
 }
 
+/// Time between two looks at what plays while the window is hidden.
+const HIDDEN_PLAYBACK: Duration = Duration::from_millis(100);
+
 impl eframe::App for VegarsApp {
+    /// All that goes on while the window is minimised, when nothing is drawn.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if ctx.input(|input| input.viewport().visible()) != Some(false) {
+            // See `ui`, which comes next.
+            return;
+        }
+        let now = Instant::now();
+        self.editor.poll_media();
+        self.editor.sync_proxies();
+        self.editor.tick(now);
+        let gpu = self.panels.preview.as_ref().map(PreviewRenderer::gpu);
+        self.render.run(ctx, &mut self.editor, gpu);
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && self.has_something_to_lose() {
+            // The question needs a window to be asked in.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            self.leaving = Some(Leave::Quit);
+        }
+        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
+        ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let now = Instant::now();
         let ctx = ui.ctx().clone();
+        if ctx.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
+            // Back from another application, which may have written a file again.
+            self.editor.library.refresh();
+        }
         self.editor.poll_media();
         self.editor.sync_proxies();
         self.editor.tick(now);
@@ -842,6 +885,9 @@ impl VegarsApp {
         // Changes the user was not asked about keep their backup.
         if self.allow_close || !self.editor.is_dirty() {
             self.autosave.discard();
+        } else {
+            self.autosave.wait();
+            self.autosave.back_up(&self.editor, config::config_dir().as_deref());
         }
         self.autosave.wait();
     }

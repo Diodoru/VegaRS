@@ -107,9 +107,6 @@ fn contents(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) -> bool {
             ui.label("×");
             ui.add(DragValue::new(&mut settings.height).range(min..=max).speed(2));
             ui.label("pixels");
-            // Video encoders only take even sizes.
-            settings.width &= !1;
-            settings.height &= !1;
         });
         ui.end_row();
 
@@ -146,8 +143,12 @@ fn contents(ui: &mut Ui, draft: &mut Draft, editor: &mut Editor) -> bool {
     ui.horizontal(|ui| {
         if ui.button("OK").clicked() {
             editor.adapt_to_first_video = draft.adapt_to_first_video;
-            if draft.settings != editor.project.settings {
-                editor.apply(Edit::SetProjectSettings { settings: draft.settings });
+            // Video encoders only take even sizes. Not while typing: 19 is on
+            // the way to 1920.
+            let ProjectSettings { width, height, .. } = draft.settings;
+            let settings = ProjectSettings { width: width & !1, height: height & !1, ..draft.settings };
+            if settings != editor.project.settings {
+                editor.apply(Edit::SetProjectSettings { settings });
             }
             done = true;
         }
