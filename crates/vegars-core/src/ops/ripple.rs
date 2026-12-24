@@ -366,6 +366,18 @@ fn follow_edge_on_tracks(project: &mut Project, ends: &[(TrackId, Time)], delta:
             from.entry(track).and_modify(|from| *from = (*from).min(start)).or_insert(start);
         }
         for (track, from) in from {
+            // What fades in over an edge comes after it as well, unless it is
+            // grouped with it.
+            let over = |event: &&Event| {
+                let over = |(id, (on, end)): (&EventId, &(TrackId, Time))| {
+                    let started = project.event(*id).is_some_and(|edited| edited.start < event.start);
+                    *on == track && started && event.start < *end && *end < event.end()
+                };
+                let ours = gaps.iter().any(|gap| gap.group.is_some() && gap.group == event.group);
+                !ours && !exclude.contains(&event.id) && edited.iter().zip(ends).any(over)
+            };
+            let events = project.track(track).into_iter().flat_map(|track| &track.events);
+            let from = events.filter(over).map(|event| event.start).min().map_or(from, |start| start.min(from));
             shift_after(project, &RippleTargets { tracks: vec![track], markers: false }, from, delta, &exclude);
         }
         return;
@@ -1038,6 +1050,22 @@ mod tests {
         for project in [&longer, &project] {
             assert_eq!(clips[1].map(|id| span(project, id).0), [12.0; 2]);
             assert_eq!(ids.map(|id| span(project, id).0), [11.5, 11.5, 4.0]);
+        }
+    }
+
+    #[test]
+    fn a_longer_clip_leaves_no_hole_after_what_fades_in_over_its_end() {
+        use crate::ops::trim_group_end;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 10.0)], [(14.0, 30.0), (14.0, 30.0)]]);
+            let titles = project.add_track(TrackKind::Video, "Titres");
+            // A photo that dissolves over the first clip; a title over its end.
+            let ids = [add(&mut project, video, 9.0, 5.0), add(&mut project, titles, 9.0, 2.0)];
+            (project.auto_ripple, project.ripple_scope) = (true, scope);
+            trim_group_end(&mut project, clips[0][1], secs(12.0)).unwrap();
+            assert_eq!(clips[1].map(|id| span(&project, id)), [(16.0, 32.0); 2], "{scope:?}");
+            assert_eq!(ids.map(|id| span(&project, id)), [(11.0, 16.0), (9.0, 11.0)], "{scope:?}");
         }
     }
 
