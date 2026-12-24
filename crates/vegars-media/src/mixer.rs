@@ -1029,7 +1029,8 @@ mod tests {
         // Also in a render, or once the project is opened again.
         assert!(same(&heard(&cut, &mut StretchCache::default()), 0.0, 6.0));
 
-        // Without its middle, and with its end drawn out from the start.
+        // Without a piece in the middle, and with the last one drawn out to the
+        // left, over the one before it.
         let middle = cut.tracks[0].events[1].id;
         cut.track_mut(fixture.track).unwrap().remove_event(middle);
         let last = cut.tracks[0].events[2].id;

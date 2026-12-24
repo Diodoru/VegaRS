@@ -78,8 +78,8 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     file.seek(SeekFrom::Start(size.saturating_sub(SAMPLE_BYTES)))?;
     Read::by_ref(&mut file).take(SAMPLE_BYTES).read_to_end(&mut sample)?;
     // The tracks of a song have the same length, often the same date, and start
-    // and end with silence. Compressed files never look like that: they are
-    // spared the reading.
+    // and end with silence. Compressed files do not look like that: they are
+    // spared the reading, and keep the name they had in the cache.
     if sample.iter().filter(|byte| **byte == 0).count() > sample.len() / 8 * 7 {
         for block in 1..=BLOCKS {
             file.seek(SeekFrom::Start(size / (BLOCKS + 1) * block))?;
