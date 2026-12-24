@@ -41,10 +41,15 @@ pub fn level_to_y(area: Rect, level: f32, max_level: f32) -> f32 {
 }
 
 pub fn y_to_level(area: Rect, y: f32, max_level: f32) -> f32 {
+    unclamped_level(area, y, max_level).clamp(0.0, max_level)
+}
+
+/// The level at the height `y`, beyond the possible ones outside of the area.
+pub fn unclamped_level(area: Rect, y: f32, max_level: f32) -> f32 {
     if area.height() <= 0.0 {
         return 0.0;
     }
-    ((area.bottom() - y) / area.height()).clamp(0.0, 1.0) * max_level
+    (area.bottom() - y) / area.height() * max_level
 }
 
 /// Screen position of each keyframe of `event`.
