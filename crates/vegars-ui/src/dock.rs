@@ -199,6 +199,11 @@ impl TabViewer for Viewer<'_> {
 }
 
 pub fn show(ui: &mut Ui, dock: &mut DockState<Tab>, editor: &mut Editor, panels: &mut Panels, now: Instant) {
+    // Each press begins a gesture of its own. Here, before any panel edits: at the
+    // release, a panel would cut what the next ones still change.
+    if ui.input(|input| input.pointer.any_pressed()) {
+        editor.end_live();
+    }
     let mut style = Style::from_egui(ui.style().as_ref());
     style.tab_bar.bg_fill = theme::TIMELINE_BG;
     style.tab_bar.hline_color = theme::BORDER;

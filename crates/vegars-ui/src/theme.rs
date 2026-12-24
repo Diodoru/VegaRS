@@ -59,7 +59,12 @@ pub fn apply(ctx: &egui::Context) {
     visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(0x4A, 0x4A, 0x4A);
     visuals.widgets.active.bg_fill = ACCENT;
     visuals.widgets.active.weak_bg_fill = ACCENT;
+    // Whatever the mode of Windows, which is only known with the first frame.
+    ctx.set_theme(egui::Theme::Dark);
     ctx.set_visuals(visuals);
+    // Dragging something takes the keyboard away from a text, as a click does:
+    // the shortcuts that follow would be typed in it.
+    ctx.options_mut(|options| options.input_options.surrender_focus_on = egui::SurrenderFocusOn::Presses);
 }
 
 /// `color` scaled towards black (`factor` < 1) or white (`factor` > 1).
@@ -82,6 +87,47 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_palette_is_dark_whatever_the_mode_of_windows() {
+        for system_theme in [egui::Theme::Dark, egui::Theme::Light].map(Some) {
+            let ctx = egui::Context::default();
+            apply(&ctx);
+            let output = ctx.run_ui(egui::RawInput { system_theme, ..Default::default() }, |ui| {
+                assert_eq!((ui.visuals().panel_fill, ui.visuals().text_color()), (PANEL, TEXT), "{system_theme:?}");
+            });
+            output.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn a_drag_takes_the_keyboard_away_from_a_text() {
+        use egui::{pos2, Event, PointerButton, Rect};
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut text = String::new();
+        let mut frame = |events| {
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                ui.text_edit_singleline(&mut text);
+            });
+            output.drop_without_applying_deltas();
+            ctx.egui_wants_keyboard_input()
+        };
+        let button = |pos, pressed| {
+            let (button, modifiers) = (PointerButton::Primary, egui::Modifiers::NONE);
+            vec![Event::PointerMoved(pos), Event::PointerButton { pos, button, pressed, modifiers }]
+        };
+        frame(vec![]);
+        // The second click is in the text that already has the keyboard.
+        for _ in 0..2 {
+            frame(button(pos2(50.0, 20.0), true));
+            assert!(frame(button(pos2(50.0, 20.0), false)));
+        }
+        frame(button(pos2(100.0, 200.0), true));
+        frame(vec![Event::PointerMoved(pos2(200.0, 200.0))]);
+        assert!(!frame(button(pos2(300.0, 200.0), false)));
+    }
 
     #[test]
     fn shade_darkens_and_lightens() {

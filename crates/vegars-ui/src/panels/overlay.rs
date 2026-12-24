@@ -176,7 +176,9 @@ fn edit_mask(ui: &Ui, editor: &mut Editor, grading: &Grading, placed: &Placed) {
         ui.data_mut(|data| data.insert_temp(id, grab));
     }
     let grab: Option<Grab> = ui.data(|data| data.get_temp(id)).flatten();
-    if let (Some(grab), Some(pos), true) = (grab, response.interact_pointer_pos(), response.dragged()) {
+    // The mouse can still move in the frame of the release.
+    let moved = response.dragged() || response.drag_stopped();
+    if let (Some(grab), Some(pos), true) = (grab, response.interact_pointer_pos(), moved) {
         let changed = dragged(mask, grab, placed.aspect, placed.to_picture(pos));
         if changed != mask {
             grading.change(editor, VideoFx { mask: changed, ..grading.current }, "mask_drag");
@@ -225,6 +227,33 @@ mod tests {
         event.transform = Transform2D::default();
         let placed = Placed::new(&editor.project, &event, Time::ZERO, frame);
         assert_eq!(placed.to_screen([0.0, 0.0]), frame.min);
+    }
+
+    #[test]
+    fn a_mask_follows_the_mouse_until_it_is_let_go() {
+        use egui::{Event as Input, Modifiers, PointerButton};
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let id = editor.project.tracks[0].events[0].id;
+        editor.project.event_mut(id).unwrap().fx.mask.shape = MaskShape::Ellipse;
+        editor.select_only(id);
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, egui::vec2(1280.0, 720.0));
+        let mut frame = |events| {
+            let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
+            let output = ctx.run_ui(input, |ui| show(ui, &mut editor, screen, Instant::now(), None));
+            output.drop_without_applying_deltas();
+            editor.project.event(id).unwrap().fx.mask.center
+        };
+        let button = |pos, pressed| {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            vec![Input::PointerMoved(pos), Input::PointerButton { pos, button, pressed, modifiers }]
+        };
+        frame(vec![]);
+        frame(button(pos2(640.0, 360.0), true));
+        frame(vec![Input::PointerMoved(pos2(700.0, 380.0))]);
+        let center = frame(button(pos2(768.0, 432.0), false));
+        assert!(near(center, [0.6, 0.6]), "{center:?}");
     }
 
     #[test]

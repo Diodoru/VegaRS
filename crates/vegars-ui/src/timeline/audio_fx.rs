@@ -173,7 +173,8 @@ pub fn window(ctx: &egui::Context, editor: &mut Editor, shown: &mut Option<Track
             editor.apply(edit);
         }
     }
-    if ended {
+    // A press that takes the keyboard away from a number has begun something else.
+    if ended && !ctx.input(|input| input.pointer.any_down()) {
         editor.end_live();
     }
     if !open {
