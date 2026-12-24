@@ -2,7 +2,8 @@
 
 use std::path::Path;
 
-use vegars_core::{Project, Time, TrackKind};
+use vegars_core::{MediaSource, Project, Time, TrackKind};
+use vegars_media::PCM_RATE;
 use vegars_render::Cube;
 
 use crate::editor::{active_tracks, Editor};
@@ -29,6 +30,35 @@ pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) ->
     let media = media.map(|files| format!("Médias introuvables, rendus en noir ou en silence : {files}"));
     let luts = luts.map(|files| format!("LUT introuvables, ignorées : {files}"));
     media.into_iter().chain(luts).collect()
+}
+
+/// Whether a sound heard in `project` from `range.0` to `range.1` goes past what
+/// could be read of its file.
+pub fn needs_unread_sound(editor: &Editor, project: &Project, range: (Time, Time)) -> bool {
+    needs_more_than(project, range, |media, stream| {
+        if !editor.library.is_incomplete(&media.path) {
+            return None;
+        }
+        let asset = editor.library.get(&media.path);
+        let frames = asset.and_then(|asset| Some(asset.audio_stream(stream)?.pcm.frames())).unwrap_or(0);
+        Some(Time::from_secs_f64(frames as f64 / f64::from(PCM_RATE)))
+    })
+}
+
+/// See [`needs_unread_sound`]. `read` gives how much of a stream was read, when
+/// it is not all of it.
+fn needs_more_than(
+    project: &Project,
+    range: (Time, Time),
+    read: impl Fn(&MediaSource, Option<usize>) -> Option<Time>,
+) -> bool {
+    active_tracks(project, TrackKind::Audio).flat_map(|track| &track.events).any(|event| {
+        let (from, to) = (event.start.max(range.0), event.end().min(range.1));
+        let Some(media) = event.media.and_then(|id| project.media(id)).filter(|_| from < to) else { return false };
+        // Reversed, the furthest is played first.
+        let furthest = event.source_time_at(from).max(event.source_time_at(to));
+        read(media, event.audio_stream).is_some_and(|read| furthest > read)
+    })
 }
 
 /// The names of the files that are not there, if any.
@@ -78,5 +108,36 @@ mod tests {
         assert!(last.len() == 1 && last[0].ends_with(": a.mp4"), "{last:?}");
         editor.project.tracks.iter_mut().for_each(|track| std::sync::Arc::make_mut(track).mute = true);
         assert!(told(&editor, 0, 30).is_empty());
+    }
+
+    #[test]
+    fn a_sound_read_in_part_only_matters_where_it_is_heard() {
+        let mut editor = Editor::default();
+        let track = editor.project.add_track(TrackKind::Audio, "Audio 1");
+        let secs = Time::from_secs;
+        let media = editor.project.add_media("Z:/rushes/coupe.wav", secs(60), None, []);
+        // From 40 s to 50 s of the file.
+        let spec = EventSpec {
+            name: "s".into(),
+            media: Some(media),
+            start: secs(5),
+            length: secs(10),
+            source_offset: secs(40),
+        };
+        let id = editor.project.add_event(track, spec).unwrap();
+        let needs = |project: &Project, range: (i64, i64), read: Option<i64>| {
+            needs_more_than(project, (secs(range.0), secs(range.1)), |_, _| read.map(secs))
+        };
+        assert!(!needs(&editor.project, (0, 20), None), "all of it was read");
+        assert!(needs(&editor.project, (0, 20), Some(45)));
+        // What is heard was read, or nothing of it is rendered.
+        assert!(!needs(&editor.project, (0, 20), Some(50)));
+        assert!(!needs(&editor.project, (0, 9), Some(45)));
+        assert!(!needs(&editor.project, (15, 20), Some(0)));
+        // Backwards, the end of it comes first.
+        editor.project.event_mut(id).unwrap().reversed = true;
+        assert!(needs(&editor.project, (0, 9), Some(45)));
+        editor.project.track_mut(track).unwrap().mute = true;
+        assert!(!needs(&editor.project, (0, 20), Some(0)));
     }
 }
