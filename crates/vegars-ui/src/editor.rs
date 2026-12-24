@@ -94,9 +94,10 @@ pub struct Editor {
     /// The project as it was last saved, opened or created. `None` if it was
     /// never saved as it is: it comes from a backup.
     saved: Option<Project>,
-    /// Files being imported, and where to place each on the timeline
-    /// (`None`: only add it to the project media).
-    pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    /// Files being imported, and the time and the track to place each at on the
+    /// timeline (`None`: only add it to the project media). The track itself: it
+    /// can be somewhere else in the list once the file is read.
+    pending_imports: Vec<(PathBuf, Option<(Time, Option<TrackId>)>)>,
     /// Files being placed one after the other.
     pub(crate) sequence: Option<Sequence>,
     /// Pictures saved from the monitor (see [`crate::snapshot`]).
@@ -674,6 +675,9 @@ impl Editor {
     /// the timeline (see [`Editor::poll_media`]).
     pub fn import_media(&mut self, path: PathBuf, placement: Option<Placement>) {
         self.status = format!("Import de {}...", MediaSource::name_of(&path));
+        let placement = placement.map(|Placement { at, track_index }| {
+            (at, track_index.and_then(|index| self.project.tracks.get(index)).map(|track| track.id))
+        });
         self.pending_imports.push((path.clone(), placement));
         self.library.import(path);
     }
@@ -716,7 +720,9 @@ impl Editor {
         for (path, placement) in mine {
             let info = info.clone();
             match placement {
-                Some(placement) => {
+                Some((at, track)) => {
+                    let track_index = track.and_then(|track| self.project.track_index(track));
+                    let placement = Placement { at, track_index };
                     self.apply_with("Insérer un média", move |project| {
                         import::place_media(project, &path, &info, placement).map(|_| ())
                     });
@@ -1220,8 +1226,32 @@ mod tests {
 
     /// Import `path` as if the library had recognised it as `info`.
     fn import_as(editor: &mut Editor, path: &str, info: &MediaInfo) {
-        editor.pending_imports.push((PathBuf::from(path), Some(Placement { at: Time::ZERO, track_index: None })));
+        editor.pending_imports.push((PathBuf::from(path), Some((Time::ZERO, None))));
         editor.media_probed(Path::new(path), info);
+    }
+
+    #[test]
+    fn a_dropped_file_goes_to_its_track_wherever_it_is_by_then() {
+        let info = video_info(1920, 1080, FrameRate::FPS_25);
+        let mut editor = Editor::default();
+        editor.add_track(TrackKind::Video);
+        let wanted = editor.project.tracks[1].id;
+        let drop = |editor: &mut Editor| {
+            let path = PathBuf::from("Z:/vegars/lent.mp4");
+            editor.import_media(path.clone(), Some(Placement { at: Time::ZERO, track_index: Some(1) }));
+            path
+        };
+        // Another track is added above while the file is read.
+        let path = drop(&mut editor);
+        editor.add_track(TrackKind::Video);
+        editor.media_probed(&path, &info);
+        assert_eq!(editor.project.track(wanted).unwrap().events.len(), 1);
+        // Or the track is removed: the file goes where any other would.
+        let path = drop(&mut editor);
+        let gone = editor.project.tracks[1].id;
+        editor.remove_track(gone);
+        editor.media_probed(&path, &info);
+        assert_eq!(editor.project.all_events().count(), 2);
     }
 
     #[test]
