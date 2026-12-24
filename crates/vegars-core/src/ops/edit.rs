@@ -15,18 +15,23 @@ use crate::time::Time;
 /// (positive = down). Group members move together. The move is clamped so
 /// that no event starts before zero.
 ///
+/// Only the events of the kind of the first one change track: a picture goes to
+/// another video track while its sounds stay on theirs.
+///
 /// Dropping an event over a neighbour needs no extra step: the overlap is
 /// reported as an automatic crossfade by [`crate::crossfade`]. With
 /// auto-ripple on, events downstream of the moved ones follow by `delta`.
 pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_delta: i32) -> EditResult<()> {
     let ids = project.expand_groups(ids);
-    if ids.is_empty() {
+    let Some(first) = ids.first() else {
         return Err(EditError::NothingToDo("no event to move"));
-    }
+    };
+    let kind = project.find_event(*first).ok_or(EditError::EventNotFound(*first))?.0.kind;
     // (event, source track index, target track index, original start)
     let mut moves = Vec::with_capacity(ids.len());
     for id in &ids {
         let source = project.track_index_of_event(*id).ok_or(EditError::EventNotFound(*id))?;
+        let track_delta = if project.tracks[source].kind == kind { track_delta } else { 0 };
         let target = usize::try_from(source as i64 + i64::from(track_delta))
             .ok()
             .filter(|index| *index < project.tracks.len())
@@ -228,15 +233,88 @@ pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResu
     Ok(())
 }
 
-/// Toggle reverse playback of the given events.
+/// Toggle reverse playback of the given events. The rest of their groups goes
+/// the same way as them.
 pub fn reverse_events(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    for_each_event(project, ids, |event| event.reversed = !event.reversed)
+    let clips = clips_of(project, ids);
+    for_each_event(project, ids, |event| event.reversed = !event.reversed)?;
+    play_as_one(project, &clips, ids);
+    Ok(())
 }
 
-/// Bring the given events back to normal speed. Their length is kept, so
-/// they show more or less of their source.
+/// Bring the given events, and their groups, back to normal speed. Their length
+/// is kept, so they show more or less of their source.
 pub fn reset_rate(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    for_each_event(project, ids, |event| event.rate = 1.0)
+    let clips = clips_of(project, ids);
+    for_each_event(project, ids, |event| event.rate = 1.0)?;
+    play_as_one(project, &clips, ids);
+    Ok(())
+}
+
+/// The footage of the groups of `ids`, with their tracks, before its speed or its
+/// direction changes. Each group begins with the first of its events in `ids`.
+pub(crate) fn clips_of(project: &Project, ids: &[EventId]) -> Vec<Vec<(TrackId, Event)>> {
+    let footage = |id: EventId| {
+        let (track, event) = project.find_event(id).filter(|(_, event)| !event.content.is_generated())?;
+        Some((track.id, event.clone()))
+    };
+    let mut seen = HashSet::new();
+    let first = ids.iter().filter_map(|id| footage(*id)?.1.group.filter(|group| seen.insert(*group)).map(|_| *id));
+    let first: Vec<EventId> = first.collect();
+    first.into_iter().map(|id| project.expand_groups(&[id]).into_iter().filter_map(footage).collect()).collect()
+}
+
+/// Where the source would be at the time zero of the timeline, for events that
+/// play it at the same rate in the same direction: what two of them have to
+/// keep between them to stay in time.
+fn anchor(event: &Event) -> Time {
+    if event.reversed {
+        event.source_offset + event.end().scale(event.rate)
+    } else {
+        event.source_offset - event.start.scale(event.rate)
+    }
+}
+
+/// Have the events grouped with one whose speed or direction changed do the
+/// same: the picture and the sounds of a clip play as one. `clips` is how they
+/// were, and `ids` those that were changed on their own.
+///
+/// A group may hold several clips one after the other. Those on the track of the
+/// first event keep the part of the source they show. The others go with the one
+/// they are played along with: they keep the lead or the delay they had on it,
+/// even when they do not start or end together.
+pub(crate) fn play_as_one(project: &mut Project, clips: &[Vec<(TrackId, Event)>], ids: &[EventId]) {
+    let along = |a: &Event, b: &Event| {
+        let same_speed = (a.rate - b.rate).abs() < 1e-9 && a.velocity.is_empty() && b.velocity.is_empty();
+        a.media.is_some() && a.media == b.media && a.reversed == b.reversed && same_speed
+    };
+    let shared = |a: &Event, b: &Event| a.end().min(b.end()) - a.start.max(b.start);
+    for clip in clips {
+        let Some(((track, first), others)) = clip.split_first() else { continue };
+        let Some(model) = project.event(first.id).cloned() else { continue };
+        let (leading, following): (Vec<_>, Vec<_>) = others.iter().partition(|(other, _)| other == track);
+        for (_, other) in &leading {
+            if let Some(event) = project.event_mut(other.id).ok().filter(|_| !ids.contains(&other.id)) {
+                (event.rate, event.reversed) = (model.rate, model.reversed);
+            }
+        }
+        let leading: Vec<&Event> = std::iter::once(first).chain(leading.iter().map(|(_, event)| event)).collect();
+        for (_, other) in following {
+            let played = leading.iter().filter(|leader| along(leader, other) && shared(leader, other) > Time::ZERO);
+            let leader = played.max_by_key(|leader| shared(leader, other));
+            let changed = leader.and_then(|leader| Some((*leader, project.event(leader.id)?.clone())));
+            if changed.is_none() && ids.contains(&other.id) {
+                continue;
+            }
+            let Ok(event) = project.event_mut(other.id) else { continue };
+            let Some((before, after)) = changed else {
+                (event.rate, event.reversed) = (model.rate, model.reversed);
+                continue;
+            };
+            (event.rate, event.reversed) = (after.rate, after.reversed);
+            event.source_offset += anchor(&after) - anchor(event) + anchor(other) - anchor(before);
+        }
+    }
 }
 
 /// Choose whether the given events keep their pitch when time-stretched.
@@ -629,5 +707,117 @@ mod tests {
 
         let trimmed = project.event(event).unwrap();
         assert_eq!((trimmed.fade_in.length, trimmed.fade_out.length), (secs(3.0), secs(1.0)));
+    }
+
+    /// Two video tracks, two audio tracks, and a clip with two sounds.
+    fn clip_with_sounds() -> (Project, [EventId; 3]) {
+        let (mut project, _) = project_with_track();
+        let video = project.add_track(TrackKind::Video, "Vidéo 1");
+        let sounds = ["Jeu", "Micro"].map(|name| project.add_track(TrackKind::Audio, name));
+        let ids = [video, sounds[0], sounds[1]].map(|track| add(&mut project, track, 0.0, 10.0));
+        group_events(&mut project, &ids).unwrap();
+        (project, ids)
+    }
+
+    #[test]
+    fn a_picture_changes_track_without_its_sounds() {
+        let (project, ids) = clip_with_sounds();
+        let tracks = |project: &Project| ids.map(|id| project.track_index_of_event(id).unwrap());
+        assert_eq!(tracks(&project), [1, 2, 3]);
+        let mut up = project.clone();
+        move_events(&mut up, &ids[..1], secs(2.0), -1).unwrap();
+        assert_eq!(tracks(&up), [0, 2, 3]);
+        assert!(ids.iter().all(|id| span(&up, *id) == (2.0, 12.0)));
+        // Below, there are only audio tracks; and its sounds have no room to move.
+        for (first, delta) in [(0, 1), (1, 1), (2, 1)] {
+            assert!(move_events(&mut project.clone(), &ids[first..first + 1], secs(0.0), delta).is_err());
+        }
+    }
+
+    #[test]
+    fn speed_and_direction_are_those_of_the_whole_clip() {
+        let (mut project, ids) = clip_with_sounds();
+        let states =
+            |project: &Project| ids.map(|id| project.event(id).map(|event| (event.rate, event.reversed)).unwrap());
+        for id in ids {
+            project.event_mut(id).unwrap().rate = 2.0;
+        }
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        assert_eq!(states(&project), [(2.0, true); 3]);
+        reset_rate(&mut project, &ids[1..2]).unwrap();
+        assert_eq!(states(&project), [(1.0, true); 3]);
+        reverse_events(&mut project, &ids).unwrap();
+        assert_eq!(states(&project), [(1.0, false); 3]);
+        project.ignore_groups = true;
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        assert_eq!(states(&project), [(1.0, true), (1.0, false), (1.0, false)]);
+    }
+
+    #[test]
+    fn streams_that_do_not_end_together_stay_in_time() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(100.0), None, None);
+        // The sound starts a second before the picture and ends two after it,
+        // and was moved by 0.2 s on purpose.
+        let ids = [(video, 10.0, 20.0, 30.0), (audio, 9.0, 22.0, 28.2)].map(|(track, start, end, source)| {
+            let (start, length, source_offset) = (secs(start), secs(end - start), secs(source));
+            let spec = crate::EventSpec { name: "p".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        });
+        group_events(&mut project, &ids).unwrap();
+        for id in ids {
+            project.event_mut(id).unwrap().rate = 2.0;
+        }
+        let gap = |project: &Project, time: f64| {
+            let [picture, sound] = ids.map(|id| project.event(id).unwrap().source_time_at(secs(time)));
+            (sound - picture).as_secs_f64()
+        };
+        let before = gap(&project, 15.0);
+        assert!((before - 0.2).abs() < 1e-6, "{before}");
+        // From the picture, from the sound, or with both selected.
+        for selected in [&ids[..1], &ids[1..], &ids[..]] {
+            let mut project = project.clone();
+            for edit in [reverse_events, reset_rate, reverse_events] {
+                edit(&mut project, selected).unwrap();
+                for time in [10.0, 14.0, 19.0] {
+                    assert!((gap(&project, time) - before).abs() < 1e-6, "{} at {time}", gap(&project, time));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_other_clips_of_a_group_keep_what_they_show() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(100.0), None, None);
+        let mut clip = |track, start: f64, end: f64, source: f64| {
+            let (start, length, source_offset) = (secs(start), secs(end - start), secs(source));
+            let spec = crate::EventSpec { name: "p".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        };
+        // Two takes; the sound of the second one starts under the first one.
+        let pictures = [clip(video, 0.0, 5.0, 10.0), clip(video, 5.0, 10.0, 40.0)];
+        let sounds = [clip(audio, 0.0, 4.0, 10.0), clip(audio, 4.0, 10.0, 39.0)];
+        group_events(&mut project, &[pictures, sounds].concat()).unwrap();
+        for selected in [&pictures[..1], &pictures[..]] {
+            for edit in [reverse_events, reset_rate] {
+                let mut project = project.clone();
+                for id in pictures.iter().chain(&sounds) {
+                    project.event_mut(*id).unwrap().rate = 2.0;
+                }
+                let at = |project: &Project, id: EventId, time: f64| {
+                    project.event(id).unwrap().source_time_at(secs(time)).as_secs_f64()
+                };
+                let before = project.clone();
+                edit(&mut project, selected).unwrap();
+                assert_eq!(project.event(pictures[1]).unwrap().source_offset, secs(40.0));
+                for (picture, sound, time) in [(pictures[0], sounds[0], 2.0), (pictures[1], sounds[1], 7.0)] {
+                    let lead = |project: &Project| at(project, sound, time) - at(project, picture, time);
+                    assert!((lead(&project) - lead(&before)).abs() < 1e-6, "at {time}: {}", lead(&project));
+                }
+            }
+        }
     }
 }
