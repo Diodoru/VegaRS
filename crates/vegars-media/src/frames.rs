@@ -38,6 +38,8 @@ const NEAREST: i64 = 6;
 /// Default memory budget of the cache.
 pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
+/// Pictures drawn between two times a same frame is put back.
+const PUT_BACK_EVERY: u64 = 30;
 /// Decoders a single media can have.
 const LANES: usize = 4;
 /// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
@@ -204,6 +206,8 @@ struct Worker {
     lane: Lane,
     /// The frame at the target of its lane was there once.
     was_there: bool,
+    /// Picture for which it was last put back.
+    put_back: Option<u64>,
     /// Last picture this media was asked for.
     used: u64,
     request: Arc<(Mutex<Request>, Condvar)>,
@@ -333,7 +337,12 @@ impl FrameCache {
             // Other videos can push it out of the store while nothing moves, or
             // for a photo, whose target never changes: it is to be put back.
             // One that was never there may be unreadable, and is not insisted on.
-            let lost = worker.lane.target == target && worker.was_there && !is_there;
+            // Nor are photos that do not all fit, which would push each other out.
+            let rested = worker.put_back.is_none_or(|last| picture > last + PUT_BACK_EVERY);
+            let lost = worker.lane.target == target && worker.was_there && !is_there && rested;
+            if lost {
+                worker.put_back = Some(picture);
+            }
             worker.lane = Lane { target, picture };
             worker.used = picture;
             let (request, wake) = &*worker.request;
@@ -364,7 +373,15 @@ impl FrameCache {
             .ok();
         // Not used for any picture yet.
         let used = self.picture.load(Ordering::Relaxed);
-        Worker { lane: Lane { target: 0, picture: u64::MAX }, was_there: false, used, request, info, thread }
+        Worker {
+            lane: Lane { target: 0, picture: u64::MAX },
+            was_there: false,
+            put_back: None,
+            used,
+            request,
+            info,
+            thread,
+        }
     }
 }
 
@@ -889,6 +906,7 @@ mod tests {
         for _ in 0..2 {
             lock(&cache.shared.store).insert(&Arc::from(Path::new("other.png")), &blank(0, DEFAULT_BUDGET));
             assert!(lock(&cache.shared.store).peek(&path, 0).is_none());
+            (0..=PUT_BACK_EVERY).for_each(|_| cache.next_picture());
             wait_for(&cache, &path, secs(1.0), false, 0);
         }
         drop(cache);
