@@ -16,7 +16,7 @@ use vegars_render::{ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
 use crate::editor::Editor;
-use crate::render_checks::missing_files;
+use crate::render_checks::{missing_files, needs_unread_sound};
 use crate::render_queue::{same_file, RenderQueue};
 use crate::theme;
 
@@ -336,8 +336,9 @@ impl RenderDialog {
         // What was read from a file of that name would be shown instead.
         let known = editor.library.get(&path).is_some();
         let previous = self.path.replace(path.clone());
-        let blocker =
-            self.blocker(editor, has_gpu, false).or(known.then_some("Ce fichier a déjà servi : changez de nom"));
+        let blocker = self
+            .blocker(editor, has_gpu, Some((&events.project, events.range)))
+            .or(known.then_some("Ce fichier a déjà servi : changez de nom"));
         self.path = previous;
         if let Some(reason) = blocker {
             editor.status = format!("Précomposer : {reason}");
@@ -359,12 +360,17 @@ impl RenderDialog {
         self.queue.push(request, Some(events));
     }
 
-    /// Why the render cannot be asked for, if it cannot.
-    fn blocker(&self, editor: &Editor, has_gpu: bool, empty: bool) -> Option<&'static str> {
+    /// Why the render of a project over a range cannot be asked for, if it cannot.
+    fn blocker(
+        &self,
+        editor: &Editor,
+        has_gpu: bool,
+        wanted: Option<(&Project, (Time, Time))>,
+    ) -> Option<&'static str> {
         let Some(path) = &self.path else { return Some("Choisissez un fichier de sortie") };
         if !has_gpu {
             Some("Le rendu a besoin du GPU, qui n'est pas disponible")
-        } else if empty {
+        } else if wanted.is_none() {
             Some("Le projet est vide")
         } else if self.queue.writes_to(path) {
             Some("Ce fichier est déjà dans la file : choisissez-en un autre")
@@ -372,7 +378,7 @@ impl RenderDialog {
             Some("Ce fichier est un média du projet : le rendu l'effacerait")
         } else if editor.library.is_busy() {
             Some("Analyse audio des médias en cours, patientez")
-        } else if editor.project.media.iter().any(|media| editor.library.is_incomplete(&media.path)) {
+        } else if wanted.is_some_and(|(project, range)| needs_unread_sound(editor, project, range)) {
             Some("Un son n'a pas pu être lu jusqu'au bout : rouvrez le projet pour réessayer")
         } else {
             None
@@ -469,7 +475,7 @@ impl RenderDialog {
         );
         ui.separator();
 
-        let blocker = self.blocker(editor, has_gpu, range.is_none());
+        let blocker = self.blocker(editor, has_gpu, range.map(|range| (&editor.project, range)));
         if self.doubts.is_empty() {
             ui.horizontal(|ui| {
                 let text = if self.queue.is_busy() { "Ajouter à la file" } else { "Rendre" };
@@ -580,10 +586,12 @@ mod tests {
         let mut editor = Editor::default();
         editor.project.add_media("C:/rushes/Prise.mp4", Time::from_secs(5), None, []);
         let mut dialog = RenderDialog { path: Some("c:\\rushes\\prise.mp4".into()), ..Default::default() };
-        assert!(dialog.blocker(&editor, true, false).unwrap().contains("média du projet"));
+        let wanted = Some((&editor.project, (Time::ZERO, Time::from_secs(5))));
+        assert!(dialog.blocker(&editor, true, wanted).unwrap().contains("média du projet"));
         dialog.path = Some("C:/rushes/film.mp4".into());
-        assert_eq!(dialog.blocker(&editor, true, false), None);
-        assert!(dialog.blocker(&editor, false, false).unwrap().contains("GPU"));
+        assert_eq!(dialog.blocker(&editor, true, wanted), None);
+        assert!(dialog.blocker(&editor, true, None).unwrap().contains("vide"));
+        assert!(dialog.blocker(&editor, false, wanted).unwrap().contains("GPU"));
     }
 
     #[test]
