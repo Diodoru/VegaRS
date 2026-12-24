@@ -399,6 +399,17 @@ impl RenderDialog {
         }
     }
 
+    /// Start the render, unless there is something the user was not told yet:
+    /// the regions may have changed since they were.
+    fn ask(&mut self, editor: &mut Editor, settings: ExportSettings, parts: Vec<Part>) {
+        let doubts = self.find_doubts(editor, &parts);
+        if doubts.iter().all(|doubt| self.doubts.contains(doubt)) {
+            self.start(editor, settings, parts);
+        } else {
+            self.doubts = doubts;
+        }
+    }
+
     /// Add a render of each part to the queue.
     fn start(&mut self, editor: &mut Editor, settings: ExportSettings, parts: Vec<Part>) {
         self.doubts.clear();
@@ -507,10 +518,7 @@ impl RenderDialog {
                     ui.label(RichText::new(reason).color(theme::TEXT_DIM).small());
                 }
                 if start.clicked() {
-                    self.doubts = self.find_doubts(editor, &parts);
-                    if self.doubts.is_empty() {
-                        self.start(editor, settings, parts);
-                    }
+                    self.ask(editor, settings, parts);
                 }
             });
         } else {
@@ -520,7 +528,7 @@ impl RenderDialog {
             ui.horizontal(|ui| {
                 let sure = ui.add_enabled(blocker.is_none(), egui::Button::new("Rendre quand même"));
                 if sure.clicked() {
-                    self.start(editor, settings, parts);
+                    self.ask(editor, settings, parts);
                 } else if ui.button("Annuler").clicked() {
                     self.doubts.clear();
                 }
@@ -683,6 +691,29 @@ mod tests {
         run(&mut editor, "autre.mp4", true);
         assert!(editor.status.contains("ont changé"), "{}", editor.status);
         assert!(editor.project.media.is_empty() && dir.join("autre.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_not_listed_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("vegars-listed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "a render").unwrap();
+            Part { path, range: (Time::ZERO, Time::from_secs(1)) }
+        };
+        let (first, second) = (part("film - 01.mp4"), part("film - 02.mp4"));
+        let mut editor = Editor::default();
+        let mut dialog = RenderDialog { path: Some(dir.join("film.mp4")), ..Default::default() };
+        let settings = dialog.encoding.settings(dialog.preset, &editor.project);
+        dialog.ask(&mut editor, settings, vec![first.clone()]);
+        assert!(dialog.doubts.len() == 1 && !dialog.queue.is_busy());
+        // A region was added before the user agreed.
+        dialog.ask(&mut editor, settings, vec![first.clone(), second.clone()]);
+        assert!(dialog.doubts[0].contains("film - 02.mp4") && !dialog.queue.is_busy());
+        dialog.ask(&mut editor, settings, vec![first, second]);
+        assert!(dialog.doubts.is_empty() && dialog.queue.is_busy());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
