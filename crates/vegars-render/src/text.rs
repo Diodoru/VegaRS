@@ -48,6 +48,11 @@ fn font_file(path: &Path) -> Option<FontArc> {
         .clone()
 }
 
+/// Whether the font chosen for a title cannot be read: another stands in for it.
+pub(crate) fn lacks_font(spec: &TextSpec) -> bool {
+    spec.style.font.as_deref().is_some_and(|path| font_file(path).is_none())
+}
+
 /// Forget the fonts that could not be read, for them to be tried again.
 pub(crate) fn retry_failed_fonts() {
     font_files().retain(|_, font| font.is_some());
