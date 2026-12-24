@@ -66,12 +66,17 @@ pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> M
     }
 }
 
-/// Bring the audio streams listed for a file already in the pool in line
-/// with what the file holds: projects saved by earlier versions only list
-/// one of them.
+/// Bring what is listed for a file already in the pool in line with what the
+/// file holds: projects saved by earlier versions only list one of its audio
+/// streams, and no duration for a recording that does not tell it.
 pub fn refresh_media(project: &mut Project, path: &Path, info: &MediaInfo) {
-    for media in project.media.iter_mut().filter(|media| media.path == path && media.audio != info.audio) {
-        Arc::make_mut(media).audio = info.audio.clone();
+    for media in project.media.iter_mut().filter(|media| media.path == path) {
+        if media.audio != info.audio {
+            Arc::make_mut(media).audio = info.audio.clone();
+        }
+        if media.duration == Time::ZERO && info.duration > Time::ZERO {
+            Arc::make_mut(media).duration = info.duration;
+        }
     }
 }
 
@@ -356,6 +361,15 @@ mod tests {
 
         assert_eq!(project.media[0].audio.len(), 2);
         assert_eq!(project.media[0].audio[1].title.as_deref(), Some("Micro"));
+    }
+
+    #[test]
+    fn a_recording_once_taken_for_a_still_gets_its_duration() {
+        let mut project = Project::new("test");
+        let path = Path::new("crashed.mkv");
+        project.add_media(path, Time::ZERO, None, None);
+        refresh_media(&mut project, path, &info(true, true));
+        assert_eq!(project.media[0].duration, Time::from_secs(12));
     }
 
     #[test]
