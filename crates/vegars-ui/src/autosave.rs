@@ -158,9 +158,12 @@ impl Autosave {
         self.backed_up = Some(editor.project.clone());
         self.file = Some(path.clone());
         let (target, project) = (path.clone(), editor.project.clone());
+        // The folder of a project that is not there was renamed. Made again, the
+        // project would be saved in it, away from its files.
+        let makes_folder = editor.project_path.is_none();
         // The disk is not ours to wait for, nor those of the media.
         self.writer = Some(thread::spawn(move || {
-            if let Some(folder) = target.parent() {
+            if let Some(folder) = target.parent().filter(|_| makes_folder) {
                 std::fs::create_dir_all(folder)?;
             }
             persist::save(&project, &target).map_err(|error| match error {
@@ -330,6 +333,24 @@ mod tests {
         std::fs::rename(&before, &after).unwrap();
         let restored = persist::load(backup_of(&after.join("film.vrs"))).unwrap();
         assert!(restored.files().iter().all(|file| file.is_file()), "{:?}", restored.files());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_does_not_bring_back_the_folder_of_a_project_that_was_renamed() {
+        let dir = temp_dir("renamed");
+        let file = dir.join("Voyage").join("film.vrs");
+        std::fs::create_dir_all(dir.join("Voyage")).unwrap();
+        let mut editor = Editor::default();
+        assert!(editor.save_project(file.clone()));
+        editor.add_track(vegars_core::TrackKind::Audio);
+        std::fs::rename(dir.join("Voyage"), dir.join("Voyage 2026")).unwrap();
+
+        let mut autosave = Autosave::new(Duration::ZERO, Instant::now());
+        autosave.back_up(&editor, None).unwrap();
+        autosave.wait();
+        assert!(autosave.problem().is_some());
+        assert!(!editor.save_project(file), "{}", editor.status);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
