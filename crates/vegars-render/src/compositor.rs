@@ -33,7 +33,7 @@ use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
 use crate::lut::Cube;
 use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
-use crate::text::{rasterize, retry_failed_fonts, whole_title, TextSpec};
+use crate::text::{lacks_font, rasterize, retry_failed_fonts, whole_title, TextSpec};
 
 /// Format of the intermediate targets.
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -225,8 +225,9 @@ pub struct Compositor {
     targets: Option<Targets>,
     /// Uploaded frames, keyed by the address of the frame they hold alive.
     frames: Vec<(Arc<VideoFrame>, Arc<Picture>)>,
-    /// Titles, most recently used last.
-    texts: Vec<(TextSpec, Arc<Picture>)>,
+    /// Titles, and whether each was drawn without its font; most recently used
+    /// last.
+    texts: Vec<(TextSpec, bool, Arc<Picture>)>,
     /// Last frame drawn for each media, shown while the next one is decoding;
     /// most recently used last.
     last: Vec<(MediaId, Arc<VideoFrame>)>,
@@ -542,17 +543,22 @@ impl Compositor {
     }
 
     fn text_picture(&mut self, spec: TextSpec, grown: [f32; 2]) -> Arc<Picture> {
-        let known = self.texts.iter().position(|(cached, picture)| *cached == spec && picture.grown == grown);
-        let known = known.map(|index| self.texts.remove(index).1);
+        // Its font may be back since it was drawn.
+        let lacking = lacks_font(&spec);
+        let known = self
+            .texts
+            .iter()
+            .position(|(cached, lacked, picture)| *cached == spec && *lacked == lacking && picture.grown == grown);
+        let known = known.map(|index| self.texts.remove(index).2);
         let picture = known.unwrap_or_else(|| Arc::new(self.rgba_picture(&rasterize(&spec), grown)));
-        self.texts.push((spec, Arc::clone(&picture)));
+        self.texts.push((spec, lacking, Arc::clone(&picture)));
         picture
     }
 
     /// The titles it keeps, by the address of their pictures.
     #[cfg(test)]
     pub(crate) fn kept_titles(&self) -> Vec<*const ()> {
-        self.texts.iter().map(|(_, picture)| Arc::as_ptr(picture).cast()).collect()
+        self.texts.iter().map(|(.., picture)| Arc::as_ptr(picture).cast()).collect()
     }
 
     /// The LUT in the file at `path`, read the first time it is asked for.
@@ -581,8 +587,6 @@ impl Compositor {
         let is_current = |path: &Path, lut: &LutTexture| stamp(path).is_none_or(|now| lut.stamp == Some(now));
         self.luts.retain(|path, lut| lut.as_ref().is_some_and(|lut| is_current(path, lut)));
         retry_failed_fonts();
-        // Another font may stand in for theirs.
-        self.texts.retain(|(spec, _)| spec.style.font.is_none());
     }
 
     /// Run one pass: draw with `pipeline` into `target`, reading up to three textures.

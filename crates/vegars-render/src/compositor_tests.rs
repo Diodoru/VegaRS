@@ -627,6 +627,35 @@ fn titles_are_kept_from_a_picture_to_the_next_however_many() {
 }
 
 #[test]
+fn titles_are_drawn_again_only_when_their_font_comes_back() {
+    let Some((device, queue)) = device() else { return };
+    let Some(font) = crate::fonts::system_fonts().into_iter().next() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(64, 36);
+    let path = std::env::temp_dir().join(format!("vegars-font-back-{}.ttf", std::process::id()));
+    let titles = [&font.path, &path].map(|path| {
+        let mut layer = title("Titre", 0.5);
+        let LayerContent::Text { style, .. } = &mut layer.content else { unreachable!() };
+        style.font = Some(path.clone());
+        track(vec![layer])
+    });
+    let scene = Scene { tracks: titles.into() };
+    let mut kept = || {
+        compositor.retry_failed();
+        compositor.render(&scene, &mut Frames::default(), 1.0);
+        compositor.kept_titles()
+    };
+    let drawn = kept();
+    assert_eq!(drawn.len(), 2);
+    assert_eq!(kept(), drawn, "nothing is back");
+    std::fs::copy(&font.path, &path).unwrap();
+    let again = kept();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(again.len(), 3, "one more, with its font");
+    assert_eq!(again[1], drawn[0]);
+}
+
+#[test]
 fn resizing_reports_when_the_output_texture_changes() {
     let Some((device, queue)) = device() else { return };
     let mut compositor = Compositor::new(device, queue);
