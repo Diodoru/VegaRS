@@ -169,7 +169,9 @@ pub fn paste_events(
     // Once everything is in place: rippling after each event would push the
     // ones pasted before it.
     if let Some(ripple) = ripple::targets(project, &targets).filter(|_| ripple::holds_footage(project, &pasted)) {
-        ripple::shift_after(project, &ripple, at, clipboard.duration(), &pasted.iter().copied().collect());
+        ripple::with_whole_clips(project, &pasted, |project| {
+            ripple::shift_after(project, &ripple, at, clipboard.duration(), &pasted.iter().copied().collect());
+        });
     }
     Ok(pasted)
 }
