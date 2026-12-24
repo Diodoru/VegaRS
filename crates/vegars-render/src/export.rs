@@ -312,6 +312,10 @@ fn render_to_file(
     }
     let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
     let mut audio_written: u64 = 0;
+    // The last picture can go past the end of the range. The sound stops there,
+    // but it is not faded out for nothing: a loop has to go on from its end.
+    let sound_length = ((request.range.1 - start).as_secs_f64() * audio_rate).round() as u64;
+    let goes_past = (total as f64 / settings.frame_rate.as_f64() * audio_rate).round() as u64 > sound_length + 1;
 
     // The pictures are encoded a few frames after they are drawn, the time
     // for them to come back from the GPU. Encoding takes as long as all the
@@ -347,6 +351,13 @@ fn render_to_file(
             let block_start = sound_start + audio_written as f64 / audio_rate;
             let seconds = 1.0 / audio_rate;
             mixer.mix(&project, &sources, Some(&stretched), block_start, seconds, &mut step.sound);
+            if goes_past {
+                for (index, frame) in (audio_written..).zip(step.sound.as_chunks_mut::<2>().0) {
+                    // Over a millisecond, not to end with a click.
+                    let level = (sound_length.saturating_sub(index) as f32 / 48.0).min(1.0);
+                    *frame = frame.map(|sample| sample * level);
+                }
+            }
             audio_written = audio_due;
             if steps.send(step).is_err() {
                 // It failed: the reason is told below.
@@ -639,6 +650,26 @@ mod tests {
         let [left, right] = levels("left.mp4", Channels::Left, false);
         assert!(left > 0.35 && (left - right).abs() < 0.02, "{left} {right}");
         assert!(levels("muted.mp4", Channels::Both, true).iter().all(|level| *level < 0.001));
+    }
+
+    #[test]
+    fn a_range_that_ends_within_a_picture_has_no_sound_of_what_follows() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("tail.mp4");
+        // 11 pictures at 25 per second are 13.2 at 30: 14 are written.
+        request.settings.frame_rate = FrameRate::FPS_30;
+        request.range.1 = Time::from_frames(11, FrameRate::FPS_25);
+        let event = request.project.tracks[1].events[0].id;
+        request.project.event_mut(event).unwrap().start = request.range.1;
+        assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        let mut loudest = 0;
+        vegars_media::decode::decode_audio(&request.path, |block| {
+            loudest = block.iter().fold(loudest, |loudest, sample| loudest.max(sample.unsigned_abs()));
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&request.path).unwrap();
+        assert!(loudest < 100, "the next clip is heard: {loudest} of 32768");
     }
 
     #[test]
