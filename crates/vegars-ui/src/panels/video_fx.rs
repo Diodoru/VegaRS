@@ -1003,6 +1003,18 @@ mod tests {
     }
 
     #[test]
+    fn the_level_of_the_highlights_is_set_with_its_slider() {
+        let mut tab = Driven::new(|_| {});
+        let rail = tab.rails[13];
+        // From 0 to 4, along the rail.
+        for (x, wanted) in [(0.25, 1.0), (0.5, 2.0), (0.75, 3.0)] {
+            tab.click(rail.lerp_inside(vec2(x, 0.5)));
+            let level = tab.event().fx.wheels.gain[0];
+            assert!((level - wanted).abs() < 0.4, "{level} instead of {wanted}");
+        }
+    }
+
+    #[test]
     fn a_number_is_an_undo_step_once_it_is_typed() {
         let mut tab = Driven::new(|_| {});
         for (index, (name, get)) in SLIDERS.iter().enumerate() {
