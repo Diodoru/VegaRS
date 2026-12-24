@@ -9,7 +9,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Once, OnceLock};
 
-use egui::{Grid, RichText, Slider, TextEdit, Ui};
+use egui::{Grid, RichText, TextEdit, Ui};
 use std::time::Instant;
 
 use vegars_core::{
@@ -19,6 +19,7 @@ use vegars_core::{
 use vegars_render::FontEntry;
 
 use crate::editor::Editor;
+use crate::panels::edit_slider;
 use crate::panels::keys::{self, KeyAction, Keys};
 use crate::panels::looks::{self, gesture_key, Grading};
 use crate::theme;
@@ -215,9 +216,8 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             ui.label(control.label);
             let shown = (control.get)(&current);
             let mut value = shown;
-            let slider = Slider::new(&mut value, control.range.0..=control.range.1)
+            let slider = edit_slider(&mut value, control.range.0..=control.range.1, 1)
                 .suffix(control.suffix)
-                .max_decimals(1)
                 .logarithmic(control.logarithmic);
             let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
             if response.double_clicked() {
@@ -414,9 +414,8 @@ fn grading(ui: &mut Ui, editor: &mut Editor, grading: &Grading, now: Instant) {
             ui.label(control.label);
             let shown = (control.get)(current);
             let mut value = shown;
-            let slider = Slider::new(&mut value, control.range.0..=control.range.1)
+            let slider = edit_slider(&mut value, control.range.0..=control.range.1, 2)
                 .suffix(control.suffix)
-                .max_decimals(2)
                 .trailing_fill(true);
             let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
             if response.double_clicked() {
@@ -517,7 +516,7 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
                 font_picker(ui, &mut style.font);
                 ui.end_row();
                 ui.label("Taille");
-                finished |= ui.add(Slider::new(size, 0.02..=0.6).max_decimals(2)).drag_stopped();
+                finished |= ui.add(edit_slider(size, 0.02..=0.6, 2)).drag_stopped();
                 ui.end_row();
                 ui.label("Couleur");
                 ui.color_edit_button_srgba_unmultiplied(color);
@@ -530,28 +529,28 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
                 });
                 ui.end_row();
                 ui.label("Position X");
-                finished |= ui.add(Slider::new(&mut position[0], 0.0..=1.0).max_decimals(2)).drag_stopped();
+                finished |= ui.add(edit_slider(&mut position[0], 0.0..=1.0, 2)).drag_stopped();
                 ui.end_row();
                 ui.label("Position Y");
-                finished |= ui.add(Slider::new(&mut position[1], 0.0..=1.0).max_decimals(2)).drag_stopped();
+                finished |= ui.add(edit_slider(&mut position[1], 0.0..=1.0, 2)).drag_stopped();
                 ui.end_row();
                 ui.label("Contour");
                 ui.horizontal(|ui| {
-                    let width = Slider::new(&mut style.outline_width, 0.0..=0.25).max_decimals(3);
+                    let width = edit_slider(&mut style.outline_width, 0.0..=0.25, 3);
                     finished |=
                         ui.add(width).on_hover_text("Épaisseur, en fraction de la hauteur du texte").drag_stopped();
                     ui.color_edit_button_srgba_unmultiplied(&mut style.outline_color);
                 });
                 ui.end_row();
                 ui.label("Ombre portée");
-                let opacity = Slider::new(&mut style.shadow_opacity, 0.0..=1.0).max_decimals(2);
+                let opacity = edit_slider(&mut style.shadow_opacity, 0.0..=1.0, 2);
                 finished |= ui.add(opacity).on_hover_text("Opacité ; 0 pour aucune ombre").drag_stopped();
                 ui.end_row();
                 ui.label("Décalage X");
-                finished |= ui.add(Slider::new(&mut style.shadow_offset[0], -0.5..=0.5).max_decimals(2)).drag_stopped();
+                finished |= ui.add(edit_slider(&mut style.shadow_offset[0], -0.5..=0.5, 2)).drag_stopped();
                 ui.end_row();
                 ui.label("Décalage Y");
-                finished |= ui.add(Slider::new(&mut style.shadow_offset[1], -0.5..=0.5).max_decimals(2)).drag_stopped();
+                finished |= ui.add(edit_slider(&mut style.shadow_offset[1], -0.5..=0.5, 2)).drag_stopped();
                 ui.end_row();
             });
             let everywhere = "Appliquer cette apparence à tous les titres de la piste";
@@ -717,5 +716,98 @@ mod tests {
         editor.undo();
         assert!(editor.project.event(id).unwrap().fx.is_neutral());
         assert_eq!(editor.undo_label().as_deref(), Some("Générer des clips de test"));
+    }
+
+    /// Draw the panel a few times, without touching it.
+    fn look_at(editor: &mut Editor) {
+        let ctx = egui::Context::default();
+        for _ in 0..3 {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 2000.0)));
+            let input = egui::RawInput { screen_rect, ..Default::default() };
+            let shown = ctx.run_ui(input, |ui| show(ui, editor, Instant::now()));
+            shown.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn looking_at_the_effects_changes_nothing() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        editor.insert_generated(EventContent::default_text(), None, None);
+        let ids: Vec<EventId> = [0, 1].map(|track| editor.project.tracks[track].events[0].id).into();
+        // Values between two steps of the sliders, or beyond their ends.
+        let event = editor.project.event_mut(ids[0]).unwrap();
+        if let EventContent::Text { size, position, style, .. } = &mut event.content {
+            (*size, *position) = (0.0553, [0.3333, 0.8777]);
+            (style.outline_width, style.shadow_opacity, style.shadow_offset) = (0.0123, 0.777, [0.0678, -0.0678]);
+        }
+        let lut = editor.project.add_lut("a.cube".into());
+        for id in &ids {
+            let event = editor.project.event_mut(*id).unwrap();
+            event.transform = Transform2D { position: [1.5, -0.12345], scale: [7.7777, 0.0777], rotation: 200.123 };
+            event.fx = VideoFx {
+                exposure: 0.12345,
+                blur: 1.23456,
+                lut: Some(vegars_core::LutUse { id: lut, amount: 0.12345 }),
+                ..Default::default()
+            };
+            event.fx.wheels.gamma = [1.12345, 1.0, 0.98765];
+            event.fx.key.enabled = true;
+            event.fx.key.tolerance = 0.12345;
+            event.fx.mask =
+                vegars_core::Mask { shape: vegars_core::MaskShape::Ellipse, feather: 0.01234, ..event.fx.mask };
+        }
+        editor.apply_with("before", |_| Ok(()));
+        let before = editor.project.clone();
+        for id in ids {
+            editor.select_only(id);
+            look_at(&mut editor);
+            assert!(editor.project == before);
+            assert_eq!(editor.undo_label().as_deref(), Some("before"));
+        }
+    }
+
+    /// A slider in a window, driven with the mouse and the keyboard.
+    fn drive(value: &mut f32, frames: Vec<Vec<egui::Event>>) {
+        let ctx = egui::Context::default();
+        for (index, events) in frames.into_iter().enumerate() {
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 100.0)));
+            let input = egui::RawInput { screen_rect, events, time: Some(index as f64 * 0.05), ..Default::default() };
+            let shown = ctx.run_ui(input, |ui| {
+                ui.add(edit_slider(value, 0.02..=0.6, 2));
+            });
+            shown.drop_without_applying_deltas();
+        }
+    }
+
+    #[test]
+    fn a_slider_changes_what_is_typed_or_dragged_and_nothing_else() {
+        use egui::{pos2, Event as Input, Key, Modifiers, PointerButton};
+        let button = |pos, pressed| {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            vec![Input::PointerMoved(pos), Input::PointerButton { pos, button, pressed, modifiers }]
+        };
+        let key = |key| {
+            let modifiers = Modifiers::NONE;
+            vec![Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]
+        };
+        // The number is at the right of the rail.
+        let (rail, number) = (pos2(60.0, 18.0), pos2(130.0, 18.0));
+        let click = [vec![], button(number, true), button(number, false), vec![]];
+
+        let mut value = 0.0553;
+        drive(&mut value, [click.to_vec(), vec![key(Key::Tab), vec![], vec![]]].concat());
+        assert_eq!(value, 0.0553, "clicked and left");
+        let typed = vec![vec![Input::Text("0.25".to_owned())], key(Key::Enter), vec![]];
+        drive(&mut value, [click.to_vec(), typed].concat());
+        assert_eq!(value, 0.25, "typed");
+        let drag = vec![
+            vec![],
+            button(rail, true),
+            vec![Input::PointerMoved(pos2(90.0, 18.0))],
+            button(pos2(90.0, 18.0), false),
+        ];
+        drive(&mut value, drag);
+        assert!(value > 0.4 && value <= 0.6, "dragged: {value}");
     }
 }
