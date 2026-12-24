@@ -156,12 +156,22 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                         ui.label(name);
                         let value = [current.lift, current.gamma, current.gain][index];
                         let mut changed = wheel(ui, value, reach);
-                        let (shown, point) = to_wheel(value);
+                        let (shown, mut point) = to_wheel(value);
                         let mut level = shown;
                         ui.spacing_mut().slider_width = 60.0;
                         // Not the gain, which goes down to zero: half the rail would be black.
                         let slider = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index == 1);
-                        if is_reset(&add_slider(ui, editor, slider)) {
+                        // On its way to 0.95, a level of 0 would take the tint away.
+                        let slider = add_slider(ui, editor, slider.update_while_editing(false));
+                        // So would a drag to an end of the rail and back: it keeps the tint it began with.
+                        let held = ui.scope_id().with("tint");
+                        if slider.drag_started() {
+                            ui.data_mut(|data| data.insert_temp(held, point));
+                        }
+                        if slider.dragged() || slider.drag_stopped() {
+                            point = ui.data(|data| data.get_temp(held)).unwrap_or(point);
+                        }
+                        if is_reset(&slider) {
                             level = neutral;
                         }
                         // Going through the wheel changes a balance by a hair.
