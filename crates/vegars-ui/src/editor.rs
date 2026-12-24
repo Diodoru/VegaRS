@@ -402,8 +402,9 @@ impl Editor {
         }
     }
 
-    /// The selection, if the cursor is on something it holds, edges included.
-    /// Otherwise the user has moved on: what is under the cursor counts.
+    /// What a trim acts on: the selection, if the cursor is on something it
+    /// holds, edges included. Otherwise the user has moved on: what is under
+    /// the cursor counts.
     fn selection_at(&self, at: Time) -> Vec<EventId> {
         let touched =
             |id: &EventId| self.project.event(*id).is_some_and(|event| event.start <= at && at <= event.end());
@@ -417,8 +418,13 @@ impl Editor {
     /// goes on to the right parts, for the next cut to act on the same tracks.
     pub fn split(&mut self, now: Instant) {
         let at = self.edit_point(now);
-        let selection = self.selection_at(at);
+        let mut selection = self.selection.clone();
         let mut cut = self.cut_by(at, &selection);
+        if cut.is_empty() {
+            // At the edge of the selected clip too: cutting the others loses nothing.
+            selection = self.project.events_at(at);
+            cut = self.cut_by(at, &selection);
+        }
         // Inside a crossfade, they only become shorter.
         cut.retain(|id| ops::covered_part(&self.project, *id, at).is_none());
         let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
@@ -1655,13 +1661,8 @@ mod tests {
     }
 
     #[test]
-    fn at_the_edge_of_the_selected_clip_the_others_are_left_alone() {
+    fn at_the_edge_of_the_selected_clip_the_others_are_cut_but_not_trimmed() {
         let now = Instant::now();
-        let commands: [fn(&mut Editor, Instant); 3] = [
-            |editor, now| editor.split(now),
-            |editor, now| editor.trim_to_cursor(now, true),
-            |editor, now| editor.trim_to_cursor(now, false),
-        ];
         // On a frame, and between two frames, closer to the one before or after.
         for cut in [12.32, 12.335, 12.345] {
             let (mut editor, ids) = editor_with_takes(&[(0.0, cut), (cut, 10.0)]);
@@ -1673,20 +1674,28 @@ mod tests {
                 length: secs(60.0),
                 source_offset: Time::ZERO,
             };
-            editor.project.add_event(music, spec).unwrap();
+            let music = editor.project.add_event(music, spec).unwrap();
             editor.go_to_cut(now, true);
             let before = editor.project.clone();
-            for selected in ids {
+            for selected in [ids[0], ids[1]] {
                 editor.select_only(selected);
-                for command in commands {
-                    command(&mut editor, now);
+                for start in [true, false] {
+                    editor.trim_to_cursor(now, start);
                     assert!(editor.project == before, "{cut}: {}", editor.status);
                 }
+                editor.split(now);
+                assert_eq!(editor.project.event(music).unwrap().end(), secs(cut), "{}", editor.status);
+                assert_eq!(editor.project.all_events().count(), 4);
+                assert_eq!(editor.selection(), [selected]);
+                editor.undo();
             }
-            // Nothing is selected: the music is cut.
-            editor.clear_selection();
+            // Inside the selected clip, it is cut alone, then the others with a second S.
+            editor.cursor = secs(5.0);
+            editor.select_only(ids[0]);
             editor.split(now);
-            assert_eq!(editor.project.all_events().count(), 4);
+            assert_eq!(editor.project.event(music).unwrap().end(), secs(60.0));
+            editor.split(now);
+            assert_eq!(editor.project.event(music).unwrap().end(), secs(5.0), "{}", editor.status);
         }
     }
 
