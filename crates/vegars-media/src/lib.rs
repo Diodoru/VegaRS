@@ -8,6 +8,7 @@
 //! - [`mixer`] and [`engine`]: real-time audio mix and output (cpal), whose
 //!   sample counter is the master clock of playback.
 
+pub(crate) mod ahead;
 pub mod chunks;
 pub mod color;
 pub mod decode;
