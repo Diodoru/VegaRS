@@ -79,9 +79,10 @@ pub struct VegarsApp {
     to_open: Vec<PathBuf>,
     /// The audio outputs, listed when their menu opens.
     outputs: Option<Vec<OutputDevice>>,
-    /// Tells other VegaRS windows that this one is running. `None` while another
-    /// one that was there before does.
-    instance: Option<InstanceLock>,
+    /// Tells other VegaRS windows that this one is running. A window that starts
+    /// without it must not take it later: the next one to start would no longer
+    /// offer the work of a window that crashed.
+    _instance: Option<InstanceLock>,
 }
 
 impl VegarsApp {
@@ -163,7 +164,7 @@ impl VegarsApp {
             collector: Collector::default(),
             collecting: false,
             outputs: None,
-            instance,
+            _instance: instance,
         }
     }
 
@@ -189,11 +190,6 @@ impl VegarsApp {
     /// Write the configuration when it changed; checked every few seconds.
     fn sync_config(&mut self, now: Instant, force: bool) {
         if force || self.config_store.is_due(now) {
-            if self.instance.is_none() {
-                // Once the window that had it is closed, the next one to start would
-                // take the backups of this one for those of a crash.
-                self.instance = recovery::lock_instance(config::config_dir().as_deref());
-            }
             self.collect_config();
             self.config_store.save_if_changed(&self.config, now);
         }
@@ -805,7 +801,6 @@ impl eframe::App for VegarsApp {
             self.leaving = None;
             self.leave(Leave::Quit, ctx, now);
         }
-        self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
     }
@@ -1027,20 +1022,24 @@ mod tests {
     }
 
     #[test]
-    fn the_work_of_a_window_still_open_is_not_taken_for_that_of_a_crash() {
-        let bench = Bench::new("windows");
-        let (first, mut second) = (bench.start(), bench.start());
-        second.editor.add_marker(Instant::now());
-        second.autosave.back_up(&second.editor, config::config_dir().as_deref()).unwrap();
-        second.autosave.wait();
-        drop(first);
-        // The other one goes on, minimised.
-        second.config_store = ConfigStore::open(None, Instant::now() - Duration::from_secs(10)).0;
-        run_minimised(&mut second);
-        assert!(!bench.start().recovery.is_open());
-        // Until it stops without closing.
-        drop(second);
-        assert!(bench.start().recovery.is_open());
+    fn the_work_of_a_window_that_crashed_is_offered_while_another_one_is_open() {
+        // It was there first, or it came after the other one.
+        for came_after in [false, true] {
+            let bench = Bench::new("windows");
+            let (mut crashed, mut open) = (bench.start(), bench.start());
+            if came_after {
+                crashed.save_on_exit();
+                drop(crashed);
+                open.sync_config(Instant::now(), true);
+                crashed = bench.start();
+            }
+            crashed.editor.add_marker(Instant::now());
+            crashed.autosave.back_up(&crashed.editor, config::config_dir().as_deref()).unwrap();
+            crashed.autosave.wait();
+            drop(crashed);
+            open.sync_config(Instant::now(), true);
+            assert!(bench.start().recovery.is_open(), "came after: {came_after}");
+        }
     }
 
     #[test]
