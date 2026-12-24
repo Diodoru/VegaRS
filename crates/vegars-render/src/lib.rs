@@ -17,6 +17,7 @@ pub mod lut;
 pub mod readback;
 pub mod scene;
 pub mod scopes;
+pub mod snapshot;
 pub mod text;
 
 pub use compositor::{headless_device, Compositor, FrameSource, OUTPUT_FORMAT};
