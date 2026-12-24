@@ -77,7 +77,17 @@ impl Search<'_> {
     }
 
     fn similarity(&self, a: i64, b: i64) -> f32 {
-        self.segment(a).iter().zip(self.segment(b)).step_by(STRIDE).map(|(a, b)| a * b).sum()
+        // Nearly all the time goes here. Several sums at once are several times
+        // faster than one, where each addition waits for the one before.
+        const SUMS: usize = 8;
+        let [a, b] = [a, b].map(|from| self.segment(from).as_chunks::<{ SUMS * STRIDE }>().0);
+        let mut sums = [0.0; SUMS];
+        for (a, b) in a.iter().zip(b) {
+            for (index, sum) in sums.iter_mut().enumerate() {
+                *sum += a[index * STRIDE] * b[index * STRIDE];
+            }
+        }
+        sums.iter().sum()
     }
 
     /// The position near `ideal` whose content is most similar to what
