@@ -325,6 +325,17 @@ impl Event {
         self.source_offset += skipped.scale(self.rate);
     }
 
+    /// Start at `start`, before its end, what is left of the event showing the same
+    /// thing at the same time.
+    pub(crate) fn cut_start(&mut self, start: Time) {
+        let delta = start - self.start;
+        self.skip_source(delta);
+        self.slice_envelope(delta, self.length);
+        self.length -= delta;
+        self.start = start;
+        self.clamp_fades();
+    }
+
     /// Duration of source media covered by the event at a constant speed.
     pub fn source_span(&self) -> Time {
         self.length.scale(self.rate)

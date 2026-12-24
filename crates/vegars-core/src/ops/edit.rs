@@ -1,12 +1,12 @@
 //! Mouse-driven event edits: move, trim, time-stretch and fade handles.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::event::{Channels, Event, MAX_RATE, MIN_RATE};
 use crate::fade::FadeCurve;
-use crate::ids::{EventId, TrackId};
+use crate::ids::{EventId, GroupId, TrackId};
 use crate::ops::ripple::{self, Gap};
 use crate::project::Project;
 use crate::time::Time;
@@ -51,7 +51,9 @@ pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_de
     let affected: Vec<TrackId> = moves.iter().map(|m| project.tracks[m.1].id).collect();
     if let Some(targets) = ripple::targets(project, &affected).filter(|_| ripple::holds_footage(project, &ids)) {
         let moved: HashSet<EventId> = ids.iter().copied().collect();
-        ripple::shift_after(project, &targets, pivot, delta, &moved);
+        ripple::with_whole_clips(project, &ids, |project| {
+            ripple::shift_after(project, &targets, pivot, delta, &moved);
+        });
     }
 
     for (id, source, target, start) in moves {
@@ -71,12 +73,7 @@ pub fn trim_event_start(project: &mut Project, id: EventId, new_start: Time) -> 
     if new_start < Time::ZERO || new_start >= event.end() {
         return Err(EditError::InvalidLength);
     }
-    let delta = new_start - event.start;
-    event.skip_source(delta);
-    event.slice_envelope(delta, event.length);
-    event.length -= delta;
-    event.start = new_start;
-    event.clamp_fades();
+    event.cut_start(new_start);
     track.sort_events();
     Ok(())
 }
@@ -285,8 +282,7 @@ fn anchor(event: &Event) -> Time {
 /// even when they do not start or end together.
 pub(crate) fn play_as_one(project: &mut Project, clips: &[Vec<(TrackId, Event)>], ids: &[EventId]) {
     let along = |a: &Event, b: &Event| {
-        let same_speed = (a.rate - b.rate).abs() < 1e-9 && a.velocity.is_empty() && b.velocity.is_empty();
-        a.media.is_some() && a.media == b.media && a.reversed == b.reversed && same_speed
+        a.media.is_some() && a.media == b.media && a.reversed == b.reversed && (a.rate - b.rate).abs() < 1e-9
     };
     let shared = |a: &Event, b: &Event| a.end().min(b.end()) - a.start.max(b.start);
     for clip in clips {
@@ -334,24 +330,45 @@ pub fn set_channels(project: &mut Project, ids: &[EventId], channels: Channels) 
 
 /// Slip: move the content of the events (and of their group members) by
 /// `delta` on the timeline without moving or resizing the events. The source
-/// never slips before its beginning or, when the media is known, past its end.
+/// never slips before its beginning or, when the media is known, past its end:
+/// the picture and the sounds of a clip all stop with the first of them.
 pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditResult<()> {
     let ids = project.expand_groups(ids);
     if delta == Time::ZERO {
         return Err(EditError::NothingToDo("no slip"));
     }
-    let durations: Vec<Option<Time>> =
-        ids.iter().map(|id| project.media(project.event(*id)?.media?).map(|media| media.duration)).collect();
-    let mut durations = durations.into_iter();
-    for_each_event(project, &ids, |event| {
-        let shift = delta.scale(event.rate);
-        let wanted = if event.reversed { event.source_offset + shift } else { event.source_offset - shift };
-        let latest = match durations.next().flatten() {
-            Some(duration) => (duration - event.source_reach()).max(Time::ZERO),
-            None => Time::MAX,
-        };
-        event.source_offset = wanted.clamp(Time::ZERO, latest);
-    })
+    // How far each can go, both ways. A photo has nothing to slip.
+    let mut limits: HashMap<EventId, (Time, Time)> = HashMap::new();
+    let mut clips: HashMap<GroupId, (Time, Time)> = HashMap::new();
+    for id in &ids {
+        let event = project.event(*id).ok_or(EditError::EventNotFound(*id))?;
+        let duration = event.media.and_then(|media| project.media(media)).map(|media| media.duration);
+        if event.content.is_generated() || duration == Some(Time::ZERO) {
+            continue;
+        }
+        let latest = duration.map_or(Time::MAX, |duration| duration - event.source_reach()).max(event.source_offset);
+        let before = event.source_offset.max(Time::ZERO).scale(1.0 / event.rate);
+        let after = (latest - event.source_offset).scale(1.0 / event.rate);
+        let limit = if event.reversed { (-before, after) } else { (-after, before) };
+        limits.insert(*id, limit);
+        if let Some(group) = event.group.filter(|_| !project.ignore_groups) {
+            let clip = clips.entry(group).or_insert(limit);
+            *clip = (clip.0.max(limit.0), clip.1.min(limit.1));
+        }
+    }
+    let mut slipped = false;
+    for (id, own) in limits {
+        let event = project.event_mut(id)?;
+        let (least, most) = event.group.and_then(|group| clips.get(&group)).copied().unwrap_or(own);
+        let shift = delta.clamp(least, most).scale(event.rate);
+        slipped |= shift != Time::ZERO;
+        event.source_offset += if event.reversed { shift } else { -shift };
+    }
+    if slipped {
+        Ok(())
+    } else {
+        Err(EditError::NothingToDo("the content cannot go any further"))
+    }
 }
 
 pub(crate) fn for_each_event(
@@ -829,5 +846,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_clip_slips_as_one() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(12.0), None, None);
+        // The sound starts two seconds earlier, two seconds from the beginning.
+        let ids = [(video, 10.0, 5.0), (audio, 8.0, 3.0)].map(|(track, start, source)| {
+            let (start, length, source_offset) = (secs(start), secs(17.0) - secs(start), secs(source));
+            let spec = crate::EventSpec { name: "p".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        });
+        group_events(&mut project, &ids).unwrap();
+        let offsets = |project: &Project| ids.map(|id| project.event(id).unwrap().source_offset.as_secs_f64());
+        for (delta, expected) in [(4.0, [2.0, 0.0]), (1.0, [4.0, 2.0]), (-9.0, [5.0, 3.0])] {
+            let mut project = project.clone();
+            let slipped = slip_events(&mut project, &ids[..1], secs(delta));
+            assert_eq!(offsets(&project), expected, "by {delta}");
+            assert_eq!(slipped.is_ok(), expected != [5.0, 3.0]);
+        }
+        // Backwards, and on their own.
+        let mut reversed = project.clone();
+        reversed.event_mut(ids[0]).unwrap().reversed = true;
+        reversed.event_mut(ids[1]).unwrap().reversed = true;
+        slip_events(&mut reversed, &ids[..1], secs(-4.0)).unwrap();
+        assert_eq!(offsets(&reversed), [2.0, 0.0]);
+        project.ignore_groups = true;
+        slip_events(&mut project, &ids[..1], secs(4.0)).unwrap();
+        assert_eq!(offsets(&project), [1.0, 3.0]);
+    }
+
+    #[test]
+    fn a_velocity_envelope_does_not_put_the_sound_out_of_time() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let media = project.add_media("prise.mkv", secs(60.0), None, None);
+        let ids = [(video, 10.0, 5.0), (audio, 8.0, 3.0)].map(|(track, start, source)| {
+            let (start, length, source_offset) = (secs(start), secs(20.0) - secs(start), secs(source));
+            let spec = crate::EventSpec { name: "p".into(), media: Some(media), start, length, source_offset };
+            project.add_event(track, spec).unwrap()
+        });
+        group_events(&mut project, &ids).unwrap();
+        crate::ops::velocity::add_velocity(&mut project, &ids[..1]).unwrap();
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        for time in [10.0, 15.0, 19.0] {
+            let [picture, sound] = ids.map(|id| project.event(id).unwrap().source_time_at(secs(time)).as_secs_f64());
+            assert!((picture - sound).abs() < 1e-3, "{picture} and {sound} at {time}");
+        }
+    }
+
+    #[test]
+    fn what_follows_several_clips_moved_together_moves_once() {
+        let (mut project, track) = project_with_track();
+        let clips = [0.0, 5.0, 10.0].map(|start| add(&mut project, track, start, 5.0));
+        project.auto_ripple = true;
+        move_events(&mut project, &clips[..2], secs(2.0), 0).unwrap();
+        assert_eq!(clips.map(|id| span(&project, id).0), [2.0, 7.0, 12.0]);
     }
 }
