@@ -19,7 +19,7 @@
 //! 7. **luma**, **chroma** — for exports, `accum` converted to the two planes
 //!    the video encoders take, read back by [`crate::readback`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -48,11 +48,11 @@ const FRAME_BYTES: usize = 512 * 1024 * 1024;
 /// Memory for the last frame of each media, in bytes.
 const LAST_BYTES: usize = 256 * 1024 * 1024;
 
-/// Take out the first of `frames` until they fit in `budget`, or one is left.
-fn trim_to<T>(frames: &mut Vec<T>, budget: usize, frame: impl Fn(&T) -> &Arc<VideoFrame>) {
+/// Take out the first of `frames` until they fit in `budget`, or `least` are left.
+fn trim_to<T>(frames: &mut Vec<T>, budget: usize, least: usize, frame: impl Fn(&T) -> &Arc<VideoFrame>) {
     let mut bytes: usize = frames.iter().map(|entry| frame(entry).byte_size()).sum();
     let mut extra = 0;
-    while bytes > budget && extra + 1 < frames.len() {
+    while bytes > budget && extra + least < frames.len() {
         bytes -= frame(&frames[extra]).byte_size();
         extra += 1;
     }
@@ -498,7 +498,7 @@ impl Compositor {
         if self.frames.len() > FRAME_TEXTURES {
             self.frames.remove(0);
         }
-        trim_to(&mut self.frames, FRAME_BYTES, |(frame, _)| frame);
+        trim_to(&mut self.frames, FRAME_BYTES, 1, |(frame, _)| frame);
         picture
     }
 
@@ -672,15 +672,9 @@ impl Compositor {
                 Some((params, Some(picture), frame_aspect))
             }
             LayerContent::Media { media, source, reversed, turns } => {
-                let frame = match frames.frame(*media, *source, *reversed) {
-                    Some(frame) => {
-                        self.last.retain(|(id, _)| id != media);
-                        self.last.push((*media, Arc::clone(&frame)));
-                        trim_to(&mut self.last, LAST_BYTES, |(_, frame)| frame);
-                        frame
-                    }
-                    None => self.last.iter().find(|(id, _)| id == media).map(|(_, frame)| Arc::clone(frame))?,
-                };
+                let known = self.last.iter().position(|(id, _)| id == media).map(|index| self.last.remove(index).1);
+                let frame = frames.frame(*media, *source, *reversed).or(known)?;
+                self.last.push((*media, Arc::clone(&frame)));
                 let picture = self.frame_picture(&frame);
                 params.row0[3] = picture.mode;
                 params.yuv = picture.matrix;
@@ -759,6 +753,11 @@ impl Compositor {
         let Some(mut targets) = self.targets.take() else { return };
         let size = targets.size;
         frames.next_picture();
+        // Those of the previous picture are all kept: it may be the same one.
+        let shown: HashSet<MediaId> = scene.media().collect();
+        let least = self.last.iter().filter(|(id, _)| shown.contains(id)).count().max(1);
+        self.last.sort_by_key(|(id, _)| shown.contains(id));
+        trim_to(&mut self.last, LAST_BYTES, least, |(_, frame)| frame);
         let blur_radius = |fx: &VideoFx, amount: f32| fx.blur * blur_scale * amount;
 
         // Start from transparent black.

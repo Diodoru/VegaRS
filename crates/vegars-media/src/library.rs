@@ -223,13 +223,22 @@ impl MediaLibrary {
     pub fn refresh(&self) {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            let known: Vec<PathBuf> = lock(&shared.assets).keys().cloned().collect();
-            // One written a moment ago is still being recorded, or exported.
+            // One written a moment ago may still be being recorded, or exported:
+            // it is looked at again a little later, then the next time.
             let settled = |path: &PathBuf| {
                 stamp(path).and_then(|(_, date)| date.elapsed().ok()).is_some_and(|elapsed| elapsed >= SETTLED)
             };
-            for path in known.into_iter().filter(|path| shared.has_changed(path) && settled(path)) {
-                shared.start(path);
+            for _ in 0..2 {
+                let known: Vec<PathBuf> = lock(&shared.assets).keys().cloned().collect();
+                let changed = known.into_iter().filter(|path| shared.has_changed(path));
+                let (ready, waiting): (Vec<_>, Vec<_>) = changed.partition(settled);
+                for path in ready {
+                    shared.start(path);
+                }
+                if waiting.is_empty() {
+                    return;
+                }
+                thread::sleep(SETTLED + Duration::from_millis(500));
             }
         });
     }
