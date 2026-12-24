@@ -33,7 +33,7 @@ use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
 use crate::lut::Cube;
 use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
-use crate::text::{rasterize, retry_failed_fonts, TextSpec};
+use crate::text::{rasterize, retry_failed_fonts, whole_title, TextSpec};
 
 /// Format of the intermediate targets.
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -192,6 +192,9 @@ struct Picture {
     views: Vec<wgpu::TextureView>,
     mode: f32,
     aspect: f32,
+    /// How many times wider and higher than the frame it is, all around it, for
+    /// a title that goes out of it (see [`whole_title`]). 1 for the others.
+    grown: [f32; 2],
     matrix: [f32; 4],
     range: [f32; 4],
 }
@@ -515,6 +518,7 @@ impl Compositor {
                 PixelLayout::Nv12 => 3.0,
             },
             aspect: frame.width as f32 / frame.height.max(1) as f32,
+            grown: [1.0; 2],
             matrix: frame.matrix.coefficients(),
             range: [y_scale, y_offset, c_scale, 0.0],
         });
@@ -526,19 +530,21 @@ impl Compositor {
         picture
     }
 
-    fn rgba_picture(&self, image: &RgbaImage) -> Picture {
+    fn rgba_picture(&self, image: &RgbaImage, grown: [f32; 2]) -> Picture {
         Picture {
             views: vec![self.upload((image.width, image.height), OUTPUT_FORMAT, 4, &image.pixels)],
             mode: 1.0,
             aspect: image.width as f32 / image.height.max(1) as f32,
+            grown,
             matrix: [0.0; 4],
             range: [1.0, 0.0, 1.0, 0.0],
         }
     }
 
-    fn text_picture(&mut self, spec: TextSpec) -> Arc<Picture> {
-        let known = self.texts.iter().position(|(cached, _)| *cached == spec).map(|index| self.texts.remove(index).1);
-        let picture = known.unwrap_or_else(|| Arc::new(self.rgba_picture(&rasterize(&spec))));
+    fn text_picture(&mut self, spec: TextSpec, grown: [f32; 2]) -> Arc<Picture> {
+        let known = self.texts.iter().position(|(cached, picture)| *cached == spec && picture.grown == grown);
+        let known = known.map(|index| self.texts.remove(index).1);
+        let picture = known.unwrap_or_else(|| Arc::new(self.rgba_picture(&rasterize(&spec), grown)));
         self.texts.push((spec, Arc::clone(&picture)));
         picture
     }
@@ -703,7 +709,10 @@ impl Compositor {
                     style: style.clone(),
                     frame: targets.size,
                 };
-                let picture = self.text_picture(spec);
+                // What is out of the frame may be brought into it.
+                let still = layer.transform == Transform2D::default();
+                let (spec, grown) = if still { (spec, [1.0; 2]) } else { whole_title(spec) };
+                let picture = self.text_picture(spec, grown);
                 params.row0[3] = picture.mode;
                 Some((params, Some(picture), targets.aspect))
             }
@@ -728,9 +737,15 @@ impl Compositor {
     fn draw_layer(&mut self, targets: &Targets, layer: &Layer, frames: &mut dyn FrameSource, blur_scale: f32) -> bool {
         let Some((mut params, picture, aspect)) = self.layer_picture(layer, frames, targets) else { return false };
         let [[a, b, tx], [c, d, ty]] = pan_crop(&layer.transform, aspect, targets.aspect);
-        params = params.with_key(&layer.fx.key).with_mask(&layer.fx.mask, aspect);
-        params.row0[..3].copy_from_slice(&[a, b, tx]);
-        params.row1[..3].copy_from_slice(&[c, d, ty]);
+        // A larger picture goes out on every side: the mask stays where it is.
+        let grown @ [across, down] = picture.as_ref().map_or([1.0; 2], |picture| picture.grown);
+        let mut mask = layer.fx.mask;
+        mask.center = [0, 1].map(|axis| 0.5 + (mask.center[axis] - 0.5) / grown[axis]);
+        mask.size = [mask.size[0] / across, mask.size[1] / down];
+        mask.feather /= down;
+        params = params.with_key(&layer.fx.key).with_mask(&mask, aspect * across / down);
+        params.row0[..3].copy_from_slice(&[a * across, b * down, tx]);
+        params.row1[..3].copy_from_slice(&[c * across, d * down, ty]);
         let views: Vec<&wgpu::TextureView> = picture.iter().flat_map(|picture| picture.views.iter()).collect();
         let lut = layer.lut.as_deref().and_then(|path| self.lut(path));
         self.pass_with_lut(&self.content, &targets.layer.view, true, &params, &views, lut.as_deref());
