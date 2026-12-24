@@ -42,6 +42,10 @@ fn silences_of(editor: &Editor, event: &Event, settings: &Settings) -> Option<Ve
     let rate = f64::from(PCM_RATE);
     let frames = |time: Time| (time.as_secs_f64() * rate).round().max(0.0) as u64;
     let (from, to) = (frames(event.source_offset), frames(event.source_offset + event.source_span()));
+    // What could not be read of a file is not a silence.
+    if to > audio.pcm.frames() && editor.library.is_incomplete(&media.path) {
+        return None;
+    }
     // Peaks round a silence down by up to one of them at each end.
     let shortest = ((settings.shortest * event.rate * rate) as u64).saturating_sub(2 * BASE_FRAMES_PER_PEAK as u64);
     let level = 10_f32.powf(settings.threshold / 20.0);
@@ -303,14 +307,19 @@ mod tests {
         let path = std::env::temp_dir().join(format!("vegars-{name}-{}.wav", std::process::id()));
         wav(&path, &[(1.0, false), (2.0, true), (2.0, false), (1.0, true), (0.3, false), (1.0, true)]);
         let mut editor = Editor::default();
-        editor.import_media(path.clone(), Some(crate::import::Placement { at: secs(10.0), track_index: None }));
+        place(&mut editor, &path);
+        (editor, path)
+    }
+
+    /// Put the sound at `path` ten seconds into the timeline, once it is read.
+    fn place(editor: &mut Editor, path: &std::path::Path) {
+        editor.import_media(path.to_owned(), Some(crate::import::Placement { at: secs(10.0), track_index: None }));
         let deadline = Instant::now() + Duration::from_secs(20);
         while editor.project.all_events().count() == 0 || editor.library.is_busy() {
             assert!(Instant::now() < deadline, "{}", editor.status);
             editor.poll_media();
             std::thread::sleep(Duration::from_millis(5));
         }
-        (editor, path)
     }
 
     fn found(editor: &Editor, settings: &Settings) -> Vec<(f64, f64)> {
@@ -401,6 +410,38 @@ mod tests {
         // A sound that cannot be read is not taken for a silence.
         assert!(silences(&Editor::with_project(before.clone()), &before.tracks[1], &Settings::default()).is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    /// Windows refuses to read a locked file, as it does one on a lost drive.
+    #[cfg(windows)]
+    #[test]
+    fn what_could_not_be_read_is_not_a_silence() {
+        use std::sync::{Arc, Mutex};
+        let path = std::env::temp_dir().join(format!("vegars-unread-{}.wav", std::process::id()));
+        wav(&path, &[(30.0, true)]);
+        let mut editor = Editor::default();
+        // Locked by the thread that reads it, once it has started.
+        let lock = Arc::new(Mutex::new((0, None)));
+        let (held, locked) = (Arc::clone(&lock), path.clone());
+        editor.library.set_waker(move || {
+            let (woken, file) = &mut *held.lock().unwrap();
+            *woken += 1;
+            if *woken == 2 {
+                let opened = std::fs::File::open(&locked).unwrap();
+                opened.lock().unwrap();
+                *file = Some(opened);
+            }
+        });
+        place(&mut editor, &path);
+        lock.lock().unwrap().1.take();
+        std::fs::remove_file(&path).unwrap();
+        assert!(editor.library.is_incomplete(&path));
+        let track = &editor.project.tracks[1];
+        assert_eq!(silences(&editor, track, &Settings::default()), None);
+        // What was read can be told.
+        let mut read = track.clone();
+        Arc::make_mut(&mut read).events[0].length = secs(0.1);
+        assert_eq!(silences(&editor, &read, &Settings::default()), Some(Vec::new()));
     }
 
     #[test]
