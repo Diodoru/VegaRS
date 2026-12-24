@@ -195,7 +195,7 @@ fn extract(readers: &mut Vec<(PathBuf, VideoReader)>, key: &ThumbnailKey) -> Opt
     let position = match readers.iter().position(|(path, _)| *path == key.path) {
         Some(position) => position,
         None => {
-            readers.push((key.path.clone(), VideoReader::open(&key.path).ok()?));
+            readers.push((key.path.clone(), VideoReader::open_threaded(&key.path).ok()?));
             if readers.len() > OPEN_READERS {
                 readers.remove(0);
             }

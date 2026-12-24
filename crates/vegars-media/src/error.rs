@@ -19,6 +19,9 @@ pub enum MediaError {
         #[source]
         source: ffmpeg_next::Error,
     },
+    /// The thread that read it is gone.
+    #[error("reading {0} stopped unexpectedly")]
+    Stopped(PathBuf),
     #[error("{0} contains no video or audio stream")]
     NoStreams(PathBuf),
     #[error("{0} contains no audio stream")]
