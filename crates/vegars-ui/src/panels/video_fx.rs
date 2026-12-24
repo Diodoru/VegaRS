@@ -562,7 +562,8 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
         };
         editor.apply_live(edit, gesture_key(key, id));
     }
-    if finished {
+    // A press that takes the keyboard away from the text has begun something else.
+    if finished && !ui.input(|input| input.pointer.any_down()) {
         editor.end_live();
     }
 }
@@ -867,6 +868,14 @@ mod tests {
             event.fx.mask.shape = vegars_core::MaskShape::Ellipse;
             prepare(event);
             editor.select_only(id);
+            let driven = Self::showing(editor);
+            assert_eq!((driven.rails.len(), driven.numbers.len()), (SLIDERS.len(), SLIDERS.len()));
+            driven
+        }
+
+        /// What is selected in `editor`.
+        fn showing(mut editor: Editor) -> Self {
+            let id = editor.selection()[0];
             editor.apply_with("before", |_| Ok(()));
             let ctx = egui::Context::default();
             crate::theme::apply(&ctx);
@@ -875,8 +884,20 @@ mod tests {
             let (panels, rails, numbers) = (dock::Panels::default(), Vec::new(), Vec::new());
             let mut driven = Self { ctx, dock, panels, editor, id, sound: None, time: 0.0, rails, numbers };
             (0..3).for_each(|_| driven.frame(vec![]));
-            assert_eq!((driven.rails.len(), driven.numbers.len()), (SLIDERS.len(), SLIDERS.len()));
             driven
+        }
+
+        /// Open the window of the sound effects of a track that has a noise gate:
+        /// its rails and its numbers.
+        fn noise_gate(&mut self) -> [Vec<Rect>; 2] {
+            let before = [self.rails.clone(), self.numbers.clone()];
+            let track = self.editor.project.tracks.iter().find(|track| track.kind == TrackKind::Audio).unwrap().id;
+            self.editor.project.track_mut(track).unwrap().audio_fx.gate.enabled = true;
+            self.sound = Some(track);
+            (0..3).for_each(|_| self.frame(vec![]));
+            let mut now = [self.rails.clone(), self.numbers.clone()];
+            now.iter_mut().zip(before).for_each(|(now, before)| now.retain(|place| !before.contains(place)));
+            now
         }
 
         fn frame(&mut self, events: Vec<Input>) {
@@ -941,6 +962,13 @@ mod tests {
             self.frame(vec![]);
         }
 
+        /// Type in a field, without Enter, and drag a rail.
+        fn type_and_drag(&mut self, field: Pos2, rail: Rect) {
+            self.click(field);
+            self.frame(vec![Input::Text("0.3".to_owned())]);
+            self.drag(rail.lerp_inside(vec2(0.2, 0.5)), rail.lerp_inside(vec2(0.8, 0.5)), true);
+        }
+
         fn event(&self) -> &Event {
             self.editor.project.event(self.id).unwrap()
         }
@@ -979,12 +1007,7 @@ mod tests {
         let (stops, moves) = (drag(true), drag(false));
         assert!(moves == stops && moves.1 == 1 && moves.0[0] > 1.2, "{moves:?} instead of {stops:?}");
         // Nor does the tab cut what is done in a window.
-        let sound = tab.editor.project.tracks.iter().position(|track| track.kind == TrackKind::Audio).unwrap();
-        std::sync::Arc::make_mut(&mut tab.editor.project.tracks[sound]).audio_fx.gate.enabled = true;
-        tab.sound = Some(tab.editor.project.tracks[sound].id);
-        let rails = tab.rails.clone();
-        (0..3).for_each(|_| tab.frame(vec![]));
-        let threshold = *tab.rails.iter().find(|rail| !rails.contains(rail)).unwrap();
+        let threshold = tab.noise_gate()[0][0];
         tab.drag(threshold.lerp_inside(vec2(0.2, 0.5)), threshold.lerp_inside(vec2(0.8, 0.5)), false);
         assert_eq!(tab.steps(), 1);
     }
@@ -1041,6 +1064,28 @@ mod tests {
         }
         assert_eq!(tab.event().transform_keys.iter().map(|key| key.time).collect::<Vec<_>>(), [before, at]);
         assert_eq!(tab.event().fx_keys.iter().map(|key| key.time).collect::<Vec<_>>(), [before, at]);
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step_after_something_was_typed() {
+        let mut tab = Driven::new(|_| {});
+        for (number, rail) in [(5, 0), (5, 6), (15, 16), (19, 18), (13, 17)] {
+            tab.type_and_drag(tab.numbers[number].center(), tab.rails[rail]);
+            assert_eq!(tab.steps(), 2, "{}, then {}", SLIDERS[number].0, SLIDERS[rail].0);
+        }
+        let [rails, numbers] = tab.noise_gate();
+        tab.type_and_drag(numbers[0].center(), rails[1]);
+        assert_eq!(tab.steps(), 2, "noise gate");
+
+        // The text of a title is above its font and its size.
+        let mut editor = Editor::default();
+        editor.insert_generated(EventContent::default_text(), None, None);
+        let title = editor.project.all_events().next().unwrap().id;
+        editor.select_only(title);
+        let mut tab = Driven::showing(editor);
+        tab.type_and_drag(tab.rails[0].left_top() + vec2(20.0, -50.0), tab.rails[0]);
+        let is_typed = matches!(&tab.event().content, EventContent::Text { text, .. } if text.contains("0.3"));
+        assert!(is_typed && tab.steps() == 2);
     }
 
     #[test]
