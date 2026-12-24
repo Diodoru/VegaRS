@@ -23,6 +23,7 @@ use crate::precompositions::Precompositions;
 use crate::relink::Relinks;
 use crate::shortcut_keys::Keymap;
 use crate::snap;
+use crate::snapshot::Snapshots;
 use crate::thumbs::Thumbnails;
 use crate::timeline::view::TimelineView;
 use crate::transport::{Clock, Direction, PlaybackClock};
@@ -99,6 +100,10 @@ pub struct Editor {
     pending_imports: Vec<(PathBuf, Option<Placement>)>,
     /// Files being placed one after the other.
     pub(crate) sequence: Option<Sequence>,
+    /// Pictures saved from the monitor (see [`crate::snapshot`]).
+    pub snapshots: Snapshots,
+    /// The monitor shows the project without its effects, to compare.
+    pub without_effects: bool,
     /// Events being replaced with their render (see [`crate::precompositions`]).
     pub precompositions: Precompositions,
     /// Offline media being given another file (see [`crate::relink`]).
@@ -168,6 +173,8 @@ impl Editor {
             leave_request: None,
             pending_imports: Vec::new(),
             sequence: None,
+            snapshots: Snapshots::default(),
+            without_effects: false,
             precompositions: Precompositions::default(),
             relinks: Relinks::default(),
             adapt_to_first_video: true,

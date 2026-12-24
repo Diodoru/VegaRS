@@ -14,6 +14,7 @@ use vegars_media::{OutputDevice, ProxySize};
 use crate::panels::explorer::ExplorerView;
 use crate::panels::media::ViewMode;
 use crate::render_dialog::EncodingChoice;
+use crate::snapshot::SnapshotSettings;
 use serde::{Deserialize, Serialize};
 
 /// Number of panel layouts the user can save and recall.
@@ -39,6 +40,8 @@ pub struct UserConfig {
     pub layout: Option<String>,
     /// Arrangements saved by the user from the View menu.
     pub saved_layouts: [Option<String>; LAYOUT_SLOTS],
+    /// How pictures of the monitor are saved.
+    pub snapshots: SnapshotSettings,
     /// Preview with proxies, and their size.
     pub use_proxies: bool,
     pub proxy_size: ProxySize,
@@ -171,6 +174,7 @@ mod tests {
             export_encoding: EncodingChoice { encoder: Some("h264_nvenc".to_owned()), rate: RateChoice::Quality(23) },
             layout: Some("(tabs: [1, 2, 3])".to_owned()),
             saved_layouts: [None, Some("slot 2".to_owned()), None],
+            snapshots: SnapshotSettings { folder: Some("D:/miniatures".into()), ..Default::default() },
             use_proxies: true,
             proxy_size: ProxySize::P720,
             keep_project_settings: true,
