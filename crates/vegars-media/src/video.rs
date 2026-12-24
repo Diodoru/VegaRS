@@ -28,6 +28,37 @@ pub fn is_image_path(path: &Path) -> bool {
         .is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension.to_ascii_lowercase().as_str()))
 }
 
+/// Longest side of a frame, in pixels: what every graphics card can hold.
+pub const LARGEST_SIDE: u32 = 8192;
+
+/// A size that a frame can have, of the same shape as `size`.
+fn within_limits((width, height): (u32, u32)) -> (u32, u32) {
+    let longest = width.max(height);
+    if longest <= LARGEST_SIDE {
+        return (width, height);
+    }
+    let scaled = |side: u32| (u64::from(side) * u64::from(LARGEST_SIDE) / u64::from(longest)).max(1) as u32;
+    (scaled(width), scaled(height))
+}
+
+/// What FFmpeg makes of the colours of a video whose frames are in `format` when
+/// it converts them: `None` for no change.
+fn converted_colors(format: Pixel) -> Option<Option<ColorMatrix>> {
+    let (flags, components) = format.descriptor().map_or((0, 3), |format| {
+        // SAFETY: descriptors are static data of the library.
+        unsafe { ((*format.as_ptr()).flags, (*format.as_ptr()).nb_components) }
+    });
+    let has = |flag: i32| flags & u64::from(flag as u32) != 0;
+    let full =
+        matches!(format, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P | Pixel::YUVJ440P | Pixel::YUVJ411P);
+    if has(ffmpeg::ffi::AV_PIX_FMT_FLAG_RGB) || has(ffmpeg::ffi::AV_PIX_FMT_FLAG_PAL) {
+        Some(Some(ColorMatrix::Bt601))
+    } else {
+        // Grey, with or without alpha, is taken for full range.
+        (full || components <= 2).then_some(None)
+    }
+}
+
 /// How the planes of a frame are laid out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PixelLayout {
@@ -100,8 +131,12 @@ impl VideoFrame {
     }
 
     /// The frame as 8-bit RGBA, scaled down to fit `max_width` (nearest neighbour).
+    /// That of a very tall one is narrower still.
     pub fn to_rgba(&self, max_width: u32) -> RgbaImage {
+        const TALLEST: u64 = 2048;
         let width = self.width.min(max_width.max(1));
+        let narrowest = u64::from(self.width) * TALLEST / u64::from(self.height.max(1));
+        let width = u64::from(width).min(narrowest).max(1) as u32;
         let height = (u64::from(self.height) * u64::from(width) / u64::from(self.width.max(1))).max(1) as u32;
         let mut pixels = Vec::with_capacity((width * height * 4) as usize);
         for y in 0..height {
@@ -209,8 +244,9 @@ pub struct VideoReader {
     /// Indices from one frame to the next, usually.
     step: i64,
     still: bool,
-    /// Converter for the pixel formats the GPU does not handle directly.
-    scaler: Option<(Pixel, scaling::Context)>,
+    /// Converter for the pixel formats and the sizes the GPU does not handle
+    /// directly, with those it was made for.
+    scaler: Option<((Pixel, u32, u32), scaling::Context)>,
     raw: frame::Video,
     /// The demuxer reached the end: the decoder is being drained.
     draining: bool,
@@ -616,13 +652,14 @@ impl VideoReader {
         if width == 0 || height == 0 {
             return None;
         }
-        let matrix = match raw.color_space() {
+        let mut matrix = match raw.color_space() {
             color::Space::BT709 => ColorMatrix::Bt709,
             color::Space::BT470BG | color::Space::SMPTE170M => ColorMatrix::Bt601,
             _ => ColorMatrix::for_height(height),
         };
         let format = raw.format();
-        let full_range = raw.color_range() == color::Range::JPEG || format == Pixel::YUVJ420P;
+        let mut full_range = raw.color_range() == color::Range::JPEG || format == Pixel::YUVJ420P;
+        let size = within_limits((width, height));
 
         // What the GPU takes as is; everything else is converted: still
         // images to RGBA (keeping their alpha), video to planar 4:2:0.
@@ -632,6 +669,7 @@ impl VideoReader {
             Pixel::RGBA => Some(PixelLayout::Rgba),
             _ => None,
         };
+        let direct = direct.filter(|_| size == (width, height));
         let (layout, converted);
         let source = match direct {
             Some(direct) => {
@@ -641,10 +679,17 @@ impl VideoReader {
             None => {
                 let (target, target_layout) =
                     if self.still { (Pixel::RGBA, PixelLayout::Rgba) } else { (Pixel::YUV420P, PixelLayout::Yuv420p) };
-                if self.scaler.as_ref().is_none_or(|(from, _)| *from != format) {
+                let from = (format, width, height);
+                if self.scaler.as_ref().is_none_or(|(known, _)| *known != from) {
                     let flags = scaling::Flags::BILINEAR;
-                    let scaler = scaling::Context::get(format, width, height, target, width, height, flags).ok()?;
-                    self.scaler = Some((format, scaler));
+                    let scaler = scaling::Context::get(format, width, height, target, size.0, size.1, flags).ok()?;
+                    self.scaler = Some((from, scaler));
+                }
+                if let Some(changed) = converted_colors(format) {
+                    // It writes the range of video, and the matrix of old
+                    // television unless there was already one.
+                    full_range = false;
+                    matrix = changed.unwrap_or(matrix);
                 }
                 let mut output = frame::Video::empty();
                 self.scaler.as_mut()?.1.run(raw, &mut output).ok()?;
@@ -654,6 +699,7 @@ impl VideoReader {
             }
         };
 
+        let (width, height) = size;
         let mut frame =
             VideoFrame { width, height, layout, matrix, full_range, planes: Vec::new(), index, end: i64::MAX };
         let plane_count = match layout {
@@ -1014,6 +1060,64 @@ mod tests {
                 }
             }
             std::fs::remove_file(&path).unwrap();
+        }
+    }
+
+    #[test]
+    fn enormous_pictures_are_scaled_down() {
+        assert_eq!(within_limits((8192, 8192)), (8192, 8192));
+        assert_eq!(within_limits((12_000, 9000)), (8192, 6144));
+        assert_eq!(within_limits((2, 90_000)), (1, 8192));
+        let source = "color=red:size=9000x20";
+        for (name, format) in [("wide.png", "rgba"), ("wide.png", "rgb24")] {
+            let Some(path) = testutil::make_picture(name, source, format) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let frame = VideoReader::open(&path).unwrap().frame_at(0).unwrap().unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!((frame.width, frame.height), (8192, 18), "{format}");
+            assert_eq!(frame.planes[0].len(), 8192 * 18 * 4);
+            assert!(frame.rgba_at(8000, 10)[0] > 0.95);
+        }
+        let tall = VideoFrame {
+            width: 100,
+            height: 8000,
+            layout: PixelLayout::Rgba,
+            matrix: ColorMatrix::Bt709,
+            full_range: true,
+            planes: vec![vec![9; 100 * 8000 * 4]],
+            index: 0,
+            end: 1,
+        };
+        let small = tall.to_rgba(192);
+        assert!(small.height <= 2048 && small.width == 25, "{}x{}", small.width, small.height);
+    }
+
+    #[test]
+    fn colours_survive_the_formats_that_have_to_be_converted() {
+        // Full range in 4:2:2, as old cameras write, then RGB.
+        for (name, coding) in [
+            ("range.mkv", ["-c:v", "mjpeg", "-pix_fmt", "yuvj422p"]),
+            ("rgb.mkv", ["-c:v", "ffv1", "-pix_fmt", "bgr0"]),
+            ("grey.mkv", ["-c:v", "ffv1", "-pix_fmt", "gray"]),
+        ] {
+            for (color, expected) in
+                [("white", [1.0; 3]), ("black", [0.0; 3]), ("red", [1.0, 0.0, 0.0]), ("0x00FF00", [0.0, 1.0, 0.0])]
+            {
+                let source = format!("color={color}:size=1280x720:rate=25:duration=0.2,format=gbrp");
+                let Some(path) = testutil::make_coded_video(name, &source, &coding) else {
+                    eprintln!("ffmpeg executable not found: skipped");
+                    return;
+                };
+                let frame = VideoReader::open(&path).unwrap().frame_at(1).unwrap().unwrap();
+                std::fs::remove_file(&path).unwrap();
+                let actual = frame.rgba_at(600, 300);
+                if name == "rgb.mkv" || color == "white" || color == "black" {
+                    let close = (0..3).all(|channel| (actual[channel] - expected[channel]).abs() < 0.03);
+                    assert!(close, "{name}, {color}: {actual:?}");
+                }
+            }
         }
     }
 }

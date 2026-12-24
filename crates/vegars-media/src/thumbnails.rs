@@ -207,7 +207,12 @@ fn extract(readers: &mut Vec<(PathBuf, VideoReader)>, key: &ThumbnailKey) -> Opt
     readers.push(entry);
     let reader = &mut readers.last_mut()?.1;
     let index = reader.frame_index_at(Time::from_millis(key.millis));
-    let frame = reader.frame_at(index).ok()??;
+    let Ok(frame) = reader.frame_at(index) else {
+        // It would fail for good: the file is opened again another time.
+        readers.pop();
+        return None;
+    };
+    let frame = frame?;
     Some(frame.to_rgba(THUMBNAIL_WIDTH).turned(key.turns.unwrap_or(reader.turns())))
 }
 

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crossbeam_channel::{Receiver, Sender};
 
@@ -23,6 +23,19 @@ use crate::probe::{probe, MediaInfo};
 
 /// Files decoded at the same time.
 const DECODERS: usize = 2;
+/// Files recognised at the same time: a photo is read whole for that.
+const PROBES: usize = 4;
+
+/// How long a file has to be left alone before it is read again.
+const SETTLED: Duration = Duration::from_secs(5);
+
+/// What changes when a file is written again: its size and its date.
+type Stamp = (u64, SystemTime);
+
+fn stamp(path: &Path) -> Option<Stamp> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
+}
 
 /// The sound of one audio stream of a file.
 pub struct AudioAsset {
@@ -93,6 +106,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 struct Shared {
     assets: Mutex<HashMap<PathBuf, Arc<MediaAsset>>>,
     in_flight: Mutex<HashSet<PathBuf>>,
+    /// The files as they were when they were read.
+    stamps: Mutex<HashMap<PathBuf, Stamp>>,
     /// Files whose sound could not be read to the end.
     incomplete: Mutex<HashSet<PathBuf>>,
     waker: Mutex<Option<Waker>>,
@@ -101,6 +116,7 @@ struct Shared {
     cache: Option<Arc<MediaCache>>,
     /// Files decoded together are limited: they share the same disk.
     gate: Gate,
+    probes: Gate,
 }
 
 impl Shared {
@@ -146,11 +162,13 @@ impl MediaLibrary {
         let shared = Shared {
             assets: Mutex::new(HashMap::new()),
             in_flight: Mutex::new(HashSet::new()),
+            stamps: Mutex::new(HashMap::new()),
             incomplete: Mutex::new(HashSet::new()),
             waker: Mutex::new(None),
             sender,
             cache,
             gate: Gate::new(DECODERS),
+            probes: Gate::new(PROBES),
         };
         Self { shared: Arc::new(shared), receiver }
     }
@@ -184,23 +202,44 @@ impl MediaLibrary {
     /// Start importing `path`. A [`LibraryEvent::Probed`] or
     /// [`LibraryEvent::Failed`] always follows, even for a file that is
     /// already known (in which case nothing is decoded again, unless it could
-    /// not be read to the end).
+    /// not be read to the end, or has been written again since).
     pub fn import(&self, path: impl Into<PathBuf>) {
         let path = path.into();
-        let known = self.get(&path).filter(|_| !lock(&self.shared.incomplete).contains(&path));
-        if let Some(asset) = known {
+        let stale = |path: &Path| lock(&self.shared.incomplete).contains(path) || self.shared.has_changed(path);
+        if let Some(asset) = self.get(&path).filter(|_| !stale(&path)) {
             self.shared.send(LibraryEvent::Probed(asset));
             return;
         }
-        if !lock(&self.shared.in_flight).insert(path.clone()) {
-            // Already being probed: its event is on its way.
-            return;
+        if !self.shared.start(path.clone()) {
+            // It is being read: what is known of it, if anything, will do.
+            if let Some(asset) = self.get(&path) {
+                self.shared.send(LibraryEvent::Probed(asset));
+            }
         }
+    }
+
+    /// Read again, in the background, the files that another application has
+    /// written since they were read.
+    pub fn refresh(&self) {
         let shared = Arc::clone(&self.shared);
         thread::spawn(move || {
-            import_file(&shared, &path);
-            lock(&shared.in_flight).remove(&path);
-            shared.wake();
+            // One written a moment ago may still be being recorded, or exported:
+            // it is looked at again a little later, then the next time.
+            let settled = |path: &PathBuf| {
+                stamp(path).and_then(|(_, date)| date.elapsed().ok()).is_some_and(|elapsed| elapsed >= SETTLED)
+            };
+            for _ in 0..2 {
+                let known: Vec<PathBuf> = lock(&shared.assets).keys().cloned().collect();
+                let changed = known.into_iter().filter(|path| shared.has_changed(path));
+                let (ready, waiting): (Vec<_>, Vec<_>) = changed.partition(settled);
+                for path in ready {
+                    shared.start(path);
+                }
+                if waiting.is_empty() {
+                    return;
+                }
+                thread::sleep(SETTLED + Duration::from_millis(500));
+            }
         });
     }
 
@@ -215,9 +254,38 @@ impl MediaLibrary {
     }
 }
 
+impl Shared {
+    /// Whether the file is there, and is not the one that was read.
+    fn has_changed(&self, path: &Path) -> bool {
+        let read = lock(&self.stamps).get(path).copied();
+        read.is_some_and(|read| stamp(path).is_some_and(|now| now != read))
+    }
+
+    /// Read a file on a thread of its own, unless it is being read.
+    /// Tells whether it was started.
+    fn start(self: &Arc<Self>, path: PathBuf) -> bool {
+        if !lock(&self.in_flight).insert(path.clone()) {
+            // Its event is on its way, or was sent.
+            return false;
+        }
+        let shared = Arc::clone(self);
+        thread::spawn(move || {
+            import_file(&shared, &path);
+            lock(&shared.in_flight).remove(&path);
+            shared.wake();
+        });
+        true
+    }
+}
+
 /// Body of an import worker thread.
 fn import_file(shared: &Shared, path: &Path) {
-    let info = match probe(path) {
+    let before = stamp(path);
+    let probed = {
+        let _place = shared.probes.enter();
+        probe(path)
+    };
+    let info = match probed {
         Ok(info) => info,
         Err(error) => {
             shared.send(LibraryEvent::Failed { path: path.to_owned(), error: error.to_string() });
@@ -246,6 +314,9 @@ fn import_file(shared: &Shared, path: &Path) {
     }
     let asset = Arc::new(MediaAsset { path: path.to_owned(), info, audio });
     lock(&shared.assets).insert(path.to_owned(), Arc::clone(&asset));
+    if let Some(stamp) = before {
+        lock(&shared.stamps).insert(path.to_owned(), stamp);
+    }
     shared.send(LibraryEvent::Probed(Arc::clone(&asset)));
     if asset.audio.is_empty() {
         return;
@@ -441,6 +512,55 @@ mod tests {
         drop((asset, library));
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_file_written_again_is_read_again() {
+        let path = testutil::temp_path("again.wav");
+        let write =
+            |seconds: f64| testutil::write_wav(&path, PCM_RATE, 2, &testutil::sine(PCM_RATE, 2, seconds, 440.0));
+        let library = MediaLibrary::new();
+        let read = |ask: &dyn Fn()| {
+            ask();
+            let Some(LibraryEvent::Probed(asset)) = library.wait(TIMEOUT) else { panic!("expected a probe result") };
+            assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
+            while library.is_busy() {
+                thread::sleep(Duration::from_millis(1));
+            }
+            asset.audio[0].pcm.frames() / u64::from(PCM_RATE)
+        };
+        write(1.0);
+        assert_eq!(read(&|| library.import(&path)), 1);
+        write(2.0);
+        assert_eq!(read(&|| library.import(&path)), 2);
+        write(3.0);
+        library.refresh();
+        thread::sleep(Duration::from_millis(50));
+        assert!(library.poll().is_empty(), "it may not be over");
+        let past = SystemTime::now() - 2 * SETTLED;
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(past).unwrap();
+        assert_eq!(read(&|| library.refresh()), 3);
+        // Nothing to do for those that did not change.
+        library.refresh();
+        thread::sleep(Duration::from_millis(50));
+        assert!(library.poll().is_empty() && !library.is_busy());
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn a_file_asked_for_while_it_is_read_is_answered() {
+        let path = testutil::temp_path("growing.wav");
+        testutil::write_wav(&path, PCM_RATE, 2, &testutil::sine(PCM_RATE, 2, 1.0, 440.0));
+        let library = MediaLibrary::new();
+        library.import(&path);
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::Probed(_))));
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::AudioReady(_))));
+        // It has grown, and is being read.
+        testutil::write_wav(&path, PCM_RATE, 2, &testutil::sine(PCM_RATE, 2, 2.0, 440.0));
+        lock(&library.shared.in_flight).insert(path.clone());
+        library.import(&path);
+        assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::Probed(_))));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

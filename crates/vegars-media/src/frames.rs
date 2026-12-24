@@ -31,11 +31,15 @@ const AHEAD: i64 = 12;
 /// In reverse, how far back a refill decodes: going back means decoding a
 /// whole run of frames forward from a key frame, so it is done in batches.
 const REVERSE_BATCH: i64 = 48;
+/// Videos that can be on screen together with their frames all kept ready.
+const SHARE: usize = 2;
 /// How far from the requested frame a substitute may be, in frames.
 const NEAREST: i64 = 6;
 /// Default memory budget of the cache.
 pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
+/// Pictures drawn between two times a same frame is put back.
+const PUT_BACK_EVERY: u64 = 30;
 /// Decoders a single media can have.
 const LANES: usize = 4;
 /// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
@@ -121,6 +125,22 @@ impl Store {
         self.get(path, start)
     }
 
+    /// The first index from `first` to `last` whose frame is not there. Those that
+    /// are will soon be needed: they are the last to leave, the closest one last
+    /// of all.
+    fn first_missing(&mut self, path: &Arc<Path>, first: i64, last: i64) -> Option<i64> {
+        let mut found = Vec::new();
+        let mut index = first;
+        while let Some(frame) = self.peek(path, index).filter(|_| index <= last) {
+            found.push(frame.index);
+            index = frame.end;
+        }
+        for start in found.into_iter().rev() {
+            self.touch(&(Arc::clone(path), start));
+        }
+        (index <= last).then_some(index)
+    }
+
     fn remove(&mut self, (path, index): &Key) {
         let Some(frames) = self.frames.get_mut(path) else { return };
         if let Some(evicted) = frames.remove(index) {
@@ -184,6 +204,10 @@ struct Shared {
 
 struct Worker {
     lane: Lane,
+    /// The frame at the target of its lane was there once.
+    was_there: bool,
+    /// Picture for which it was last put back.
+    put_back: Option<u64>,
     /// Last picture this media was asked for.
     used: u64,
     request: Arc<(Mutex<Request>, Condvar)>,
@@ -302,28 +326,40 @@ impl FrameCache {
         workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
         let target = index_at(source, info.frame_rate, info.still);
-        {
+        let index = {
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
                 workers.push(self.spawn(path));
                 workers.len() - 1
             });
             let worker = &mut workers[index];
+            let is_there = lock(&self.shared.store).peek(path, target).is_some();
+            // Other videos can push it out of the store while nothing moves, or
+            // for a photo, whose target never changes: it is to be put back.
+            // One that was never there may be unreadable, and is not insisted on.
+            // Nor are photos that do not all fit, which would push each other out.
+            let rested = worker.put_back.is_none_or(|last| picture > last + PUT_BACK_EVERY);
+            let lost = worker.lane.target == target && worker.was_there && !is_there && rested;
+            if lost {
+                worker.put_back = Some(picture);
+            }
             worker.lane = Lane { target, picture };
             worker.used = picture;
             let (request, wake) = &*worker.request;
             let mut request = lock(request);
-            if request.target != target || request.reverse != reverse || request.generation == 0 {
+            if request.target != target || request.reverse != reverse || request.generation == 0 || lost {
                 request.target = target;
                 request.reverse = reverse;
                 request.generation += 1;
                 wake.notify_one();
             }
-        }
+            index
+        };
 
         let path: Arc<Path> = Arc::from(path);
-        let mut store = lock(&self.shared.store);
-        store.nearest(&path, target, NEAREST * info.step)
+        let found = lock(&self.shared.store).nearest(&path, target, NEAREST * info.step);
+        workers[index].was_there = found.as_ref().is_some_and(|frame| frame.covers(target));
+        found
     }
 
     fn spawn(&self, path: &Path) -> Worker {
@@ -337,7 +373,15 @@ impl FrameCache {
             .ok();
         // Not used for any picture yet.
         let used = self.picture.load(Ordering::Relaxed);
-        Worker { lane: Lane { target: 0, picture: u64::MAX }, used, request, info, thread }
+        Worker {
+            lane: Lane { target: 0, picture: u64::MAX },
+            was_there: false,
+            put_back: None,
+            used,
+            request,
+            info,
+            thread,
+        }
     }
 }
 
@@ -394,15 +438,8 @@ fn decode_loop(
     wake_ui();
 
     let key_path: Arc<Path> = Arc::from(path);
-    // The first index from `first` to `last` whose frame is not there.
-    let missing = |first: i64, last: i64| {
-        let store = lock(&shared.store);
-        let mut index = first;
-        while let Some(frame) = store.peek(&key_path, index).filter(|_| index <= last) {
-            index = frame.end;
-        }
-        (index <= last).then_some(index)
-    };
+    // The last frame decoded, for its size.
+    let mut frame_bytes = 0;
     let mut seen = 0;
 
     loop {
@@ -420,7 +457,11 @@ fn decode_loop(
         };
 
         let (first, last, refill_from) = window(target, reverse, stream.step);
-        let Some(first_missing) = missing(first, last) else { continue };
+        // No more than what the store can hold along with other videos.
+        let room = lock(&shared.store).budget.checked_div(frame_bytes * SHARE).map_or(AHEAD, |frames| frames as i64);
+        let ahead = room.clamp(2, AHEAD) * stream.step;
+        let (first, last) = if reverse { (first.max(target - ahead), last) } else { (first, last.min(target + ahead)) };
+        let Some(first_missing) = lock(&shared.store).first_missing(&key_path, first, last) else { continue };
         let mut index = if reverse { refill_from.min(first_missing) } else { first_missing };
         while index <= last {
             let mut store_frame = |frame: &Arc<VideoFrame>| {
@@ -428,6 +469,7 @@ fn decode_loop(
             };
             let reached = match reader.read_to(index, &mut store_frame) {
                 Ok(Some(frame)) => {
+                    frame_bytes = frame.byte_size();
                     lock(&shared.store).restore(&key_path, &frame);
                     frame.end
                 }
@@ -642,6 +684,23 @@ mod tests {
     }
 
     #[test]
+    fn frames_decoded_ahead_are_still_there_when_they_are_shown() {
+        // Two videos in 4K: 43 of their frames fit.
+        let paths = ["a.mp4", "b.mp4"].map(|name| Arc::<Path>::from(Path::new(name)));
+        let (mut store, mut decoded) = (Store::new(4300), 0);
+        for target in 0..300 {
+            for path in &paths {
+                assert!(target == 0 || store.get(path, target).is_some(), "frame {target}");
+                while let Some(missing) = store.first_missing(path, target, target + AHEAD) {
+                    store.insert(path, &blank(missing, 100));
+                    decoded += 1;
+                }
+            }
+        }
+        assert_eq!(decoded, 2 * (300 + AHEAD), "each is decoded once");
+    }
+
+    #[test]
     fn each_part_of_a_picture_keeps_its_own_decoder() {
         let lane = |target, picture| Lane { target, picture };
         // The first use, then the frames that follow, forwards or backwards.
@@ -831,6 +890,25 @@ mod tests {
         let frame = wait_for(&cache, &path, secs(42.0), false, 0);
         assert_eq!(frame.layout, PixelLayout::Rgba);
         assert_eq!(cache.info(&path).map(|info| info.still), Some(true));
+        drop(cache);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_photo_that_was_evicted_comes_back() {
+        let Some(path) = testutil::make_test_image("evicted.png", "blue") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        wait_for(&cache, &path, secs(1.0), false, 0);
+        // Another picture takes all the room, twice.
+        for _ in 0..2 {
+            lock(&cache.shared.store).insert(&Arc::from(Path::new("other.png")), &blank(0, DEFAULT_BUDGET));
+            assert!(lock(&cache.shared.store).peek(&path, 0).is_none());
+            (0..=PUT_BACK_EVERY).for_each(|_| cache.next_picture());
+            wait_for(&cache, &path, secs(1.0), false, 0);
+        }
         drop(cache);
         std::fs::remove_file(&path).ok();
     }
