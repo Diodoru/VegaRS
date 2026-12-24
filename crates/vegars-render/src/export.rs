@@ -21,7 +21,7 @@ use vegars_media::{
 };
 
 use crate::compositor::{Compositor, FrameSource};
-use crate::scene::build_scene;
+use crate::scene::{build_scene, visible_tracks};
 
 mod loudness;
 
@@ -285,7 +285,9 @@ fn render_to_file(
         frames.pool.do_without(path);
     }
     // A picture that is needed tells when its file is gone; a LUT does not.
-    let used = request.project.all_events().filter_map(|event| request.project.lut(event.fx.lut?.id));
+    let events = visible_tracks(&request.project).flat_map(|track| &track.events);
+    let rendered = events.filter(|event| event.start < request.range.1 && request.range.0 < event.end());
+    let used = rendered.filter_map(|event| request.project.lut(event.fx.lut?.id));
     let gone = |path: &&PathBuf| !path.is_file() && !request.missing.contains(path);
     if let Some(path) = used.map(|lut| &lut.path).find(gone) {
         return Err(format!("{} est introuvable", path.display()));
@@ -750,7 +752,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lut_that_goes_before_the_render_makes_it_fail() {
+    fn a_lut_that_goes_before_the_render_makes_it_fail_if_it_is_needed() {
         let Some((device, queue)) = device() else { return };
         let mut request = request("lut.mp4");
         request.range.1 = secs(0.1);
@@ -761,6 +763,13 @@ mod tests {
         request.project.event_mut(shown).unwrap().fx.lut = Some(vegars_core::LutUse { id: lut, amount: 1.0 });
         let outcome = render(&request);
         assert!(matches!(&outcome, Outcome::Failed(reason) if reason.contains("chaud.cube")), "{outcome:?}");
+        let range = std::mem::replace(&mut request.range, (secs(1.0), secs(1.1)));
+        assert_eq!(render(&request), Outcome::Finished, "only used by another region");
+        request.range = range;
+        let track = request.project.tracks[0].id;
+        request.project.track_mut(track).unwrap().mute = true;
+        assert_eq!(render(&request), Outcome::Finished, "only used on a muted track");
+        request.project.track_mut(track).unwrap().mute = false;
         request.missing = vec!["Z:/luts/chaud.cube".into()];
         assert_eq!(render(&request), Outcome::Finished);
         std::fs::remove_file(&request.path).unwrap();
