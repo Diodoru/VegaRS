@@ -35,7 +35,7 @@ pub fn freeze_frame(project: &mut Project, ids: &[EventId], at: Time) -> EditRes
     let ids: Vec<EventId> = ids.iter().copied().filter(under).collect();
     for_each_picture(project, &ids, |event| {
         let local = at - event.start;
-        let (speed, backwards) = (event.velocity_at(at), event.is_backwards_at(at));
+        let speed = event.velocity_at(at);
         let curved = envelope::curved_around(&event.velocity, local);
         let straight = curved.map(|first| straight_until(&event.velocity, first, local));
         event.velocity.retain(|point| point.time < local);
@@ -44,23 +44,15 @@ pub fn freeze_frame(project: &mut Project, ids: &[EventId], at: Time) -> EditRes
             event.velocity.extend(straight);
         }
         let point = |time, value| EnvelopePoint { time, value, curve: Default::default() };
-        if local == Time::ZERO {
-            event.velocity.push(point(local, 0.0));
-            return;
-        }
-        // The speed falls to zero in a microsecond, too short to change the
-        // picture. It is right after `at` or right before it, so that rounding
-        // can only lead further in the frame being frozen, and never to the
-        // one before.
-        let instant = Time::from_ticks(TICKS_PER_SECOND / 1_000_000);
-        let stop = if backwards { local } else { local + instant };
-        if event.velocity.is_empty() {
+        if event.velocity.is_empty() && local > Time::ZERO {
             event.velocity.push(point(Time::ZERO, speed));
         }
-        let falling = (stop - instant).max(Time::ZERO);
-        event.velocity.retain(|point| point.time < falling);
-        event.velocity.push(point(falling, speed));
-        event.velocity.push(point(stop, 0.0));
+        // The speed falls to zero in a microsecond, too short to change the
+        // picture, right after `at`: rounding can only lead further in the frame
+        // being frozen, and never to the one before.
+        let instant = Time::from_ticks(TICKS_PER_SECOND / 1_000_000);
+        event.velocity.push(point(local, speed));
+        event.velocity.push(point(local + instant, 0.0));
     })
 }
 
@@ -231,11 +223,19 @@ mod tests {
                     let tolerance = if animated && time > 18.0 { Time::from_millis(5).ticks() } else { 800 };
                     assert!(moved.abs() <= tolerance, "at {time}: {moved}");
                 }
+                let backwards = before.event(id).unwrap().is_backwards_at(secs(at));
                 for time in instants(at, 20.0) {
                     // Never the frame before: what the decoder forgives, a
                     // millionth of a frame, is 11 ticks at 60 frames per second.
                     let moved = exact(&project, id, time) - exact(&before, id, at);
-                    assert!((-10..=2200).contains(&moved), "reversed {reversed}, frozen at {at}, at {time}: {moved}");
+                    let further = if backwards { -moved } else { moved };
+                    assert!((-10..=2200).contains(&further), "reversed {reversed}, frozen at {at}, at {time}: {moved}");
+                    // At the edge of a frame too.
+                    let frame = |project: &Project, time| {
+                        let picture = project.event(id).unwrap().picture_time_at(secs(time));
+                        (picture.as_secs_f64() * 25.0 + 1e-6).floor()
+                    };
+                    assert_eq!(frame(&project, time), frame(&before, at), "reversed {reversed}, frozen at {at}");
                 }
             }
         }

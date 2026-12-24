@@ -183,7 +183,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
                 let turns = project.media(media)?.video?.turns;
-                let (source, reversed) = (event.source_time_at(time), event.is_backwards_at(time));
+                let (source, reversed) = (event.picture_time_at(time), event.is_backwards_at(time));
                 LayerContent::Media { media, source, reversed, turns }
             }
             None => {
@@ -339,6 +339,37 @@ mod tests {
             let LayerContent::Media { source, reversed, .. } = scene.tracks[0].layers[0].content else { panic!() };
             assert!((source.as_secs_f64() - expected).abs() < 1e-6, "at {time}: {source:?}");
             assert_eq!(reversed, backwards, "at {time}");
+        }
+    }
+
+    #[test]
+    fn a_clip_shows_the_same_frames_backwards() {
+        for rate in FrameRate::STANDARD {
+            let (mut project, upper, _) = two_tracks();
+            let video = VideoStreamInfo { turns: 0, width: 640, height: 360, frame_rate: rate };
+            let clip = project.add_media("clip.mp4", secs(60.0), Some(video), None);
+            let id = add(&mut project, upper, "clip", 0.0, 1.0);
+            let event = project.event_mut(id).unwrap();
+            (event.media, event.length, event.source_offset) =
+                (Some(clip), Time::from_frames(50, rate), Time::from_frames(100, rate));
+            let frames = |project: &Project| -> Vec<i64> {
+                let shown = |index| {
+                    let scene = build_scene(project, Time::from_frames(index, rate));
+                    let LayerContent::Media { source, .. } = scene.tracks[0].layers[0].content else { panic!() };
+                    // As the videos are read.
+                    (source.as_secs_f64() * rate.as_f64() + 1e-6).floor() as i64
+                };
+                (0..50).map(shown).collect()
+            };
+            assert_eq!(frames(&project), (100..150).collect::<Vec<_>>());
+            ops::reverse_events(&mut project, &[id]).unwrap();
+            assert_eq!(frames(&project), (100..150).rev().collect::<Vec<_>>(), "at {rate:?}");
+            // By its velocity rather than by its direction, from the end of the same part.
+            let event = project.event_mut(id).unwrap();
+            (event.reversed, event.source_offset) = (false, Time::from_frames(150, rate));
+            ops::velocity::add_velocity(&mut project, &[id]).unwrap();
+            ops::velocity::offset_velocity(&mut project, id, -2.0).unwrap();
+            assert_eq!(frames(&project), (100..150).rev().collect::<Vec<_>>(), "at {rate:?}");
         }
     }
 
