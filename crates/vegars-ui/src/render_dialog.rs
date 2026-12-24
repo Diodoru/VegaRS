@@ -2,14 +2,14 @@
 //! then render the project to MP4 in the background. What is asked for while a
 //! render is in progress waits for its turn (see [`crate::render_queue`]).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use eframe::wgpu;
 use egui::RichText;
 use serde::{Deserialize, Serialize};
 use vegars_core::ops::precompose::{precompose, Precomposition};
-use vegars_core::{Project, Time};
+use vegars_core::Project;
 use vegars_media::encoders::FALLBACK;
 use vegars_media::{available_encoders, EncoderFamily, ExportSettings, RateControl, VideoCodec, VideoEncoder};
 use vegars_render::{ExportRequest, Outcome, PRESETS};
@@ -17,6 +17,7 @@ use vegars_render::{ExportRequest, Outcome, PRESETS};
 use crate::audio::audio_sources;
 use crate::editor::Editor;
 use crate::render_checks::{missing_files, needs_unread_sound};
+use crate::render_parts::{parts, Part, Scope};
 use crate::render_queue::{same_file, RenderQueue};
 use crate::theme;
 
@@ -122,8 +123,7 @@ pub struct RenderDialog {
     /// The encoders that work on this machine, once they have been tried.
     encoders: Arc<OnceLock<&'static [VideoEncoder]>>,
     trying_encoders: bool,
-    /// Render only the time selection (the loop region).
-    loop_only: bool,
+    scope: Scope,
     pub queue: RenderQueue,
 }
 
@@ -139,20 +139,10 @@ impl Default for RenderDialog {
             encoding: EncodingChoice::default(),
             encoders: Arc::default(),
             trying_encoders: false,
-            loop_only: false,
+            scope: Scope::default(),
             queue: RenderQueue::default(),
         }
     }
-}
-
-/// Part of the timeline to render: the time selection when asked for and
-/// there is one, the whole project otherwise. `None` when it is empty.
-pub fn export_range(editor: &Editor, loop_only: bool) -> Option<(Time, Time)> {
-    let range = match editor.time_selection {
-        Some(selection) if loop_only => selection,
-        _ => (Time::ZERO, editor.project.duration()),
-    };
-    (range.1 > range.0).then_some(range)
 }
 
 impl RenderDialog {
@@ -258,6 +248,27 @@ impl RenderDialog {
         }
     }
 
+    /// Choice of what to render.
+    fn scope_choice(&mut self, ui: &mut egui::Ui, editor: &Editor) {
+        let regions = editor.project.regions.len();
+        let mut chosen = self.scope.now(editor);
+        let before = chosen;
+        ui.radio_value(&mut chosen, Scope::Project, "Projet entier");
+        ui.add_enabled_ui(editor.time_selection.is_some(), |ui| {
+            ui.radio_value(&mut chosen, Scope::Loop, "Région de boucle")
+                .on_disabled_hover_text("Faites d'abord une sélection temporelle dans la règle");
+        });
+        ui.add_enabled_ui(regions > 0, |ui| {
+            ui.radio_value(&mut chosen, Scope::Regions, format!("Chaque région ({regions})"))
+                .on_hover_text("Un fichier par région, nommé d'après elle")
+                .on_disabled_hover_text("Créez d'abord des régions : une sélection temporelle, puis R");
+        });
+        if chosen != before {
+            self.scope = chosen;
+            self.doubts.clear();
+        }
+    }
+
     /// Choice between an automatic bit rate, a given one and a constant quality.
     fn rate_choice(&mut self, ui: &mut egui::Ui, project: &Project) {
         let codec = self.encoding.encoder().codec;
@@ -294,14 +305,23 @@ impl RenderDialog {
         });
     }
 
-    /// What the user should agree to before the render of `range` starts.
-    fn find_doubts(&self, editor: &Editor, range: (Time, Time)) -> Vec<String> {
-        let replaced = self.path.as_ref().filter(|path| !self.may_replace && path.exists());
-        let replaced = replaced.map(|path| {
-            let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-            format!("{name} existe déjà et sera remplacé")
-        });
-        replaced.into_iter().chain(missing_files(editor, &editor.project, range)).collect()
+    /// What the user should agree to before `parts` are rendered.
+    fn find_doubts(&self, editor: &Editor, parts: &[Part]) -> Vec<String> {
+        let agreed = |path: &Path| self.may_replace && self.path.as_deref() == Some(path);
+        let replaced = parts.iter().map(|part| part.path.as_path()).filter(|path| !agreed(path) && path.exists());
+        let names: Vec<_> =
+            replaced.map(|path| path.file_name().unwrap_or(path.as_os_str()).to_string_lossy()).collect();
+        let mut doubts = match names.as_slice() {
+            [] => Vec::new(),
+            [name] => vec![format!("{name} existe déjà et sera remplacé")],
+            names => vec![format!("{} fichiers existent déjà et seront remplacés : {}", names.len(), names.join(", "))],
+        };
+        for missing in parts.iter().flat_map(|part| missing_files(editor, &editor.project, part.range)) {
+            if !doubts.contains(&missing) {
+                doubts.push(missing);
+            }
+        }
+        doubts
     }
 
     /// Render the selected events to a file, which will take their place. Asks
@@ -335,11 +355,10 @@ impl RenderDialog {
     fn queue_precomposition(&mut self, editor: &mut Editor, events: Precomposition, path: PathBuf, has_gpu: bool) {
         // What was read from a file of that name would be shown instead.
         let known = editor.library.get(&path).is_some();
-        let previous = self.path.replace(path.clone());
+        let part = Part { path, range: events.range };
         let blocker = self
-            .blocker(editor, has_gpu, Some((&events.project, events.range)))
+            .blocker(editor, has_gpu, &events.project, std::slice::from_ref(&part))
             .or(known.then_some("Ce fichier a déjà servi : changez de nom"));
-        self.path = previous;
         if let Some(reason) = blocker {
             editor.status = format!("Précomposer : {reason}");
             return;
@@ -350,7 +369,7 @@ impl RenderDialog {
             return;
         }
         let request = ExportRequest {
-            path,
+            path: part.path,
             settings: precomposition_settings(&self.encoding, &editor.project),
             range: events.range,
             audio: audio_sources(&events.project, &editor.library),
@@ -360,40 +379,50 @@ impl RenderDialog {
         self.queue.push(request, Some(events));
     }
 
-    /// Why the render of a project over a range cannot be asked for, if it cannot.
-    fn blocker(
-        &self,
-        editor: &Editor,
-        has_gpu: bool,
-        wanted: Option<(&Project, (Time, Time))>,
-    ) -> Option<&'static str> {
-        let Some(path) = &self.path else { return Some("Choisissez un fichier de sortie") };
+    /// Why `parts` of `project` cannot be rendered, if they cannot.
+    fn blocker(&self, editor: &Editor, has_gpu: bool, project: &Project, parts: &[Part]) -> Option<&'static str> {
+        let is_media = |path: &Path| editor.project.media.iter().any(|media| same_file(&media.path, path));
         if !has_gpu {
             Some("Le rendu a besoin du GPU, qui n'est pas disponible")
-        } else if wanted.is_none() {
-            Some("Le projet est vide")
-        } else if self.queue.writes_to(path) {
+        } else if parts.is_empty() {
+            Some(if self.path.is_none() { "Choisissez un fichier de sortie" } else { "Le projet est vide" })
+        } else if parts.iter().any(|part| self.queue.writes_to(&part.path)) {
             Some("Ce fichier est déjà dans la file : choisissez-en un autre")
-        } else if editor.project.media.iter().any(|media| same_file(&media.path, path)) {
+        } else if parts.iter().any(|part| is_media(&part.path)) {
             Some("Ce fichier est un média du projet : le rendu l'effacerait")
         } else if editor.library.is_busy() {
             Some("Analyse audio des médias en cours, patientez")
-        } else if wanted.is_some_and(|(project, range)| needs_unread_sound(editor, project, range)) {
+        } else if parts.iter().any(|part| needs_unread_sound(editor, project, part.range)) {
             Some("Un son n'a pas pu être lu jusqu'au bout : rouvrez le projet pour réessayer")
         } else {
             None
         }
     }
 
-    /// Add the render to the queue.
-    fn start(&mut self, editor: &mut Editor, settings: ExportSettings, range: (Time, Time)) {
-        let Some(path) = self.path.clone() else { return };
+    /// Start the render, unless there is something the user was not told yet:
+    /// the regions may have changed since they were.
+    fn ask(&mut self, editor: &mut Editor, settings: ExportSettings, parts: Vec<Part>) {
+        let doubts = self.find_doubts(editor, &parts);
+        if doubts.iter().all(|doubt| self.doubts.contains(doubt)) {
+            self.start(editor, settings, parts);
+        } else {
+            self.doubts = doubts;
+        }
+    }
+
+    /// Add a render of each part to the queue.
+    fn start(&mut self, editor: &mut Editor, settings: ExportSettings, parts: Vec<Part>) {
         self.doubts.clear();
         self.may_replace = false;
-        editor.status = "Rendu en cours...".to_owned();
-        let audio = audio_sources(&editor.project, &editor.library);
-        let project = editor.project.clone();
-        self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
+        editor.status = match parts.len() {
+            1 => "Rendu en cours...".to_owned(),
+            count => format!("Rendu de {count} fichiers en cours..."),
+        };
+        for Part { path, range } in parts {
+            let audio = audio_sources(&editor.project, &editor.library);
+            let project = editor.project.clone();
+            self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
+        }
     }
 
     fn contents(&mut self, ui: &mut egui::Ui, editor: &mut Editor, has_gpu: bool) {
@@ -443,22 +472,21 @@ impl RenderDialog {
             self.rate_choice(ui, &editor.project);
             ui.end_row();
 
-            ui.label("");
-            let has_selection = editor.time_selection.is_some();
-            ui.add_enabled(
-                has_selection,
-                egui::Checkbox::new(&mut self.loop_only, "Rendre uniquement la région de boucle"),
-            )
-            .on_disabled_hover_text("Faites d'abord une sélection temporelle dans la règle");
+            ui.label("Étendue");
+            ui.horizontal(|ui| self.scope_choice(ui, editor));
             ui.end_row();
         });
 
         let settings = self.encoding.settings(self.preset, &editor.project);
-        let range = export_range(editor, self.loop_only && editor.time_selection.is_some());
+        let parts = self.path.as_ref().map_or(Vec::new(), |path| parts(editor, self.scope, path));
         let rate = editor.project.settings.frame_rate;
-        let length = range.map_or("rien à rendre".to_owned(), |(start, end)| {
-            format!("de {} à {}", start.to_timecode(rate), end.to_timecode(rate))
-        });
+        let length = match parts.as_slice() {
+            [] => "rien à rendre".to_owned(),
+            [Part { range: (start, end), .. }] => {
+                format!("de {} à {}", start.to_timecode(rate), end.to_timecode(rate))
+            }
+            parts => format!("{} fichiers", parts.len()),
+        };
         ui.label(
             RichText::new(format!(
                 "{}×{} · {:.2} i/s · {} {} · AAC {} kb/s {:.1} kHz · {length}",
@@ -473,9 +501,15 @@ impl RenderDialog {
             .color(theme::TEXT_DIM)
             .small(),
         );
+        if let [first, .., last] = parts.as_slice() {
+            let name = |part: &Part| part.path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let all: Vec<String> = parts.iter().map(name).collect();
+            let named = format!("De « {} » à « {} »", name(first), name(last));
+            ui.label(RichText::new(named).color(theme::TEXT_DIM).small()).on_hover_text(all.join("\n"));
+        }
         ui.separator();
 
-        let blocker = self.blocker(editor, has_gpu, range.map(|range| (&editor.project, range)));
+        let blocker = self.blocker(editor, has_gpu, &editor.project, &parts);
         if self.doubts.is_empty() {
             ui.horizontal(|ui| {
                 let text = if self.queue.is_busy() { "Ajouter à la file" } else { "Rendre" };
@@ -483,11 +517,8 @@ impl RenderDialog {
                 if let Some(reason) = blocker {
                     ui.label(RichText::new(reason).color(theme::TEXT_DIM).small());
                 }
-                if let Some(range) = range.filter(|_| start.clicked()) {
-                    self.doubts = self.find_doubts(editor, range);
-                    if self.doubts.is_empty() {
-                        self.start(editor, settings, range);
-                    }
+                if start.clicked() {
+                    self.ask(editor, settings, parts);
                 }
             });
         } else {
@@ -496,8 +527,8 @@ impl RenderDialog {
             }
             ui.horizontal(|ui| {
                 let sure = ui.add_enabled(blocker.is_none(), egui::Button::new("Rendre quand même"));
-                if let Some(range) = range.filter(|_| sure.clicked()) {
-                    self.start(editor, settings, range);
+                if sure.clicked() {
+                    self.ask(editor, settings, parts);
                 } else if ui.button("Annuler").clicked() {
                     self.doubts.clear();
                 }
@@ -512,24 +543,9 @@ impl RenderDialog {
 
 #[cfg(test)]
 mod tests {
+    use vegars_core::Time;
+
     use super::*;
-
-    #[test]
-    fn the_range_is_the_project_or_the_loop_region() {
-        let mut editor = Editor::default();
-        assert_eq!(export_range(&editor, false), None);
-
-        editor.generate_test_clips();
-        let end = editor.project.duration();
-        assert_eq!(export_range(&editor, false), Some((Time::ZERO, end)));
-        // Without a selection, "loop only" falls back to the whole project.
-        assert_eq!(export_range(&editor, true), Some((Time::ZERO, end)));
-
-        let selection = (Time::from_secs(2), Time::from_secs(5));
-        editor.time_selection = Some(selection);
-        assert_eq!(export_range(&editor, true), Some(selection));
-        assert_eq!(export_range(&editor, false), Some((Time::ZERO, end)));
-    }
 
     #[test]
     fn the_preset_is_recalled_by_name() {
@@ -585,26 +601,40 @@ mod tests {
     fn a_media_of_the_project_is_never_overwritten() {
         let mut editor = Editor::default();
         editor.project.add_media("C:/rushes/Prise.mp4", Time::from_secs(5), None, []);
-        let mut dialog = RenderDialog { path: Some("c:\\rushes\\prise.mp4".into()), ..Default::default() };
-        let wanted = Some((&editor.project, (Time::ZERO, Time::from_secs(5))));
-        assert!(dialog.blocker(&editor, true, wanted).unwrap().contains("média du projet"));
-        dialog.path = Some("C:/rushes/film.mp4".into());
-        assert_eq!(dialog.blocker(&editor, true, wanted), None);
-        assert!(dialog.blocker(&editor, true, None).unwrap().contains("vide"));
-        assert!(dialog.blocker(&editor, false, wanted).unwrap().contains("GPU"));
+        let dialog = RenderDialog { path: Some("C:/rushes/x.mp4".into()), ..Default::default() };
+        let part = |path: &str| Part { path: path.into(), range: (Time::ZERO, Time::from_secs(5)) };
+        let blocker = |has_gpu, parts: &[Part]| dialog.blocker(&editor, has_gpu, &editor.project, parts);
+        // Any of them is enough.
+        let (free, taken) = (part("C:/rushes/film.mp4"), part("c:\\rushes\\prise.mp4"));
+        assert!(blocker(true, &[free.clone(), taken]).unwrap().contains("média du projet"));
+        assert_eq!(blocker(true, std::slice::from_ref(&free)), None);
+        assert!(blocker(true, &[]).unwrap().contains("vide"));
+        assert!(blocker(false, &[free]).unwrap().contains("GPU"));
+        let nowhere = RenderDialog::default();
+        assert!(nowhere.blocker(&editor, true, &editor.project, &[]).unwrap().contains("Choisissez"));
     }
 
     #[test]
     fn a_file_is_replaced_only_once_the_user_agreed() {
         let path = std::env::temp_dir().join(format!("vegars-agreed-{}.mp4", std::process::id()));
-        let (editor, range) = (Editor::default(), (Time::ZERO, Time::from_secs(1)));
+        let editor = Editor::default();
+        let range = (Time::ZERO, Time::from_secs(1));
+        let other = Part { path: path.with_extension("autre.mp4"), range };
+        let parts = [Part { path: path.clone(), range }, other.clone()];
         let mut dialog = RenderDialog { path: Some(path.clone()), chosen: true, ..Default::default() };
-        assert!(dialog.find_doubts(&editor, range).is_empty());
+        assert!(dialog.find_doubts(&editor, &parts).is_empty());
         std::fs::write(&path, "a render").unwrap();
-        assert!(dialog.find_doubts(&editor, range)[0].contains("existe déjà"));
+        assert!(dialog.find_doubts(&editor, &parts)[0].contains("existe déjà"));
         dialog.may_replace = true;
-        assert!(dialog.find_doubts(&editor, range).is_empty());
-        std::fs::remove_file(&path).unwrap();
+        assert!(dialog.find_doubts(&editor, &parts).is_empty());
+        // Which was only for the file they chose.
+        std::fs::write(&other.path, "a render").unwrap();
+        assert!(dialog.find_doubts(&editor, &parts)[0].contains("autre.mp4 existe déjà"));
+        dialog.may_replace = false;
+        assert!(dialog.find_doubts(&editor, &parts)[0].starts_with("2 fichiers existent déjà"));
+        for path in [&path, &other.path] {
+            std::fs::remove_file(path).unwrap();
+        }
 
         // Another project does not write over the renders of this one.
         dialog.project_replaced(&editor);
@@ -661,6 +691,62 @@ mod tests {
         run(&mut editor, "autre.mp4", true);
         assert!(editor.status.contains("ont changé"), "{}", editor.status);
         assert!(editor.project.media.is_empty() && dir.join("autre.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_not_listed_is_not_replaced() {
+        let dir = std::env::temp_dir().join(format!("vegars-listed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = |name: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, "a render").unwrap();
+            Part { path, range: (Time::ZERO, Time::from_secs(1)) }
+        };
+        let (first, second) = (part("film - 01.mp4"), part("film - 02.mp4"));
+        let mut editor = Editor::default();
+        let mut dialog = RenderDialog { path: Some(dir.join("film.mp4")), ..Default::default() };
+        let settings = dialog.encoding.settings(dialog.preset, &editor.project);
+        dialog.ask(&mut editor, settings, vec![first.clone()]);
+        assert!(dialog.doubts.len() == 1 && !dialog.queue.is_busy());
+        // A region was added before the user agreed.
+        dialog.ask(&mut editor, settings, vec![first.clone(), second.clone()]);
+        assert!(dialog.doubts[0].contains("film - 02.mp4") && !dialog.queue.is_busy());
+        dialog.ask(&mut editor, settings, vec![first, second]);
+        assert!(dialog.doubts.is_empty() && dialog.queue.is_busy());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// On real renders: a file for each region, each as long as it.
+    #[test]
+    fn three_regions_give_three_files() {
+        let Some(gpu) = vegars_render::headless_device() else { return };
+        let dir = std::env::temp_dir().join(format!("vegars-regions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut editor = Editor::default();
+        (editor.project.settings.width, editor.project.settings.height) = (320, 180);
+        editor.generate_test_clips();
+        for (start, end, label) in [(0, 1, "Départ"), (4, 6, "Route"), (8, 11, "")] {
+            let [start, end] = [start, end].map(Time::from_secs);
+            vegars_core::ops::add_region(&mut editor.project, start, end, label).unwrap();
+        }
+        let mut dialog = RenderDialog { path: Some(dir.join("film.mp4")), scope: Scope::Regions, ..Default::default() };
+        let parts = parts(&editor, dialog.scope, dialog.path.as_deref().unwrap());
+        assert_eq!(dialog.blocker(&editor, true, &editor.project, &parts), None);
+        let settings = dialog.encoding.settings(dialog.preset, &editor.project);
+        dialog.start(&mut editor, settings, parts);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while dialog.queue.is_busy() {
+            assert!(std::time::Instant::now() < deadline);
+            if let Some(ended) = dialog.queue.update(Some(gpu.clone()), || {}) {
+                assert_eq!(ended.outcome, Outcome::Finished, "{}", ended.text);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let lengths = ["film - 01 Départ.mp4", "film - 02 Route.mp4", "film - 03.mp4"]
+            .map(|name| vegars_media::probe(&dir.join(name)).unwrap().duration.as_secs_f64().round());
+        assert_eq!(lengths, [1.0, 2.0, 3.0]);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
