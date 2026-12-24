@@ -26,6 +26,13 @@ fn at_normal_speed(event: &Event) -> bool {
     (event.rate - 1.0).abs() < 1e-6
 }
 
+/// The speed at which the sound of an event is stretched. Pieces sped up
+/// together get speeds that differ by a rounding: brought to the same one, they
+/// share what is computed. Over an hour, it moves the sound by a few samples at most.
+fn stretch_rate(event: &Event) -> f64 {
+    (event.rate * 1e8).round() / 1e8
+}
+
 /// What identifies a part of a stretched sound. The place of an event is not
 /// in it: those that play the same part, such as the two sides of a cut, share
 /// it and go on from one another.
@@ -44,11 +51,11 @@ impl StretchKey {
         let source = event.audio_source().filter(|_| event.preserve_pitch && !at_normal_speed(event));
         let part_at = |time: Time| {
             let elapsed = if event.reversed { event.end() - time } else { time - event.start };
-            let seconds = event.source_offset.as_secs_f64() / event.rate + elapsed.as_secs_f64();
+            let seconds = event.source_offset.as_secs_f64() / stretch_rate(event) + elapsed.as_secs_f64();
             StretchMap::part_of((seconds * f64::from(PCM_RATE)) as i64)
         };
         let (a, b) = (part_at(from.max(event.start)), part_at(to.min(event.end())));
-        let rate_bits = event.rate.to_bits();
+        let rate_bits = stretch_rate(event).to_bits();
         source
             .into_iter()
             .flat_map(move |source| (a.min(b)..=a.max(b)).map(move |part| Self { source, rate_bits, part }))
@@ -421,7 +428,7 @@ fn mix_events(
         // one second of a stretched sound stands for `rate` seconds of source.
         let source_offset = event.source_offset.as_secs_f64();
         let (offset, pace) = match pitch_kept {
-            Some(_) => (source_offset / event.rate, 1.0),
+            Some(_) => (source_offset / stretch_rate(event), 1.0),
             None => (source_offset, if at_normal_speed(event) { 1.0 } else { event.rate }),
         };
         let [open_start, open_end] = open_edges(track, event);
@@ -1038,6 +1045,24 @@ mod tests {
         let out = heard(&cut, &mut StretchCache::default());
         assert!(same(&out, 0.0, 1.478) && same(&out, 2.202, 6.0));
         assert!(!same(&out, 1.48, 2.2));
+    }
+
+    #[test]
+    fn pieces_sped_up_together_share_what_is_computed() {
+        let mut fixture = Fixture::new();
+        let first = fixture.add(constant(8192, 8192, 28.0), 0.0, 28.0);
+        for at in [3.04, 7.52, 12.2, 18.36, 23.08] {
+            ops::split_at(&mut fixture.project, Time::from_secs_f64(at), &[]).unwrap();
+        }
+        let pieces: Vec<EventId> = fixture.project.all_events().map(|event| event.id).collect();
+        ops::group_events(&mut fixture.project, &pieces).unwrap();
+        ops::stretch_group(&mut fixture.project, first, ops::Edge::End, Time::from_secs_f64(2.32)).unwrap();
+        // The length of each piece is rounded: they have nearly the same speed.
+        let speeds: HashSet<u64> = fixture.project.all_events().map(|event| event.rate.to_bits()).collect();
+        assert!(speeds.len() > 1);
+        let mut cache = StretchCache::default();
+        stretch(&mut cache, &fixture.project, &fixture.sources);
+        assert_eq!(cache.ready.len(), 1);
     }
 
     #[test]
