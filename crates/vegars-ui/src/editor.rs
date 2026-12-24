@@ -220,6 +220,7 @@ impl Editor {
         self.pending_imports.clear();
         self.sequence = None;
         self.relinks = Relinks::default();
+        self.precompositions = Precompositions::default();
         self.settings_offer = None;
         self.saved = Some(self.project.clone());
         self.status = "Nouveau projet".to_owned();
@@ -280,6 +281,7 @@ impl Editor {
         self.pending_imports.clear();
         self.sequence = None;
         self.relinks = Relinks::default();
+        self.precompositions = Precompositions::default();
         self.settings_offer = None;
         self.project_path = Some(path.to_owned());
         for media in &self.project.media {

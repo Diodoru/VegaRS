@@ -163,6 +163,7 @@ impl RenderDialog {
     pub fn project_replaced(&mut self, editor: &Editor) {
         (self.chosen, self.may_replace) = (false, false);
         self.doubts.clear();
+        self.queue.replace_nothing();
         self.suggest_file(editor);
     }
 
@@ -706,6 +707,43 @@ mod tests {
         run(&mut editor, "autre.mp4", true);
         assert!(editor.status.contains("ont changé"), "{}", editor.status);
         assert!(editor.project.media.is_empty() && dir.join("autre.mp4").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Versions of a film have the same events: those of the one opened while a
+    /// precomposition of another is rendered, or read, stay.
+    #[test]
+    fn a_precomposition_stays_in_its_project() {
+        let Some(gpu) = vegars_render::headless_device() else { return };
+        let dir = std::env::temp_dir().join(format!("vegars-precompose-versions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut editor, ctx) = (Editor::default(), egui::Context::default());
+        (editor.project.settings.width, editor.project.settings.height) = (320, 180);
+        editor.generate_test_clips();
+        let film = dir.join("film-v2.vrs");
+        assert!(editor.save_project(film.clone()));
+        let mut dialog = RenderDialog::default();
+        for (name, once_rendered) in [("pendant.mp4", false), ("apres.mp4", true)] {
+            editor.set_selection(editor.project.tracks[0].events[..1].iter().map(|event| event.id).collect());
+            let events = precompose(&editor.project, editor.selection()).unwrap();
+            dialog.queue_precomposition(&mut editor, events, dir.join(name), true);
+            assert!(dialog.queue.is_busy(), "{}", editor.status);
+            let mut opened = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while dialog.queue.is_busy() || editor.library.is_busy() || !opened {
+                assert!(std::time::Instant::now() < deadline, "{}", editor.status);
+                if !opened && (!once_rendered || editor.precompositions.are_waiting()) {
+                    // As the application does.
+                    opened = editor.open_project(&film, std::time::Instant::now());
+                    dialog.project_replaced(&editor);
+                }
+                dialog.run(&ctx, &mut editor, Some(gpu.clone()));
+                editor.poll_media();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            editor.poll_media();
+            assert!(dir.join(name).exists() && !editor.is_dirty(), "{name}: {}", editor.status);
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

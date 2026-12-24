@@ -69,6 +69,12 @@ impl RenderQueue {
         self.renders.iter().filter(pending).any(|render| same_file(&render.path, path))
     }
 
+    /// The project was left: its precompositions stay files. Another version of
+    /// it has the same events, which are not to be replaced.
+    pub fn replace_nothing(&mut self) {
+        self.renders.iter_mut().for_each(|render| render.replaces = None);
+    }
+
     pub fn is_empty(&self) -> bool {
         self.renders.is_empty()
     }
