@@ -15,7 +15,6 @@ use vegars_core::{
 
 use vegars_media::{LibraryEvent, MediaInfo, MediaLibrary, OutputDevice, Peaks, ProxyLibrary};
 
-use crate::demo;
 use crate::import::{self, Part, Placement};
 use crate::imports::Sequence;
 use crate::placeholder;
@@ -652,11 +651,6 @@ impl Editor {
         self.apply_with(label, move |project| {
             ops::insert_over_picture(project, &new_track, name, start, length, content).map(|_| ())
         });
-    }
-
-    /// Add a few grouped video/audio placeholder clips after the last event.
-    pub fn generate_test_clips(&mut self) {
-        self.apply_with("Générer des clips de test", demo::generate_test_clips);
     }
 
     // --- Media ------------------------------------------------------------
