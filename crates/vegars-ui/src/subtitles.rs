@@ -7,6 +7,7 @@ use vegars_core::subtitles::{parse_srt, to_srt};
 use vegars_core::{ops, EventContent, TrackId, TrackKind};
 
 use crate::editor::Editor;
+use crate::imports::renamed;
 
 const EXTENSION: &str = "srt";
 
@@ -29,7 +30,10 @@ impl Editor {
     pub fn ask_where_to_export_subtitles(&mut self) {
         let suggested = format!("{}.{EXTENSION}", self.project.name);
         if let Some(path) = dialog("Exporter les sous-titres").set_file_name(suggested).save_file() {
-            self.export_subtitles(&path.with_extension(EXTENSION));
+            match renamed(&path, EXTENSION) {
+                Ok(path) => drop(self.export_subtitles(&path)),
+                Err(refusal) => self.status = refusal,
+            }
         }
     }
 

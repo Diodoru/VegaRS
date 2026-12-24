@@ -17,6 +17,12 @@ use std::ops::RangeInclusive;
 
 use egui::{Slider, SliderClamping};
 
+/// A number as it is typed, with a decimal point or a comma.
+pub fn parse_number(text: &str) -> Option<f64> {
+    let text: String = text.chars().filter(|letter| !letter.is_whitespace()).collect();
+    text.replace(',', ".").replace('\u{2212}', "-").parse().ok()
+}
+
 /// A slider that only changes what the user changes, shown with `decimals`. By
 /// default, egui writes the value back at each frame, rounded as it is shown and
 /// brought inside the range: just looking at a project would edit it. Leaving
@@ -31,5 +37,5 @@ pub fn edit_slider(value: &mut f32, range: RangeInclusive<f32>, decimals: i32) -
         }
         f64::from(*value)
     });
-    slider.clamping(SliderClamping::Edits).max_decimals(decimals as usize)
+    slider.clamping(SliderClamping::Edits).max_decimals(decimals as usize).custom_parser(parse_number)
 }
