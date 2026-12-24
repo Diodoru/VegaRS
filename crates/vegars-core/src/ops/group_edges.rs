@@ -116,11 +116,14 @@ pub fn stretch_group(project: &mut Project, id: EventId, edge: Edge, at: Time) -
     }
     let place = |time: Time| if time == old { at } else { fixed + (time - fixed).scale(factor) };
     let ids = project.expand_groups(&[id]);
+    // What follows on the tracks of those that go with it comes after their edge.
+    let companions = with_companions(project, id, edge)?;
     let mut tracks = Vec::new();
     for id in &ids {
         let track = project.track_of_event_mut(*id)?;
-        tracks.push((track.id, old));
+        let on = track.id;
         let event = track.event_mut(*id).ok_or(EditError::EventNotFound(*id))?;
+        tracks.push((on, if companions.contains(id) { edge.of(event) } else { old }));
         let (start, end) = (place(event.start), place(event.end()));
         if start < Time::ZERO || end <= start {
             return Err(EditError::InvalidLength);
@@ -232,6 +235,22 @@ mod tests {
         assert!(stretch_group(&mut project.clone(), first[0], Edge::Start, secs(-5.0)).is_err());
         // Too fast for one of them is too fast for all.
         assert!(stretch_group(&mut faster, first[0], Edge::End, secs(1.0)).is_err());
+    }
+
+    #[test]
+    fn what_follows_a_clip_follows_the_edge_of_its_longer_sound() {
+        let (mut project, [first, second], _) = recording();
+        // The next picture is on its own.
+        project.event_mut(second[0]).unwrap().group = None;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            for delta in [2.0, -2.0] {
+                let mut project = project.clone();
+                (project.auto_ripple, project.ripple_scope) = (true, scope);
+                stretch_group(&mut project, first[1], Edge::End, secs(11.0 + delta)).unwrap();
+                let expected = [(10.0, 20.0), (11.0, 20.0), (10.0, 20.0)].map(|(a, b)| (a + delta, b + delta));
+                assert_eq!(spans(&project, second), expected, "{scope:?} by {delta}");
+            }
+        }
     }
 
     #[test]
