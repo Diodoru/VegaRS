@@ -1069,7 +1069,7 @@ mod tests {
     #[test]
     fn a_drag_is_one_undo_step_after_something_was_typed() {
         let mut tab = Driven::new(|_| {});
-        for (number, rail) in [(5, 0), (5, 6), (15, 16), (19, 18), (13, 17)] {
+        for (number, rail) in [(5, 0), (5, 6), (15, 16), (19, 18), (13, 11)] {
             tab.type_and_drag(tab.numbers[number].center(), tab.rails[rail]);
             assert_eq!(tab.steps(), 2, "{}, then {}", SLIDERS[number].0, SLIDERS[rail].0);
         }
@@ -1104,7 +1104,9 @@ mod tests {
             let [red, green, blue] = tab.event().fx.wheels.gain;
             (red - green - 0.1).abs() < 1e-3 && (green - blue - 0.1).abs() < 1e-3
         };
-        tab.write(tab.numbers[13].center(), "0,95");
+        // Each key counts, without Enter: a click elsewhere may show another clip first.
+        tab.click(tab.numbers[13].center());
+        "0,95".chars().for_each(|letter| tab.frame(vec![Input::Text(letter.to_string())]));
         assert!(is_tinted(&tab) && (tab.event().fx.wheels.gain[1] - 0.95).abs() < 1e-3);
         // To the end and back.
         let [start, middle] = [0.0, 0.5].map(|x| tab.rails[13].lerp_inside(vec2(x, 0.5)));
@@ -1114,6 +1116,9 @@ mod tests {
         tab.button(middle, false);
         assert!(is_tinted(&tab));
         assert_eq!(tab.steps(), 2);
+        // The first click of the two sends the level near the end.
+        tab.double_click(tab.rails[13].lerp_inside(vec2(0.05, 0.5)));
+        assert!(is_tinted(&tab) && (tab.event().fx.wheels.gain[1] - 1.0).abs() < 1e-3);
     }
 
     #[test]
