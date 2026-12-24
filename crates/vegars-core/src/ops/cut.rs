@@ -1,11 +1,12 @@
 //! Cutting stretches of time out of the timeline, such as the silences of a
 //! recording.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::ids::{EventId, TrackId};
+use crate::ops::edit::resize_end;
 use crate::ops::ripple::{merge_spans, remove_time_from_marks, with_whole_clips};
 use crate::ops::split::split_at;
 use crate::project::{Project, RippleScope};
@@ -26,26 +27,57 @@ pub fn cut_ranges(
 ) -> EditResult<()> {
     let source = project.track(track).ok_or(EditError::TrackNotFound(track))?;
     let ranges = merge_spans(ranges.iter().copied().filter(|(start, end)| start < end).collect());
-    let touched = source.events.iter().filter(|event| ranges.iter().any(|(a, b)| event.start < *b && event.end() > *a));
-    let touched = project.whole_groups(&touched.map(|event| event.id).collect::<Vec<_>>());
+    // What each of them cuts, told before anything is: a cut in a crossfade can
+    // take away the start of a sound, whose picture is still to be cut.
+    let cuts: Vec<(Time, Time, Vec<EventId>)> = ranges
+        .into_iter()
+        .map(|(from, to)| {
+            let events = source.events.iter().filter(|event| event.start < to && event.end() > from);
+            (from, to, project.whole_groups(&events.map(|event| event.id).collect::<Vec<_>>()))
+        })
+        .collect();
+    let touched: HashSet<EventId> = cuts.iter().flat_map(|(_, _, ids)| ids).copied().collect();
     if touched.is_empty() {
         return Err(EditError::NothingToDo("no event to cut"));
     }
     let moved: HashSet<TrackId> = match scope {
         RippleScope::AllTracks => project.tracks.iter().map(|track| track.id).collect(),
         RippleScope::AffectedTracks => {
-            let holds = |track: &&Arc<crate::track::Track>| touched.iter().any(|id| track.event(*id).is_some());
+            let holds =
+                |track: &&Arc<crate::track::Track>| track.events.iter().any(|event| touched.contains(&event.id));
             project.tracks.iter().filter(holds).map(|track| track.id).collect()
         }
     };
+    // How long each part of a clip fades in over what it follows. What is laid
+    // over a longer event does not follow it.
+    let mut fades: HashMap<EventId, Time> = HashMap::new();
+    for events in project.tracks.iter().filter(|track| moved.contains(&track.id)).map(|track| &track.events) {
+        let mut reach = Time::ZERO;
+        for event in events {
+            if event.group.is_some() && event.start <= reach && reach <= event.end() {
+                fades.insert(event.id, reach - event.start);
+            }
+            reach = reach.max(event.end());
+        }
+    }
     with_whole_clips(project, &[], |project| {
         // From the last one to the first: what is left to cut does not move.
-        for (from, to) in ranges.into_iter().rev() {
-            remove_events_between(project, track, from, to)?;
+        for (from, to, ids) in cuts.into_iter().rev() {
+            remove_events_between(project, ids, from, to)?;
             close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
         }
         Ok(())
-    })
+    })?;
+    // The picture over what was cut may be that of the next clip. It came along
+    // with its own sound, over the end of the picture before, which gives way.
+    let mut ends = Vec::new();
+    for events in project.tracks.iter().filter(|track| moved.contains(&track.id)).map(|track| &track.events) {
+        for (event, next) in events.iter().zip(events.iter().skip(1)) {
+            let end = fades.get(&next.id).map(|fade| next.start + *fade);
+            ends.extend(end.filter(|end| event.start < *end && *end < event.end()).map(|end| (event.id, end)));
+        }
+    }
+    ends.into_iter().try_for_each(|(id, end)| resize_end(project, id, end, false))
 }
 
 /// Remove what every track shows between two instants. With `close`, all that
@@ -75,21 +107,9 @@ pub fn remove_range(project: &mut Project, from: Time, to: Time, close: bool) ->
     Ok(())
 }
 
-/// Remove what the events of `track`, and those grouped with them, show
-/// between two instants.
-fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: Time) -> EditResult<()> {
-    let overlaps = |project: &Project, id: &EventId| {
-        project.event(*id).is_some_and(|event| event.start < to && event.end() > from)
-    };
-    // Straight from the track: a long recording is cut in thousands of parts.
-    let events = project.track(track).into_iter().flat_map(|track| &track.events);
-    let of_track: Vec<EventId> =
-        events.filter(|event| event.start < to && event.end() > from).map(|event| event.id).collect();
-    if of_track.is_empty() {
-        return Ok(());
-    }
-    let mut ids = project.whole_groups(&of_track);
-    ids.retain(|id| overlaps(project, id));
+/// Remove what the events of `ids` show between two instants.
+fn remove_events_between(project: &mut Project, mut ids: Vec<EventId>, from: Time, to: Time) -> EditResult<()> {
+    ids.retain(|id| project.event(*id).is_some_and(|event| event.start < to && event.end() > from));
     for at in [to, from] {
         let cut = |id: &EventId| project.event(*id).is_some_and(|event| event.start < at && at < event.end());
         let cut: Vec<EventId> = ids.iter().copied().filter(cut).collect();
@@ -220,6 +240,105 @@ mod tests {
         println!("1500 cuts in {:?}", start.elapsed());
         assert_eq!(project.track(voice).unwrap().events.len(), 1501);
         assert_eq!(project.track(video).unwrap().end(), secs(5700.0));
+    }
+
+    #[test]
+    fn a_range_that_ends_inside_crossfades_leaves_clean_cuts() {
+        let (mut project, track) = project_with_track();
+        // Crossfades from 8 to 10 s, and from 18 to 20 s.
+        for start in [0.0, 8.0, 18.0] {
+            add(&mut project, track, start, if start == 8.0 { 12.0 } else { 10.0 });
+        }
+        remove_range(&mut project, secs(9.0), secs(19.0), false).unwrap();
+        assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (19.0, 28.0, 1.0)]);
+    }
+
+    /// Clips of one recording, each a picture and its sound, grouped.
+    fn recorded(clips: [[(f64, f64); 2]; 2]) -> (Project, [TrackId; 2]) {
+        let (mut project, video) = project_with_track();
+        let voice = project.add_track(TrackKind::Audio, "Voix");
+        let media = project.add_media("prise.mkv", secs(60.0), None, None);
+        for [picture, sound] in clips {
+            let ids = [(video, picture), (voice, sound)].map(|(track, (start, end))| {
+                let id = add(&mut project, track, start, end - start);
+                let event = project.event_mut(id).unwrap();
+                (event.media, event.source_offset) = (Some(media), secs(start));
+                id
+            });
+            group_events(&mut project, &ids).unwrap();
+        }
+        (project, [video, voice])
+    }
+
+    #[test]
+    fn a_silence_that_ends_in_a_dissolve_leaves_the_sound_in_time() {
+        // The sound of the second clip starts before its picture, or after it.
+        for start in [8.2, 9.2] {
+            for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+                let (mut project, tracks) = recorded([[(0.0, 10.0); 2], [(9.0, 20.0), (start, 20.0)]]);
+                cut_ranges(&mut project, tracks[1], &[(secs(8.5), secs(9.5))], scope).unwrap();
+                for track in tracks {
+                    assert_eq!(parts(&project, track), [(0.0, 8.5, 0.0), (8.5, 19.0, 9.5)], "{start}, {scope:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_silences_in_one_dissolve_of_the_sounds_cut_the_picture_twice() {
+        // The pictures are cut straight at 10 s, the sounds dissolve from 6 to 14 s.
+        let (mut project, tracks) = recorded([[(0.0, 10.0), (0.0, 14.0)], [(10.0, 20.0), (6.0, 20.0)]]);
+        let ranges = [(9.0, 11.0), (12.0, 13.0)].map(|(from, to)| (secs(from), secs(to)));
+        cut_ranges(&mut project, tracks[1], &ranges, RippleScope::AffectedTracks).unwrap();
+        for track in tracks {
+            assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (9.0, 10.0, 11.0), (10.0, 17.0, 13.0)]);
+        }
+    }
+
+    #[test]
+    fn a_silence_next_to_a_cut_leaves_the_pictures_joined_as_they_were() {
+        // The sound of the first clip goes on under the next one, or that of the
+        // next one starts early; the pictures are cut straight, or dissolve.
+        for (cut, silence) in [(12.0, 10.5), (8.0, 8.5)] {
+            for dissolve in [0.0, 0.4] {
+                let clips = [[(0.0, 10.0), (0.0, cut)], [(10.0 - dissolve, 20.0), (cut, 20.0)]];
+                let (mut project, [video, voice]) = recorded(clips);
+                // Another silence before it cuts the first picture in two.
+                let ranges = [(4.0, 5.0), (silence, silence + 1.0)].map(|(from, to)| (secs(from), secs(to)));
+                cut_ranges(&mut project, voice, &ranges, RippleScope::AffectedTracks).unwrap();
+                let next = 8.0 - dissolve;
+                let pictures: Vec<_> = parts(&project, video).iter().map(|(start, end, _)| (*start, *end)).collect();
+                assert_eq!(pictures, [(0.0, 4.0), (4.0, 8.0), (next, 18.0)], "sound until {cut}");
+                let shown = |track| project.track(track).unwrap().events.last().unwrap().source_time_at(secs(15.0));
+                assert_eq!([video, voice].map(shown), [secs(17.0); 2]);
+            }
+        }
+    }
+
+    #[test]
+    fn what_is_laid_over_a_clip_takes_nothing_from_it() {
+        let (mut project, video) = project_with_track();
+        let [voice, music] = ["Voix", "Musique"].map(|name| project.add_track(TrackKind::Audio, name));
+        // Two clips that dissolve into each other, two photos over the first one,
+        // and effects a little after the end of the music.
+        for (start, end) in [(0.0, 40.0), (38.0, 50.0)] {
+            let ids = [video, voice].map(|track| add(&mut project, track, start, end - start));
+            group_events(&mut project, &ids).unwrap();
+        }
+        for start in [5.0, 20.0] {
+            add(&mut project, video, start, 3.0);
+        }
+        add(&mut project, music, 0.0, 32.0);
+        let effects = [33.0, 45.0].map(|start| add(&mut project, music, start, 4.0));
+        group_events(&mut project, &effects).unwrap();
+
+        let ranges = [(10.0, 11.0), (30.0, 32.0)].map(|(from, to)| (secs(from), secs(to)));
+        cut_ranges(&mut project, voice, &ranges, RippleScope::AllTracks).unwrap();
+
+        let spans = |track| parts(&project, track).iter().map(|(start, end, _)| (*start, *end)).collect::<Vec<_>>();
+        assert_eq!(spans(voice), [(0.0, 10.0), (10.0, 29.0), (29.0, 37.0), (35.0, 47.0)]);
+        assert_eq!(spans(video), [(0.0, 10.0), (5.0, 8.0), (10.0, 29.0), (19.0, 22.0), (29.0, 37.0), (35.0, 47.0)]);
+        assert_eq!(spans(music), [(0.0, 32.0), (30.0, 34.0), (42.0, 46.0)]);
     }
 
     #[test]

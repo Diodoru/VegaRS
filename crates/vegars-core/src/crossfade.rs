@@ -4,6 +4,7 @@
 //! moving an event over its neighbour creates the crossfade and moving it
 //! away removes it, with no state to keep in sync.
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -183,6 +184,19 @@ impl Track {
             }
         }
         TrackOverlaps(by_event)
+    }
+
+    /// The crossfade at work at `time` that the event `id` takes part in.
+    pub fn crossfade_of(&self, id: EventId, time: Time) -> Option<Overlap> {
+        let started = &self.events[..self.events.partition_point(|event| event.start <= time)];
+        let index = started.iter().position(|event| event.id == id)?;
+        let overlaps = started.iter().enumerate().filter_map(|(position, other)| match position.cmp(&index) {
+            _ if time >= other.end() => None,
+            Ordering::Less => overlap_of(other, &started[index]),
+            Ordering::Equal => None,
+            Ordering::Greater => overlap_of(&started[index], other),
+        });
+        overlaps.into_iter().find(|overlap| overlap.kind == OverlapKind::Crossfade && overlap.contains(time))
     }
 
     /// Automatic crossfades and punch-ins between the events of the track.

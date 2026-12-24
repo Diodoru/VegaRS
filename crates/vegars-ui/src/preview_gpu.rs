@@ -127,7 +127,7 @@ impl PreviewRenderer {
         let media = project.media(event.media?)?;
         let [u, v] = turned_uv(media.video?.turns, [u, v]);
         let file = preview_file(&media.path, proxies, &self.frames);
-        let frame = self.frames.frame(&file, event.source_time_at(time), false)?;
+        let frame = self.frames.frame(&file, event.picture_time_at(time), false)?;
         let (x, y) = ((u * frame.width as f32) as i64, (v * frame.height as f32) as i64);
         let mut sum = [0.0; 3];
         for (dx, dy) in (-AROUND..=AROUND).flat_map(|dy| (-AROUND..=AROUND).map(move |dx| (dx, dy))) {
