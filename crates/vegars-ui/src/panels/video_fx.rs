@@ -19,9 +19,9 @@ use vegars_core::{
 use vegars_render::FontEntry;
 
 use crate::editor::Editor;
-use crate::panels::edit_slider;
 use crate::panels::keys::{self, KeyAction, Keys};
 use crate::panels::looks::{self, gesture_key, Grading};
+use crate::panels::{add_slider, edit_slider};
 use crate::theme;
 
 /// One slider of the grading panel.
@@ -219,8 +219,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             let slider = edit_slider(&mut value, control.range.0..=control.range.1, 1)
                 .suffix(control.suffix)
                 .logarithmic(control.logarithmic);
-            let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
-            if response.double_clicked() {
+            if add_slider(ui, editor, slider).double_clicked() {
                 value = control.neutral;
             }
             if is_real_change(shown, value) {
@@ -239,9 +238,6 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
                     Edit::SetTransformKey { id: first_id, key: key(transform, cursor.interpolation) }
                 };
                 editor.apply_live(edit, gesture_key(control.label, first_id));
-            }
-            if response.drag_stopped() || response.lost_focus() {
-                editor.end_live();
             }
             ui.end_row();
         }
@@ -367,13 +363,9 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
 /// Apply what was asked for in a row of keyframes. Drawing a curve is a single
 /// gesture.
 fn apply_key_edit(ui: &Ui, editor: &mut Editor, edit: Option<Edit>, gesture: u64) {
-    let edited = edit.is_some();
-    if let Some(edit) = edit {
-        editor.apply_live(edit, gesture);
-    }
-    // Only its own gesture: another one may be going on, without the mouse.
-    let (down, released) = ui.input(|input| (input.pointer.any_down(), input.pointer.any_released()));
-    if released || edited && !down {
+    let Some(edit) = edit else { return };
+    editor.apply_live(edit, gesture);
+    if !ui.input(|input| input.pointer.any_down()) {
         editor.end_live();
     }
 }
@@ -418,8 +410,7 @@ fn grading(ui: &mut Ui, editor: &mut Editor, grading: &Grading, now: Instant) {
             let slider = edit_slider(&mut value, control.range.0..=control.range.1, 2)
                 .suffix(control.suffix)
                 .trailing_fill(true);
-            let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
-            if response.double_clicked() {
+            if add_slider(ui, editor, slider).double_clicked() {
                 value = control.neutral;
             }
             // The slider rounds what it shows, which is not a change.
@@ -427,9 +418,6 @@ fn grading(ui: &mut Ui, editor: &mut Editor, grading: &Grading, now: Instant) {
                 let mut fx = *current;
                 (control.set)(&mut fx, value);
                 grading.change(editor, fx, control.label);
-            }
-            if response.drag_stopped() || response.lost_focus() {
-                editor.end_live();
             }
             ui.end_row();
         }
@@ -582,9 +570,11 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
 
 #[cfg(test)]
 mod tests {
+    use egui::{pos2, vec2, Event as Input, Key, Modifiers, PointerButton, Pos2, Rect};
     use vegars_core::{EventSpec, Time};
 
     use super::*;
+    use crate::dock;
 
     #[test]
     fn pictures_fit_or_fill_the_frame_at_the_cursor() {
@@ -783,7 +773,6 @@ mod tests {
 
     #[test]
     fn a_slider_changes_what_is_typed_or_dragged_and_nothing_else() {
-        use egui::{pos2, Event as Input, Key, Modifiers, PointerButton};
         let button = |pos, pressed| {
             let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
             vec![Input::PointerMoved(pos), Input::PointerButton { pos, button, pressed, modifiers }]
@@ -814,5 +803,196 @@ mod tests {
         ];
         drive(&mut value, drag);
         assert!(value > 0.4 && value <= 0.6, "dragged: {value}");
+    }
+
+    type Get = fn(&Event) -> f32;
+
+    /// The sliders of the tab for a clip, from top to bottom and from left to right.
+    const SLIDERS: [(&str, Get); 23] = [
+        ("Position X", |event| event.transform.position[0] * 100.0),
+        ("Position Y", |event| event.transform.position[1] * 100.0),
+        ("Échelle X", |event| event.transform.scale[0] * 100.0),
+        ("Échelle Y", |event| event.transform.scale[1] * 100.0),
+        ("Rotation", |event| event.transform.rotation),
+        ("Exposition", |event| event.fx.exposure),
+        ("Contraste", |event| event.fx.contrast),
+        ("Saturation", |event| event.fx.saturation),
+        ("Température", |event| event.fx.temperature),
+        ("Teinte", |event| event.fx.tint),
+        ("Flou", |event| event.fx.blur),
+        ("Ombres", |event| event.fx.wheels.lift.iter().sum::<f32>() / 3.0),
+        ("Tons moyens", |event| event.fx.wheels.gamma.iter().sum::<f32>() / 3.0),
+        ("Lumières", |event| event.fx.wheels.gain.iter().sum::<f32>() / 3.0),
+        ("Tolérance", |event| event.fx.key.tolerance),
+        ("Douceur du bord", |event| event.fx.key.softness),
+        ("Retrait du reflet", |event| event.fx.key.spill),
+        ("Centre X", |event| event.fx.mask.center[0] * 100.0),
+        ("Centre Y", |event| event.fx.mask.center[1] * 100.0),
+        ("Largeur", |event| event.fx.mask.size[0] * 100.0),
+        ("Hauteur", |event| event.fx.mask.size[1] * 100.0),
+        ("Rotation du masque", |event| event.fx.mask.rotation),
+        ("Contour progressif", |event| event.fx.mask.feather * 100.0),
+    ];
+
+    /// The tab in its dock, for a clip whose effects are all used, driven with the
+    /// mouse and the keyboard.
+    struct Driven {
+        ctx: egui::Context,
+        dock: egui_dock::DockState<dock::Tab>,
+        panels: dock::Panels,
+        editor: Editor,
+        id: EventId,
+        /// The track whose sound effects are shown, in their window.
+        sound: Option<vegars_core::TrackId>,
+        time: f64,
+        /// The rails and the numbers on the screen, in the order of [`SLIDERS`].
+        rails: Vec<Rect>,
+        numbers: Vec<Rect>,
+    }
+
+    impl Driven {
+        fn new(prepare: impl FnOnce(&mut Event)) -> Self {
+            let mut editor = Editor::default();
+            editor.generate_test_clips();
+            let id = editor.project.tracks[0].events[0].id;
+            let event = editor.project.event_mut(id).unwrap();
+            (event.fx.wheels.lift, event.fx.key.enabled) = ([0.01; 3], true);
+            event.fx.mask.shape = vegars_core::MaskShape::Ellipse;
+            prepare(event);
+            editor.select_only(id);
+            editor.apply_with("before", |_| Ok(()));
+            let ctx = egui::Context::default();
+            crate::theme::apply(&ctx);
+            ctx.enable_accesskit();
+            let dock = egui_dock::DockState::new(vec![dock::Tab::VideoFx]);
+            let (panels, rails, numbers) = (dock::Panels::default(), Vec::new(), Vec::new());
+            let mut driven = Self { ctx, dock, panels, editor, id, sound: None, time: 0.0, rails, numbers };
+            (0..3).for_each(|_| driven.frame(vec![]));
+            assert_eq!((driven.rails.len(), driven.numbers.len()), (SLIDERS.len(), SLIDERS.len()));
+            driven
+        }
+
+        fn frame(&mut self, events: Vec<Input>) {
+            self.time += 0.02;
+            let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(700.0, 1400.0)));
+            let input = egui::RawInput { screen_rect, time: Some(self.time), events, ..Default::default() };
+            let output = self.ctx.run_ui(input, |ui| {
+                dock::show(ui, &mut self.dock, &mut self.editor, &mut self.panels, Instant::now());
+                crate::timeline::audio_fx::window(ui.ctx(), &mut self.editor, &mut self.sound);
+            });
+            let nodes: Vec<_> =
+                output.platform_output.accesskit_update.iter().flat_map(|update| &update.nodes).collect();
+            let placed = |role: &str| {
+                let nodes = nodes.iter().filter(|(_, node)| format!("{:?}", node.role()) == role);
+                let mut rects: Vec<Rect> = nodes
+                    .filter_map(|(_, node)| node.bounds())
+                    .map(|at| Rect::from_min_max(pos2(at.x0 as f32, at.y0 as f32), pos2(at.x1 as f32, at.y1 as f32)))
+                    .collect();
+                rects.sort_by(|a, b| (a.top(), a.left()).partial_cmp(&(b.top(), b.left())).unwrap());
+                rects
+            };
+            (self.rails, self.numbers) = (placed("Slider"), placed("SpinButton"));
+            output.drop_without_applying_deltas();
+        }
+
+        fn button(&mut self, pos: Pos2, pressed: bool) {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            self.frame(vec![Input::PointerMoved(pos), Input::PointerButton { pos, button, pressed, modifiers }]);
+        }
+
+        /// Press at `from` and let go at `to`, with a hand that stops first or
+        /// whose last movement comes in the frame of the release.
+        fn drag(&mut self, from: Pos2, to: Pos2, stops: bool) {
+            self.time += 1.0;
+            self.button(from, true);
+            self.frame(vec![Input::PointerMoved(from.lerp(to, 0.9))]);
+            if stops {
+                self.frame(vec![Input::PointerMoved(to)]);
+            }
+            self.button(to, false);
+            self.frame(vec![]);
+        }
+
+        fn click(&mut self, pos: Pos2) {
+            self.time += 1.0;
+            [true, false].into_iter().for_each(|pressed| self.button(pos, pressed));
+            self.frame(vec![]);
+        }
+
+        /// Type a number, one key after the other.
+        fn write(&mut self, number: Pos2, text: &str) {
+            self.click(number);
+            text.chars().for_each(|letter| self.frame(vec![Input::Text(letter.to_string())]));
+            let (key, modifiers) = (Key::Enter, Modifiers::NONE);
+            self.frame(vec![Input::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]);
+            self.frame(vec![]);
+        }
+
+        fn event(&self) -> &Event {
+            self.editor.project.event(self.id).unwrap()
+        }
+
+        /// Undo everything; returns how many steps there were.
+        fn steps(&mut self) -> usize {
+            let mut steps = 0;
+            while self.editor.undo_label().is_some_and(|label| label != "before") {
+                self.editor.undo();
+                steps += 1;
+            }
+            self.frame(vec![]);
+            steps
+        }
+    }
+
+    #[test]
+    fn a_drag_is_one_undo_step_and_ends_where_the_mouse_does() {
+        let mut tab = Driven::new(|_| {});
+        for (index, (name, get)) in SLIDERS.iter().enumerate() {
+            let mut drag = |stops| {
+                let [from, to] = [0.4, 0.7].map(|x| tab.rails[index].lerp_inside(vec2(x, 0.5)));
+                tab.drag(to, from, stops);
+                tab.drag(from, to, stops);
+                (get(tab.event()), tab.steps())
+            };
+            let (stops, moves) = (drag(true), drag(false));
+            assert_eq!((moves, moves.1), (stops, 2), "{name}");
+        }
+        // A wheel is above its level.
+        let mut drag = |stops| {
+            let centre = tab.rails[13].left_top() + vec2(44.0, -50.0);
+            tab.drag(centre, centre + vec2(20.0, 10.0), stops);
+            (tab.event().fx.wheels.gain, tab.steps())
+        };
+        let (stops, moves) = (drag(true), drag(false));
+        assert!(moves == stops && moves.1 == 1 && moves.0[0] > 1.2, "{moves:?} instead of {stops:?}");
+        // Nor does the tab cut what is done in a window.
+        let sound = tab.editor.project.tracks.iter().position(|track| track.kind == TrackKind::Audio).unwrap();
+        std::sync::Arc::make_mut(&mut tab.editor.project.tracks[sound]).audio_fx.gate.enabled = true;
+        tab.sound = Some(tab.editor.project.tracks[sound].id);
+        let rails = tab.rails.clone();
+        (0..3).for_each(|_| tab.frame(vec![]));
+        let threshold = *tab.rails.iter().find(|rail| !rails.contains(rail)).unwrap();
+        tab.drag(threshold.lerp_inside(vec2(0.2, 0.5)), threshold.lerp_inside(vec2(0.8, 0.5)), false);
+        assert_eq!(tab.steps(), 1);
+    }
+
+    #[test]
+    fn a_number_is_an_undo_step_once_it_is_typed() {
+        let mut tab = Driven::new(|_| {});
+        for (index, (name, get)) in SLIDERS.iter().enumerate() {
+            let before = tab.editor.project.clone();
+            tab.click(tab.numbers[index].center());
+            tab.click(pos2(650.0, 1350.0));
+            assert!(tab.editor.project == before, "{name}");
+            assert_eq!(tab.steps(), 0, "{name}");
+
+            // Sizes do not go down to 1 %.
+            let is_size = ["Échelle X", "Échelle Y", "Largeur", "Hauteur"].contains(name);
+            let numbers = if is_size { ["30", "40"] } else { ["0.3", "0.4"] };
+            numbers.iter().for_each(|number| tab.write(tab.numbers[index].center(), number));
+            let typed: f32 = numbers[1].parse().unwrap();
+            assert!((get(tab.event()) - typed).abs() < 1e-3, "{name}: {}", get(tab.event()));
+            assert_eq!(tab.steps(), 2, "{name}");
+        }
     }
 }
