@@ -32,6 +32,7 @@ pub mod recovery;
 pub mod relink;
 pub mod render_checks;
 pub mod render_dialog;
+pub mod render_parts;
 pub mod render_queue;
 pub mod shortcut_keys;
 pub mod shortcuts;
