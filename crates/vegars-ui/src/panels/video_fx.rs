@@ -1073,6 +1073,15 @@ mod tests {
             tab.type_and_drag(tab.numbers[number].center(), tab.rails[rail]);
             assert_eq!(tab.steps(), 2, "{}, then {}", SLIDERS[number].0, SLIDERS[rail].0);
         }
+        // The ceiling of the limiter, in a tab on the right.
+        tab.editor.project.master.limiter.enabled = true;
+        let root = egui_dock::NodeIndex::root();
+        tab.dock.main_surface_mut().split_right(root, 0.8, vec![dock::Tab::MasterBus]);
+        (0..3).for_each(|_| tab.frame(vec![]));
+        let ceiling = *tab.numbers.iter().find(|number| number.left() > 560.0).unwrap();
+        tab.type_and_drag(ceiling.center(), tab.rails[5]);
+        assert_eq!(tab.steps(), 2, "master bus");
+
         let [rails, numbers] = tab.noise_gate();
         tab.type_and_drag(numbers[0].center(), rails[1]);
         assert_eq!(tab.steps(), 2, "noise gate");
