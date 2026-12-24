@@ -85,6 +85,9 @@ pub struct ExportRequest {
     pub project: Project,
     /// Decoded audio of the media of the project.
     pub audio: HashMap<AudioSource, Arc<PcmStore>>,
+    /// Files of the project that were already gone when the render was asked for:
+    /// the user agreed to do without them. One that goes later is an error.
+    pub missing: Vec<PathBuf>,
 }
 
 impl ExportRequest {
@@ -278,9 +281,14 @@ fn render_to_file(
     compositor.resize(settings.width, settings.height);
     let mut readback = crate::readback::Nv12Readback::new(device, queue, (settings.width, settings.height));
     let mut frames = BlockingFrames { project: &request.project, pool: FramePool::default() };
-    // Missing from the start, as the user was told. One that goes later is an error.
-    for media in request.project.media.iter().filter(|media| !media.path.is_file()) {
-        frames.pool.do_without(&media.path);
+    for path in &request.missing {
+        frames.pool.do_without(path);
+    }
+    // A picture that is needed tells when its file is gone; a LUT does not.
+    let used = request.project.all_events().filter_map(|event| request.project.lut(event.fx.lut?.id));
+    let gone = |path: &&PathBuf| !path.is_file() && !request.missing.contains(path);
+    if let Some(path) = used.map(|lut| &lut.path).find(gone) {
+        return Err(format!("{} est introuvable", path.display()));
     }
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
@@ -461,6 +469,7 @@ mod tests {
             range: (Time::ZERO, secs(2.0)),
             project,
             audio: HashMap::from([(AudioSource::main(media), store)]),
+            missing: Vec::new(),
         }
     }
 
@@ -730,8 +739,30 @@ mod tests {
         });
         assert!(matches!(&outcome, Outcome::Failed(reason) if reason.contains("source.mp4")), "{outcome:?}");
 
-        // Missing from the start: the user was told, and goes on without it.
+        // Gone while the render was waiting for its turn: the same.
+        let again = export(device.clone(), queue.clone(), &request, &Progress::default());
+        assert!(matches!(&again, Outcome::Failed(reason) if reason.contains("source.mp4")), "{again:?}");
+
+        // Missing when it was asked for: the user was told, and goes on without it.
+        request.missing = vec![picture.path];
         assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        std::fs::remove_file(&request.path).unwrap();
+    }
+
+    #[test]
+    fn a_lut_that_goes_before_the_render_makes_it_fail() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("lut.mp4");
+        request.range.1 = secs(0.1);
+        let render = |request: &ExportRequest| export(device.clone(), queue.clone(), request, &Progress::default());
+        let lut = request.project.add_lut("Z:/luts/chaud.cube".into());
+        assert_eq!(render(&request), Outcome::Finished, "nothing uses it");
+        let shown = request.project.tracks[0].events[0].id;
+        request.project.event_mut(shown).unwrap().fx.lut = Some(vegars_core::LutUse { id: lut, amount: 1.0 });
+        let outcome = render(&request);
+        assert!(matches!(&outcome, Outcome::Failed(reason) if reason.contains("chaud.cube")), "{outcome:?}");
+        request.missing = vec!["Z:/luts/chaud.cube".into()];
+        assert_eq!(render(&request), Outcome::Finished);
         std::fs::remove_file(&request.path).unwrap();
     }
 

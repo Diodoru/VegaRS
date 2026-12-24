@@ -115,6 +115,7 @@ mod tests {
             range: (Time::ZERO, Time::from_secs(2)),
             project: project.clone(),
             audio: Default::default(),
+            missing: Vec::new(),
         };
         assert_eq!(export(device.clone(), queue.clone(), &request, &Progress::default()), Outcome::Finished);
         let mut reader = vegars_media::VideoReader::open(&path).unwrap();
