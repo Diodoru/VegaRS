@@ -30,6 +30,12 @@ pub fn area(event_rect: Rect) -> Rect {
     Rect::from_min_max(pos2(event_rect.left(), top), pos2(event_rect.right(), bottom))
 }
 
+/// Whether an event has room for its envelopes: those that are not drawn cannot
+/// be grabbed either.
+pub fn is_drawn(event_rect: Rect) -> bool {
+    event_rect.width() >= 4.0 && area(event_rect).height() >= 6.0
+}
+
 pub fn level_to_y(area: Rect, level: f32, max_level: f32) -> f32 {
     area.bottom() - area.height() * (level / max_level).clamp(0.0, 1.0)
 }
@@ -81,6 +87,8 @@ pub fn hit(
     let nearest = points
         .iter()
         .enumerate()
+        // A curve that was cut keeps its end outside of the event, out of sight.
+        .filter(|(index, _)| (Time::ZERO..=event.length).contains(&event.envelope[*index].time))
         .map(|(index, point)| (point.distance(pos), index))
         .filter(|(distance, _)| *distance <= POINT_REACH)
         .min_by(|a, b| a.0.total_cmp(&b.0));

@@ -261,10 +261,10 @@ fn paint_envelope(
     rect: Rect,
     hovered: Option<Zone>,
 ) {
-    let area = envelope::area(rect);
-    if area.height() < 6.0 || rect.width() < 4.0 {
+    if !envelope::is_drawn(rect) {
         return;
     }
+    let area = envelope::area(rect);
     let painter = painter.with_clip_rect(rect.intersect(layout.tracks));
     let max_level = track.kind.max_level();
     let on_line = matches!(hovered, Some(Zone::EnvelopeLine));
