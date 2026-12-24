@@ -56,6 +56,10 @@ pub struct Peek {
     pub time: Time,
 }
 
+/// Where a file goes once it is read: a time, and the track it was dropped on, if
+/// any. The track itself: it can be somewhere else in the list by then.
+type Place = (Time, Option<TrackId>);
+
 /// What the history calls a split.
 const SPLIT: &str = "Split";
 
@@ -96,7 +100,7 @@ pub struct Editor {
     saved: Option<Project>,
     /// Files being imported, and where to place each on the timeline
     /// (`None`: only add it to the project media).
-    pending_imports: Vec<(PathBuf, Option<Placement>)>,
+    pending_imports: Vec<(PathBuf, Option<Place>)>,
     /// Files being placed one after the other.
     pub(crate) sequence: Option<Sequence>,
     /// Pictures saved from the monitor (see [`crate::snapshot`]).
@@ -386,21 +390,41 @@ impl Editor {
         self.history.redo_label().map(|label| label_fr(&label).to_owned())
     }
 
-    /// The selection, if it holds something that `at` cuts. Otherwise the user
-    /// has moved on: what is under the cursor counts.
-    fn selection_at(&self, at: Time) -> Vec<EventId> {
-        if self.cut_by(at, &self.selection).is_empty() {
-            return self.project.events_at(at);
+    /// Where a command at the cursor acts: on the nearest frame, or right on the
+    /// cut the cursor was sent to. Whole files end between two frames.
+    pub(crate) fn edit_point(&self, now: Instant) -> Time {
+        let at = self.playhead(now);
+        let on_a_cut = self.project.all_events().any(|event| event.start == at || event.end() == at);
+        if on_a_cut {
+            at
+        } else {
+            self.quantize(at)
         }
-        self.selection.clone()
+    }
+
+    /// What a trim acts on: the selection, if the cursor is on something it
+    /// holds, edges included. Otherwise the user has moved on: what is under
+    /// the cursor counts.
+    fn selection_at(&self, at: Time) -> Vec<EventId> {
+        let touched =
+            |id: &EventId| self.project.event(*id).is_some_and(|event| event.start <= at && at <= event.end());
+        if self.project.expand_groups(&self.selection).iter().any(touched) {
+            return self.selection.clone();
+        }
+        self.project.events_at(at)
     }
 
     /// `S`: split the selection, or every event under the cursor. The selection
     /// goes on to the right parts, for the next cut to act on the same tracks.
     pub fn split(&mut self, now: Instant) {
-        let at = self.quantize(self.playhead(now));
-        let selection = self.selection_at(at);
+        let at = self.edit_point(now);
+        let mut selection = self.selection.clone();
         let mut cut = self.cut_by(at, &selection);
+        if cut.is_empty() {
+            // At the edge of the selected clip too: cutting the others loses nothing.
+            selection = self.project.events_at(at);
+            cut = self.cut_by(at, &selection);
+        }
         // Inside a crossfade, they only become shorter.
         cut.retain(|id| ops::covered_part(&self.project, *id, at).is_none());
         let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
@@ -447,7 +471,7 @@ impl Editor {
     /// `Alt+[` / `Alt+]`: trim the start (or the end) of the selected events
     /// to the cursor. Without a selection, the events under the cursor.
     pub fn trim_to_cursor(&mut self, now: Instant, start: bool) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         let ids = self.selection_at(at);
         if ids.is_empty() {
             self.status = "Aucun événement sous le curseur".to_owned();
@@ -466,7 +490,7 @@ impl Editor {
     /// Freeze the picture under the cursor until the end of its event: that of
     /// the selected events, or of every video event under the cursor.
     pub fn freeze_frame(&mut self, now: Instant) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         let ids = if self.selection.is_empty() {
             self.project.events_at(at)
         } else {
@@ -505,7 +529,7 @@ impl Editor {
 
     /// `M`: drop a marker at the cursor (or at the playhead while playing).
     pub fn add_marker(&mut self, now: Instant) {
-        let time = self.quantize(self.playhead(now));
+        let time = self.edit_point(now);
         self.apply(Edit::AddMarker { time, label: String::new() });
     }
 
@@ -551,7 +575,7 @@ impl Editor {
     /// `I`: the time selection starts at the cursor (or at the playhead while
     /// playing). It ends where it did, or at the end of the project.
     pub fn mark_in(&mut self, now: Instant) {
-        let start = self.quantize(self.playhead(now));
+        let start = self.edit_point(now);
         let end = self.time_selection.map(|selection| selection.1).filter(|end| *end > start);
         self.select_time(start, end.unwrap_or_else(|| self.project.duration()));
     }
@@ -559,7 +583,7 @@ impl Editor {
     /// `O`: the time selection ends at the cursor. It starts where it did, or
     /// at the start of the project.
     pub fn mark_out(&mut self, now: Instant) {
-        let end = self.quantize(self.playhead(now));
+        let end = self.edit_point(now);
         let start = self.time_selection.map(|selection| selection.0).filter(|start| *start < end);
         self.select_time(start.unwrap_or(Time::ZERO), end);
     }
@@ -662,6 +686,9 @@ impl Editor {
     /// the timeline (see [`Editor::poll_media`]).
     pub fn import_media(&mut self, path: PathBuf, placement: Option<Placement>) {
         self.status = format!("Import de {}...", MediaSource::name_of(&path));
+        let placement = placement.map(|Placement { at, track_index }| {
+            (at, track_index.and_then(|index| self.project.tracks.get(index)).map(|track| track.id))
+        });
         self.pending_imports.push((path.clone(), placement));
         self.library.import(path);
     }
@@ -704,7 +731,9 @@ impl Editor {
         for (path, placement) in mine {
             let info = info.clone();
             match placement {
-                Some(placement) => {
+                Some((at, track)) => {
+                    let track_index = track.and_then(|track| self.project.track_index(track));
+                    let placement = Placement { at, track_index };
                     self.apply_with("Insérer un média", move |project| {
                         import::place_media(project, &path, &info, placement).map(|_| ())
                     });
@@ -785,9 +814,14 @@ impl Editor {
     }
 
     /// The selected events that live on tracks of `kind`, in selection order.
+    /// Asked at each frame: they are not looked for one by one, there can be
+    /// thousands of them.
     pub fn selected_of_kind(&self, kind: TrackKind) -> Vec<EventId> {
-        let on_kind = |id: &EventId| self.project.find_event(*id).is_some_and(|(track, _)| track.kind == kind);
-        self.selection.iter().copied().filter(on_kind).collect()
+        let selected: HashSet<EventId> = self.selection.iter().copied().collect();
+        let tracks = self.project.tracks.iter().filter(|track| track.kind == kind);
+        let ids = tracks.flat_map(|track| track.events.iter().map(|event| event.id));
+        let on_kind: HashSet<EventId> = ids.filter(|id| selected.contains(id)).collect();
+        self.selection.iter().copied().filter(|id| on_kind.contains(id)).collect()
     }
 
     /// Tick or untick "keep the pitch" for the selected audio events: on for
@@ -861,8 +895,8 @@ impl Editor {
     }
 
     fn prune_selection(&mut self) {
-        let project = &self.project;
-        self.selection.retain(|id| project.event(*id).is_some());
+        let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
+        self.selection.retain(|id| known.contains(id));
     }
 
     // --- Transport --------------------------------------------------------
@@ -1209,8 +1243,32 @@ mod tests {
 
     /// Import `path` as if the library had recognised it as `info`.
     fn import_as(editor: &mut Editor, path: &str, info: &MediaInfo) {
-        editor.pending_imports.push((PathBuf::from(path), Some(Placement { at: Time::ZERO, track_index: None })));
+        editor.pending_imports.push((PathBuf::from(path), Some((Time::ZERO, None))));
         editor.media_probed(Path::new(path), info);
+    }
+
+    #[test]
+    fn a_dropped_file_goes_to_its_track_wherever_it_is_by_then() {
+        let info = video_info(1920, 1080, FrameRate::FPS_25);
+        let mut editor = Editor::default();
+        editor.add_track(TrackKind::Video);
+        let wanted = editor.project.tracks[1].id;
+        let drop = |editor: &mut Editor| {
+            let path = PathBuf::from("Z:/vegars/lent.mp4");
+            editor.import_media(path.clone(), Some(Placement { at: Time::ZERO, track_index: Some(1) }));
+            path
+        };
+        // Another track is added above while the file is read.
+        let path = drop(&mut editor);
+        editor.add_track(TrackKind::Video);
+        editor.media_probed(&path, &info);
+        assert_eq!(editor.project.track(wanted).unwrap().events.len(), 1);
+        // Or the track is removed: the file goes where any other would.
+        let path = drop(&mut editor);
+        let gone = editor.project.tracks[1].id;
+        editor.remove_track(gone);
+        editor.media_probed(&path, &info);
+        assert_eq!(editor.project.all_events().count(), 2);
     }
 
     #[test]
@@ -1562,6 +1620,98 @@ mod tests {
         (editor, ids)
     }
 
+    /// Start and end of each clip of the first track, in seconds.
+    fn spans(editor: &Editor) -> Vec<(f64, f64)> {
+        let events = &editor.project.tracks[0].events;
+        events.iter().map(|event| (event.start.as_secs_f64(), event.end().as_secs_f64())).collect()
+    }
+
+    #[test]
+    fn commands_act_right_on_a_cut_that_falls_between_two_frames() {
+        let now = Instant::now();
+        // At 25 fps, the nearest frame is after the first cut, and before the second one.
+        for cut in [12.345, 12.335] {
+            let at_the_cut = || {
+                let (mut editor, ids) = editor_with_takes(&[(0.0, cut), (cut, 10.0)]);
+                editor.go_to_cut(now, true);
+                assert_eq!(editor.cursor, secs(cut));
+                (editor, ids)
+            };
+            let whole = [(0.0, cut), (cut, cut + 10.0)];
+            let (mut editor, ids) = at_the_cut();
+            editor.split(now);
+            assert_eq!(spans(&editor), whole, "split");
+            for (selected, start) in [(0, false), (1, true)] {
+                editor.select_only(ids[selected]);
+                editor.trim_to_cursor(now, start);
+                assert_eq!(spans(&editor), whole, "trim");
+            }
+            editor.add_marker(now);
+            assert_eq!(editor.project.markers[0].time, secs(cut));
+            let (mut editor, ids) = at_the_cut();
+            editor.select_only(ids[1]);
+            editor.freeze_frame(now);
+            let frozen = [0, 1].map(|index| !editor.project.event(ids[index]).unwrap().velocity.is_empty());
+            assert_eq!(frozen, [false, true], "{}", editor.status);
+        }
+        // Anywhere else, on the nearest frame.
+        let (mut editor, _) = editor_with_takes(&[(0.0, 10.0)]);
+        editor.cursor = secs(5.015);
+        editor.split(now);
+        assert_eq!(spans(&editor), [(0.0, 5.0), (5.0, 10.0)]);
+    }
+
+    #[test]
+    fn at_the_edge_of_the_selected_clip_the_others_are_cut_but_not_trimmed() {
+        let now = Instant::now();
+        // On a frame, and between two frames, closer to the one before or after.
+        for cut in [12.32, 12.335, 12.345] {
+            let (mut editor, ids) = editor_with_takes(&[(0.0, cut), (cut, 10.0)]);
+            let music = editor.project.tracks.last().unwrap().id;
+            let spec = EventSpec {
+                name: "musique".into(),
+                media: None,
+                start: Time::ZERO,
+                length: secs(60.0),
+                source_offset: Time::ZERO,
+            };
+            let music = editor.project.add_event(music, spec).unwrap();
+            editor.go_to_cut(now, true);
+            let before = editor.project.clone();
+            for selected in [ids[0], ids[1]] {
+                editor.select_only(selected);
+                for start in [true, false] {
+                    editor.trim_to_cursor(now, start);
+                    assert!(editor.project == before, "{cut}: {}", editor.status);
+                }
+                editor.split(now);
+                assert_eq!(editor.project.event(music).unwrap().end(), secs(cut), "{}", editor.status);
+                assert_eq!(editor.project.all_events().count(), 4);
+                assert_eq!(editor.selection(), [selected]);
+                editor.undo();
+            }
+            // Inside the selected clip, it is cut alone, then the others with a second S.
+            editor.cursor = secs(5.0);
+            editor.select_only(ids[0]);
+            editor.split(now);
+            assert_eq!(editor.project.event(music).unwrap().end(), secs(60.0));
+            editor.split(now);
+            assert_eq!(editor.project.event(music).unwrap().end(), secs(5.0), "{}", editor.status);
+        }
+    }
+
+    #[test]
+    fn what_lies_from_cut_to_cut_is_removed_whole() {
+        let (mut editor, _) = editor_with_takes(&[(0.0, 12.345), (12.345, 9.99), (22.335, 10.0)]);
+        let now = Instant::now();
+        editor.go_to_cut(now, true);
+        editor.mark_in(now);
+        editor.go_to_cut(now, true);
+        editor.mark_out(now);
+        editor.delete_and_close();
+        assert_eq!(spans(&editor), [(0.0, 12.345), (12.345, 22.345)]);
+    }
+
     #[test]
     fn the_selection_follows_splits_that_are_undone_and_redone() {
         let (mut editor, ids) = editor_with_takes(&[(0.0, 20.0)]);
@@ -1667,6 +1817,24 @@ mod tests {
 
         assert!(editor.selection().is_empty());
         assert_eq!(editor.project.all_events().count(), 0);
+    }
+
+    #[test]
+    fn thousands_of_selected_events_are_sorted_out_at_once() {
+        let takes: Vec<(f64, f64)> = (0..30_000).map(|index| (f64::from(index), 1.0)).collect();
+        let (mut editor, ids) = editor_with_takes(&takes);
+        editor.select_all();
+        let track = editor.project.tracks[0].id;
+        // What a frame does while a slider is dragged.
+        let quickest = (0..5).map(|step| {
+            let start = Instant::now();
+            assert_eq!(editor.selected_of_kind(TrackKind::Video), ids);
+            editor.apply_live(Edit::SetTrackLevel { track, level: step as f32 / 10.0 }, 1);
+            start.elapsed()
+        });
+        // Looked for one by one, they take seconds. The limit is far from both: the
+        // computer can be slow or busy.
+        assert!(quickest.min().unwrap() < Duration::from_millis(400));
     }
 
     #[test]

@@ -19,9 +19,11 @@ pub mod track_envelope;
 pub mod velocity;
 pub mod view;
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use egui::{pos2, PointerButton, Rect, Sense, Ui};
+use vegars_core::EventId;
 
 use self::curves::{EnvelopeRef, PointRef};
 use self::headers::HeaderState;
@@ -66,7 +68,12 @@ impl TimelinePanel {
             editor.view.fit(editor.project.duration(), width);
         }
         let playhead = editor.is_playing().then(|| editor.playhead(now));
-        self.follow.update(&mut editor.view, width, editor.cursor, playhead, self.interaction.is_dragging());
+        // From the press on: a drag only begins a few pixels further, and a click
+        // when the button is released.
+        let area = ui.ctx().read_response(time_area_id(ui));
+        let pressed = area.is_some_and(|area| area.interact_pointer_pos().is_some());
+        let held = pressed || self.interaction.is_dragging();
+        self.follow.update(&mut editor.view, width, editor.cursor, playhead, held);
         let overflow = (layout.content_height() - layout.tracks.height()).max(0.0);
         editor.view.scroll_y = editor.view.scroll_y.clamp(0.0, overflow);
 
@@ -91,7 +98,7 @@ impl TimelinePanel {
 
     /// Mouse input over the time area. Returns the hovered event zone.
     fn handle_pointer(&mut self, ui: &mut Ui, editor: &mut Editor, layout: &Layout, now: Instant) -> Option<hit::Hit> {
-        let response = ui.interact(layout.time_area(), ui.scope_id().with("time_area"), Sense::click_and_drag());
+        let response = ui.interact(layout.time_area(), time_area_id(ui), Sense::click_and_drag());
         let modifiers = ui.input(|input| input.modifiers);
 
         if let Some(pos) = response.hover_pos() {
@@ -297,8 +304,9 @@ impl TimelinePanel {
         let project = self.interaction.project(editor);
 
         events::paint_lanes(painter, layout, view, project);
+        let selected: HashSet<EventId> = editor.selection().iter().copied().collect();
         let display = events::EventsDisplay {
-            is_selected: &|id| editor.is_selected(id),
+            is_selected: &|id| selected.contains(&id),
             hover,
             envelopes: editor.show_envelopes,
             peaks_for: &|event| editor.peaks_for(event),
@@ -368,6 +376,10 @@ impl TimelinePanel {
         ui.painter().rect_filled(rect, 3.0, egui::Color32::from_black_alpha(220));
         ui.painter().galley(rect.min + egui::vec2(3.0, 3.0), galley, egui::Color32::WHITE);
     }
+}
+
+fn time_area_id(ui: &Ui) -> egui::Id {
+    ui.scope_id().with("time_area")
 }
 
 /// What was just dropped on `response`, if it is a `Payload`. Asking egui for
@@ -547,6 +559,19 @@ mod tests {
         }
     }
 
+    /// A clip on the track at `index`, in seconds.
+    fn add_clip(window: &mut Window, index: usize, start: i64, length: i64) -> EventId {
+        let track = window.editor.project.tracks[index].id;
+        let spec = vegars_core::EventSpec {
+            name: "clip".into(),
+            media: None,
+            start: Time::from_secs(start),
+            length: Time::from_secs(length),
+            source_offset: Time::ZERO,
+        };
+        window.editor.project.add_event(track, spec).unwrap()
+    }
+
     #[test]
     fn what_is_dropped_reaches_the_timeline_whatever_its_kind() {
         use vegars_core::{EventSpec, Transition, TransitionKind};
@@ -639,6 +664,77 @@ mod tests {
         drag(&mut window, 50.0, 60.0);
         assert_eq!(window.editor.project.markers[0].time, Time::from_secs(40));
         assert_eq!(window.editor.time_selection, Some((Time::from_secs(50), Time::from_secs(60))));
+    }
+
+    #[test]
+    fn a_track_level_is_undone_whatever_was_done_meanwhile() {
+        let mut window = Window::new();
+        window.frame(vec![]);
+        let before = window.editor.project.clone();
+        // The header of the first track goes from y = 40 to y = 116.
+        let slider = |x: f32| pos2(x, 90.0);
+        let undo_all = |window: &mut Window| {
+            let mut undone = 0;
+            while window.editor.undo_label().is_some() {
+                window.editor.undo();
+                undone += 1;
+            }
+            assert!(window.editor.project == before, "level {}", window.editor.project.tracks[0].level);
+            undone
+        };
+
+        // A drag is one step, up to where the button is released.
+        window.button(slider(180.0), PointerButton::Primary, true);
+        window.frame(vec![Event::PointerMoved(slider(140.0))]);
+        let half_way = window.editor.project.tracks[0].level;
+        window.button(slider(100.0), PointerButton::Primary, false);
+        assert!(window.editor.project.tracks[0].level < half_way);
+        assert_eq!(undo_all(&mut window), 1);
+
+        // A marker is added while the slider is held.
+        window.button(slider(180.0), PointerButton::Primary, true);
+        window.frame(vec![Event::PointerMoved(slider(140.0))]);
+        window.editor.add_marker(Instant::now());
+        window.button(slider(100.0), PointerButton::Primary, false);
+        assert_eq!(undo_all(&mut window), 3);
+
+        // From the name being typed straight to the slider, without Enter.
+        window.time += 2.0;
+        for _ in 0..2 {
+            window.click(pos2(40.0, 52.0), PointerButton::Primary);
+        }
+        window.frame(vec![]);
+        window.frame(vec![Event::Text("Titres".to_owned())]);
+        window.time += 2.0;
+        window.click(slider(100.0), PointerButton::Primary);
+        window.frame(vec![]);
+        assert!(window.editor.project.tracks[0].name.ends_with("Titres"));
+        assert_eq!(undo_all(&mut window), 2);
+    }
+
+    #[test]
+    fn a_page_turned_while_playing_does_not_change_what_was_pressed() {
+        let mut window = Window::new();
+        window.editor.view.pixels_per_second = 40.0;
+        window.editor.snapping = false;
+        let ids = [10, 32].map(|start| add_clip(&mut window, 0, start, 5));
+        window.frame(vec![]);
+        // The view is 25 s wide: the playhead is about to leave it.
+        window.editor.cursor = Time::from_millis(24_990);
+        window.frame(vec![]);
+        let on_first = pos2(layout::HEADER_WIDTH + 12.0 * 40.0, 100.0);
+        window.button(on_first, PointerButton::Primary, true);
+        window.editor.toggle_play_return(Instant::now());
+        // The clock of the editor is the real one.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        window.frame(vec![]);
+        window.frame(vec![Event::PointerMoved(on_first + egui::vec2(40.0, 0.0))]);
+        window.button(on_first + egui::vec2(80.0, 0.0), PointerButton::Primary, false);
+        let starts = ids.map(|id| window.editor.project.event(id).unwrap().start);
+        assert_eq!(starts, [12, 32].map(Time::from_secs));
+        // Then the view goes on with the playhead.
+        window.frame(vec![]);
+        assert!(window.editor.view.scroll > 20.0);
     }
 
     #[test]

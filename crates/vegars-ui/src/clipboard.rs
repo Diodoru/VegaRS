@@ -43,7 +43,7 @@ impl Editor {
     /// The cursor moves to the end of what was pasted, so that pasting
     /// several times in a row lays the copies one after the other.
     pub fn paste_at_cursor(&mut self, now: Instant) {
-        let at = self.quantize(self.playhead(now));
+        let at = self.edit_point(now);
         if let Some(end) = self.paste(at, None) {
             if !self.is_playing() {
                 self.cursor = end;
@@ -163,6 +163,24 @@ mod tests {
         assert_eq!(editor.project.all_events().count(), count + 2);
         editor.undo();
         assert_eq!(editor.project.all_events().count(), count);
+    }
+
+    #[test]
+    fn pastes_in_a_row_leave_no_hole_whatever_their_length() {
+        let mut editor = Editor::default();
+        let track = editor.project.tracks[1].id;
+        // Not a whole number of frames.
+        let (start, length) = (Time::ZERO, secs(5.39));
+        let spec = vegars_core::EventSpec { name: "loop".into(), media: None, start, length, source_offset: start };
+        let id = editor.project.add_event(track, spec).unwrap();
+        editor.select_only(id);
+        editor.copy_selection();
+        editor.cursor = secs(10.0);
+        for _ in 0..3 {
+            editor.paste_at_cursor(Instant::now());
+        }
+        let pasted = &editor.project.tracks[1].events[1..];
+        assert!(pasted.len() == 3 && pasted.windows(2).all(|pair| pair[0].end() == pair[1].start));
     }
 
     #[test]

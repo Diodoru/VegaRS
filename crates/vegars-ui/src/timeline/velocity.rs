@@ -27,7 +27,7 @@ pub fn value_text(value: f32) -> String {
     }
 }
 
-fn value_to_y(area: Rect, value: f32) -> f32 {
+pub fn value_to_y(area: Rect, value: f32) -> f32 {
     let fraction = (value - MIN_VELOCITY) / (MAX_VELOCITY - MIN_VELOCITY);
     area.bottom() - area.height() * fraction.clamp(0.0, 1.0)
 }
@@ -41,7 +41,7 @@ pub fn y_to_value(area: Rect, y: f32) -> f32 {
 }
 
 /// The keyframes inside the event, with their index and position on screen.
-fn points<'a>(
+pub fn points<'a>(
     layout: &'a Layout,
     view: &'a TimelineView,
     event: &'a Event,
@@ -92,10 +92,10 @@ pub fn paint(
     rect: Rect,
     hovered: Option<Zone>,
 ) {
-    let area = envelope::area(rect);
-    if event.velocity.is_empty() || area.height() < 6.0 || rect.width() < 4.0 {
+    if event.velocity.is_empty() || !envelope::is_drawn(rect) {
         return;
     }
+    let area = envelope::area(rect);
     let visible = rect.intersect(layout.tracks);
     let painter = painter.with_clip_rect(visible);
     // Below this line the picture goes backwards.
