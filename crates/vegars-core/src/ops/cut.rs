@@ -223,6 +223,17 @@ mod tests {
     }
 
     #[test]
+    fn a_range_that_ends_inside_crossfades_leaves_clean_cuts() {
+        let (mut project, track) = project_with_track();
+        // Crossfades from 8 to 10 s, and from 18 to 20 s.
+        for start in [0.0, 8.0, 18.0] {
+            add(&mut project, track, start, if start == 8.0 { 12.0 } else { 10.0 });
+        }
+        remove_range(&mut project, secs(9.0), secs(19.0), false).unwrap();
+        assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (19.0, 28.0, 1.0)]);
+    }
+
+    #[test]
     fn a_range_is_removed_from_every_track() {
         let (project, [video, voice, _, titles]) = fixture();
         let mut hole = project.clone();
