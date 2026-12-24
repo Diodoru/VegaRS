@@ -282,6 +282,22 @@ impl Event {
         self.source_offset + elapsed.scale(self.rate)
     }
 
+    /// Position in the source of the picture shown at timeline position `time`.
+    ///
+    /// Going backwards, a frame is shown from its end to its start: at the
+    /// position where one starts and the other ends, it is the latter.
+    pub fn picture_time_at(&self, time: Time) -> Time {
+        // Under a microsecond, but more than what is forgiven to a position that
+        // falls right before a frame.
+        const INSIDE: Time = Time::from_ticks(500);
+        let source = self.source_time_at(time);
+        if self.is_backwards_at(time) {
+            (source - INSIDE).max(Time::ZERO)
+        } else {
+            source
+        }
+    }
+
     /// Source between `source_offset` and what is shown `elapsed` after the
     /// start of the event, with its velocity keyframes.
     fn travel(&self, elapsed: Time) -> Time {
