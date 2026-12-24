@@ -221,8 +221,18 @@ pub(crate) fn follow_edge(project: &mut Project, ends: &[(TrackId, Time)], delta
     siblings.retain(|(track, _)| !own.contains(track));
     let mut spans: Vec<(TrackId, Time, Time)> = gaps.iter().map(|gap| (gap.track, gap.start, gap.end)).collect();
     if delta > Time::ZERO {
-        // The sound of the next clip may start before its picture.
-        spans.extend(siblings.into_iter().map(|(track, end)| (track, end.min(first), last)));
+        // The sound of the next clip may start before its picture, which moves.
+        let events = || project.tracks.iter().flat_map(|track| &track.events);
+        let moving: HashSet<GroupId> = events().filter(|e| e.start >= first).filter_map(|e| e.group).collect();
+        let early = |track: TrackId, end: Time| {
+            let events = project.track(track).into_iter().flat_map(|track| &track.events);
+            let early = events.filter(|event| event.start >= end && event.start < first);
+            early
+                .filter(|event| event.group.is_some_and(|group| moving.contains(&group)))
+                .map(|event| event.start)
+                .min()
+        };
+        spans.extend(siblings.into_iter().map(|(track, end)| (track, early(track, end).unwrap_or(first), last)));
         if scope == RippleScope::AllTracks {
             spans.iter_mut().filter(|span| own.contains(&span.0)).for_each(|span| span.1 = first);
             spans.extend(project.tracks.iter().map(|track| (track.id, first, last)));
@@ -833,6 +843,22 @@ mod tests {
             trim_group_end(&mut project, clips[0][0], secs(12.0)).unwrap();
             assert_eq!(clips[1].map(|id| span(&project, id)), [(12.0, 22.0), (9.0, 22.0)], "{scope:?}");
             assert_eq!(span(&project, title), (8.0, 9.0), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_sound_under_a_longer_clip_stays_where_it_is() {
+        use crate::ops::trim_group_end;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            // The sound of the first clip was cut short, for an effect.
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 3.0)], [(10.0, 20.0), (10.0, 20.0)]]);
+            let audio = project.tracks.iter().find(|track| track.kind == TrackKind::Audio).unwrap().id;
+            let effect = add(&mut project, audio, 5.0, 1.0);
+            (project.auto_ripple, project.ripple_scope) = (true, scope);
+            trim_group_end(&mut project, clips[0][0], secs(12.0)).unwrap();
+            assert_eq!(clips[1].map(|id| span(&project, id)), [(12.0, 22.0), (12.0, 22.0)], "{scope:?}");
+            assert_eq!(span(&project, effect), (5.0, 6.0), "{scope:?}");
         }
     }
 
