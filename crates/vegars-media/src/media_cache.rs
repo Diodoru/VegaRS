@@ -28,8 +28,9 @@ pub const DEFAULT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 const PROXY_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 
 /// Ends every complete file. Change it with the format, or when decoding gives
-/// another sound: 02 fills the gaps with silence, 03 the one before a late start.
-const MAGIC: &[u8; 8] = b"VRSAUD03";
+/// another sound: 02 fills the gaps with silence, 03 the one before a late
+/// start, 04 plays mono sounds as loud as they are.
+const MAGIC: &[u8; 8] = b"VRSAUD04";
 const EXTENSION: &str = "audio";
 const PROXY_EXTENSION: &str = "proxy";
 const UNFINISHED: &str = "part";
@@ -39,6 +40,10 @@ const ABANDONED: Duration = Duration::from_secs(24 * 3600);
 const SILENT: u32 = u32::MAX;
 /// How much is read at both ends of a media to recognise it.
 const SAMPLE_BYTES: u64 = 64 * 1024;
+/// Blocks read in between when there is only silence at both ends, and how much
+/// of each.
+const BLOCKS: u64 = 63;
+const BLOCK_BYTES: u64 = 4 * 1024;
 
 pub struct MediaCache {
     dir: PathBuf,
@@ -62,7 +67,7 @@ fn hash(bytes: &[u8], seed: u64) -> u64 {
 }
 
 /// What identifies the content of a file: its size, its date, its first and
-/// its last bytes.
+/// its last bytes, and some more in between if these tell nothing.
 fn fingerprint(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let metadata = file.metadata()?;
@@ -71,7 +76,20 @@ fn fingerprint(path: &Path) -> io::Result<String> {
     let mut sample = Vec::new();
     Read::by_ref(&mut file).take(SAMPLE_BYTES).read_to_end(&mut sample)?;
     file.seek(SeekFrom::Start(size.saturating_sub(SAMPLE_BYTES)))?;
-    file.take(SAMPLE_BYTES).read_to_end(&mut sample)?;
+    Read::by_ref(&mut file).take(SAMPLE_BYTES).read_to_end(&mut sample)?;
+    // The tracks of a song have the same length, often the same date, and start
+    // and end with silence: nearly nothing but the same few bytes, zeros or
+    // others. The other files are spared the reading, and keep the name they had
+    // in the cache.
+    let mut counts = [0; 256];
+    sample.iter().for_each(|byte| counts[usize::from(*byte)] += 1);
+    counts.sort_unstable();
+    if counts[240..].iter().sum::<usize>() > sample.len() / 4 * 3 {
+        for block in 1..=BLOCKS {
+            file.seek(SeekFrom::Start(size / (BLOCKS + 1) * block))?;
+            Read::by_ref(&mut file).take(BLOCK_BYTES).read_to_end(&mut sample)?;
+        }
+    }
     sample.extend(date.to_le_bytes());
     // Two independent hashes make an accidental match out of the question.
     let (a, b) = (hash(&sample, 0xCBF2_9CE4_8422_2325), hash(&sample, 0x9E37_79B9_7F4A_7C15));
@@ -390,5 +408,24 @@ mod tests {
         File::options().write(true).open(&there).unwrap().set_modified(date).unwrap();
         assert_ne!(fingerprint(&there).unwrap(), known);
         fs::remove_file(&there).unwrap();
+    }
+
+    #[test]
+    fn sounds_silent_at_both_ends_are_not_mistaken_for_one_another() {
+        let date = SystemTime::now();
+        // The silence of a sound in 16 bits, in 8 bits, and what fills an MP3.
+        for silence in [[0, 0], [0x80, 0x80], [0xAA, 0x55]] {
+            // A header, silence, and a voice in the middle.
+            let known = [12, 3].map(|voice: u8| {
+                let path = testutil::temp_path("stem.wav");
+                let sound = (0..144_000).map(|n| if (48_000..96_000).contains(&n) { [voice, 0] } else { silence });
+                fs::write(&path, [&[7; 1000][..], sound.collect::<Vec<_>>().as_flattened()].concat()).unwrap();
+                File::options().write(true).open(&path).unwrap().set_modified(date).unwrap();
+                let fingerprint = fingerprint(&path).unwrap();
+                fs::remove_file(&path).unwrap();
+                fingerprint
+            });
+            assert_ne!(known[0], known[1], "{silence:?}");
+        }
     }
 }

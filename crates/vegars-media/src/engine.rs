@@ -20,11 +20,11 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
 use vegars_core::{AudioSource, Project, Time};
 
@@ -37,8 +37,8 @@ const BLOCK_FRAMES: usize = 256;
 /// Length of the ring buffer between the mixer and the callback, in seconds.
 /// It bounds how late an edit made during playback is heard.
 const RING_SECONDS: f64 = 0.08;
-/// How long the mixer waits for the callback to acknowledge a new epoch.
-const EPOCH_TIMEOUT: Duration = Duration::from_millis(250);
+/// All the timeline: what is stretched in advance.
+const WHOLE: (Time, Time) = (Time::ZERO, Time::MAX);
 
 /// State shared between the mixer thread, the callback and the controller.
 #[derive(Default)]
@@ -140,6 +140,13 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Command::Shutdown),
             }
+        } else if stretched.is_busy() {
+            // Come back soon to stretch what is left.
+            match commands.recv_timeout(Duration::from_millis(5)) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+            }
         } else {
             Some(commands.recv().unwrap_or(Command::Shutdown))
         };
@@ -148,19 +155,9 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 project = Some(new_project);
                 stores = new_stores;
                 sources = stores.iter().map(|(source, store)| (*source, store.snapshot())).collect();
-                // Start stretching right away, playing or not.
-                if let Some(project) = project.as_deref() {
-                    stretched.prepare(project, &sources, false);
-                }
             }
             Some(Command::Play { epoch, from, speed }) => {
                 shared.epoch.store(epoch, Ordering::Release);
-                // Nothing of the new epoch is pushed before the callback has
-                // dropped the old one, or it would be dropped along with it.
-                let deadline = Instant::now() + EPOCH_TIMEOUT;
-                while shared.callback_epoch.load(Ordering::Acquire) != epoch && Instant::now() < deadline {
-                    thread::sleep(Duration::from_millis(1));
-                }
                 // On a whole sample, for the sources to be played as they are.
                 let from = (from * f64::from(rate)).round() / f64::from(rate);
                 playing = Some((from, speed / f64::from(rate), 0));
@@ -176,10 +173,17 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
         let (Some((from, step, mixed)), Some(project)) = (playing.as_mut(), project.as_deref()) else {
             if playing.is_some() {
                 thread::sleep(Duration::from_millis(2));
+            } else if let Some(project) = project.as_deref() {
+                // Stretch without waiting for playback.
+                stretched.prepare(project, &sources, WHOLE);
             }
             continue;
         };
-        if producer.slots() < block.len() {
+        // Nothing of the new epoch is pushed before the callback has dropped the
+        // old one, or it would be dropped along with it and playback would run
+        // ahead of the clock. A device can take long to ask for its first sound.
+        let started = shared.callback_epoch.load(Ordering::Acquire) == shared.epoch.load(Ordering::Acquire);
+        if !started || producer.slots() < block.len() {
             thread::sleep(Duration::from_millis(1));
             continue;
         }
@@ -189,7 +193,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 sources.insert(*source, store.snapshot());
             }
         }
-        stretched.prepare(project, &sources, false);
+        stretched.prepare(project, &sources, WHOLE);
         let position = *from + *step * *mixed as f64;
         mixer.mix(project, &sources, Some(&stretched), position, *step, &mut block);
         if let Ok(mut chunk) = producer.write_chunk(block.len()) {
@@ -409,6 +413,8 @@ fn build_stream<T: SizedSample + FromSample<f32>>(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use vegars_core::{EventSpec, TrackKind};
 
     use super::*;
@@ -516,6 +522,24 @@ mod tests {
         pump(&mut output, &core, 480);
         let position = core.position().unwrap();
         assert!(position > Time::from_secs(8) && position < Time::from_secs(9));
+    }
+
+    #[test]
+    fn a_device_slow_to_start_keeps_the_sound_on_the_clock() {
+        let (mut core, mut output) = Core::start(RATE, 2);
+        let (mut project, mut stores) = project();
+        project.master.limiter.enabled = false;
+        // The value of a sample tells where it is: one step every 24 frames.
+        let ramp: Vec<i16> = (0..RATE as usize * 10).flat_map(|n| [(n / 24) as i16; 2]).collect();
+        stores.values_mut().for_each(|store| *store = Arc::new(PcmStore::from_samples(&ramp)));
+        core.set_project(project, stores);
+        core.play(Time::from_secs(5), 1.0);
+        thread::sleep(Duration::from_millis(400));
+
+        let heard = pump(&mut output, &core, 1);
+        let first = heard.iter().find(|sample| **sample > 0.0).unwrap();
+        let first = f64::from(first * 32_768.0) * 24.0 / f64::from(RATE);
+        assert!((first - 5.0).abs() < 0.001, "{first} s is heard first");
     }
 
     #[test]
