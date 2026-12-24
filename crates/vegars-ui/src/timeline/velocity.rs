@@ -41,7 +41,7 @@ pub fn y_to_value(area: Rect, y: f32) -> f32 {
 }
 
 /// The keyframes inside the event, with their index and position on screen.
-fn points<'a>(
+pub fn points<'a>(
     layout: &'a Layout,
     view: &'a TimelineView,
     event: &'a Event,
