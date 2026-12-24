@@ -661,15 +661,17 @@ mod tests {
     fn frames_decoded_ahead_are_still_there_when_they_are_shown() {
         // Two videos in 4K: 43 of their frames fit.
         let paths = ["a.mp4", "b.mp4"].map(|name| Arc::<Path>::from(Path::new(name)));
-        let mut store = Store::new(4300);
+        let (mut store, mut decoded) = (Store::new(4300), 0);
         for target in 0..300 {
             for path in &paths {
                 assert!(target == 0 || store.get(path, target).is_some(), "frame {target}");
                 while let Some(missing) = store.first_missing(path, target, target + AHEAD) {
                     store.insert(path, &blank(missing, 100));
+                    decoded += 1;
                 }
             }
         }
+        assert_eq!(decoded, 2 * (300 + AHEAD), "each is decoded once");
     }
 
     #[test]
