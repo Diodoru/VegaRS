@@ -181,9 +181,10 @@ impl RenderDialog {
         }
     }
 
-    /// Run the queue and draw the window. `gpu` is the device renders run on.
-    pub fn ui(&mut self, ctx: &egui::Context, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
-        let (has_gpu, waker) = (gpu.is_some(), ctx.clone());
+    /// Run the queue, whether the window is open or not. `gpu` is the device
+    /// renders run on.
+    pub fn run(&mut self, ctx: &egui::Context, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
+        let waker = ctx.clone();
         if let Some(ended) = self.queue.update(gpu, move || waker.request_repaint()) {
             editor.status = ended.text;
             if let Some(events) = ended.replaces.filter(|_| ended.outcome == Outcome::Finished) {
@@ -194,6 +195,12 @@ impl RenderDialog {
             // Keep the progress moving, here and in the status bar.
             ctx.request_repaint_after(std::time::Duration::from_millis(if self.open { 100 } else { 500 }));
         }
+    }
+
+    /// Run the queue and draw the window.
+    pub fn ui(&mut self, ctx: &egui::Context, editor: &mut Editor, gpu: Option<(wgpu::Device, wgpu::Queue)>) {
+        let has_gpu = gpu.is_some();
+        self.run(ctx, editor, gpu);
         if !self.open {
             return;
         }

@@ -36,6 +36,12 @@ const fn alt_shift(key: Key) -> Shortcut {
     Shortcut { alt: true, shift: true, ..plain(key) }
 }
 
+/// Whether `key` is held with others, and does nothing alone.
+pub fn is_modifier(key: Key) -> bool {
+    use Key::{AltLeft, AltRight, ControlLeft, ControlRight, ShiftLeft, ShiftRight, SuperLeft, SuperRight};
+    matches!(key, ShiftLeft | ShiftRight | ControlLeft | ControlRight | AltLeft | AltRight | SuperLeft | SuperRight)
+}
+
 impl Shortcut {
     /// The combination of a key event.
     pub fn new(modifiers: Modifiers, key: Key) -> Self {
@@ -77,7 +83,7 @@ impl Shortcut {
             Some((modifiers, key)) => (modifiers, key),
             None => ("", text),
         };
-        let mut shortcut = plain(Key::from_name(key)?);
+        let mut shortcut = plain(Key::from_name(key).filter(|key| !is_modifier(*key))?);
         for modifier in modifiers.split('+').filter(|modifier| !modifier.is_empty()) {
             match modifier {
                 "Ctrl" => shortcut.ctrl = true,
@@ -225,6 +231,9 @@ impl Keymap {
         // First make room: a shortcut can go from a command to another.
         let chosen: Vec<(usize, &Vec<String>)> =
             COMMANDS.iter().enumerate().filter_map(|(index, command)| Some((index, saved.get(command.id)?))).collect();
+        // Nothing left of what was saved: the default is better than no shortcut.
+        let is_lost = |texts: &[String]| !texts.is_empty() && texts.iter().all(|text| Shortcut::parse(text).is_none());
+        let chosen: Vec<_> = chosen.into_iter().filter(|(_, texts)| !is_lost(texts)).collect();
         chosen.iter().for_each(|(index, _)| keymap.shortcuts[*index].clear());
         for (index, texts) in chosen {
             for shortcut in texts.iter().filter_map(|text| Shortcut::parse(text)) {
@@ -406,5 +415,14 @@ mod tests {
         assert!(bindings.windows(2).all(|pair| pair[0].0.modifier_count() >= pair[1].0.modifier_count()));
         assert_eq!(bindings[0].1, Action::Marker);
         assert_eq!(bindings.len(), COMMANDS.iter().map(|command| command.defaults.len()).sum::<usize>());
+    }
+
+    #[test]
+    fn a_held_key_saved_as_a_shortcut_is_forgotten() {
+        for text in ["Ctrl+ControlLeft", "ShiftLeft", "Alt+AltRight"] {
+            assert_eq!(Shortcut::parse(text), None, "{text}");
+        }
+        let saved = Saved::from([("split".into(), vec!["Ctrl+ControlLeft".into()])]);
+        assert_eq!(Keymap::from_saved(&saved).text(Action::Split), "S");
     }
 }

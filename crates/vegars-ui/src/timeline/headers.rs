@@ -214,7 +214,7 @@ fn name_field(ui: &mut Ui, editor: &mut Editor, track: &Track, state: &mut Heade
         return;
     };
 
-    let response = ui.add(egui::TextEdit::singleline(&mut rename.text).desired_width(118.0));
+    let response = ui.add(egui::TextEdit::singleline(&mut rename.text).id_salt(rename.track).desired_width(118.0));
     if !rename.focused {
         response.request_focus();
         rename.focused = true;

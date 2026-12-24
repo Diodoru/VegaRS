@@ -3,10 +3,11 @@
 use std::time::Instant;
 
 use egui::text_selection::LabelSelectionState;
-use egui::Event;
+use egui::{Event, Key};
 use vegars_core::Time;
 
 use crate::editor::Editor;
+use crate::shortcut_keys::Shortcut;
 use crate::transport::Direction;
 use crate::trimmer::Trimmer;
 
@@ -97,6 +98,7 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
         return Vec::new();
     }
     let bindings = editor.keymap.bindings();
+    ctx.input_mut(|input| input.events.iter_mut().for_each(|event| read_digit(event, &bindings)));
     let mut actions = clipboard_actions(ctx);
     ctx.input_mut(|input| {
         let pressed = bindings.iter().filter(|(shortcut, _)| input.consume_key(shortcut.modifiers(), shortcut.key));
@@ -111,6 +113,19 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
         }
     }
     file_actions
+}
+
+/// Take a key of the digit row for its digit, whatever it types: without Shift,
+/// a French keyboard has other characters there. Most are unknown to egui, which
+/// does this itself; two are not, and stay what they are for the commands of
+/// `bindings` they were given to.
+fn read_digit(event: &mut Event, bindings: &[(Shortcut, Action)]) {
+    let Event::Key { key, physical_key: Some(physical), modifiers, .. } = event else { return };
+    let digit = matches!((*key, *physical), (Key::Quote, Key::Num4) | (Key::Minus, Key::Num6));
+    let given = bindings.iter().any(|(shortcut, _)| *shortcut == Shortcut::new(*modifiers, *key));
+    if digit && modifiers.is_none() && !given {
+        *key = *physical;
+    }
 }
 
 /// Cut, copy and paste. The window system turns their shortcuts into events of
@@ -240,6 +255,36 @@ mod tests {
         assert!(text.contains("whatever"), "{text}");
         frame(&ctx, &mut editor, vec![Event::Cut], true);
         assert_eq!(count(&editor), 16);
+    }
+
+    #[test]
+    fn the_digit_row_gives_digits_on_a_french_keyboard() {
+        use egui::Modifiers;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut press = |key, physical, modifiers| {
+            let physical_key = Some(physical);
+            editor.status.clear();
+            let event = Event::Key { key, physical_key, pressed: true, repeat: false, modifiers };
+            frame(&ctx, &mut editor, vec![event], false);
+            editor.status.clone()
+        };
+        assert_eq!(press(Key::Quote, Key::Num4, Modifiers::NONE), "Pas de marqueur 4");
+        assert_eq!(press(Key::Minus, Key::Num6, Modifiers::NONE), "Pas de marqueur 6");
+        assert_eq!(press(Key::Minus, Key::Num6, Modifiers::COMMAND), "");
+        // The arrows of the number pad are not digits.
+        assert_eq!(press(Key::ArrowLeft, Key::Num4, Modifiers::NONE), "");
+        // Nor a key the user gave to a command.
+        let saved = crate::shortcut_keys::Saved::from([("marker".into(), vec!["Minus".into()])]);
+        editor.keymap = crate::shortcut_keys::Keymap::from_saved(&saved);
+        let (key, physical_key, modifiers) = (Key::Minus, Some(Key::Num6), Modifiers::NONE);
+        frame(
+            &ctx,
+            &mut editor,
+            vec![Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }],
+            false,
+        );
+        assert_eq!(editor.project.markers.len(), 1);
     }
 
     #[test]

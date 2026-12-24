@@ -325,6 +325,10 @@ impl Filmstrip<'_> {
     fn paint(&self, painter: &Painter, thumbnail_for: &dyn Fn(&Event, Time) -> Option<egui::TextureHandle>) -> bool {
         let Filmstrip { layout, view, event, content, visible } = *self;
         let tile_height = content.height() - 4.0;
+        if content.width() < FILMSTRIP_MIN_TILE {
+            // Not even asked for: there can be thousands of them.
+            return false;
+        }
         // The poster tells the shape of the pictures, and whether there are any.
         let Some(poster) = thumbnail_for(event, filmstrip_time(event.source_offset, Time::from_secs(1))) else {
             return false;

@@ -2,7 +2,7 @@
 
 use std::path::Path;
 
-use vegars_core::{Event, MediaSource, Project, Time, TrackKind};
+use vegars_core::{Event, EventContent, MediaSource, Project, Time, TrackKind};
 use vegars_media::PCM_RATE;
 use vegars_render::Cube;
 
@@ -13,7 +13,7 @@ const NAMES_SHOWN: usize = 3;
 
 /// Files `project` needs from `range.0` to `range.1` that cannot be read, in words.
 pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) -> Vec<String> {
-    let (mut media, mut luts): (Vec<&Path>, Vec<&Path>) = (Vec::new(), Vec::new());
+    let (mut media, mut luts, mut fonts): (Vec<&Path>, Vec<&Path>, Vec<&Path>) = Default::default();
     let tracks = [TrackKind::Video, TrackKind::Audio].into_iter().flat_map(|kind| active_tracks(project, kind));
     for track in tracks {
         // A muted sound is not missed.
@@ -23,6 +23,9 @@ pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) ->
             if track.kind == TrackKind::Video {
                 let lut = event.fx.lut.and_then(|used| project.lut(used.id));
                 luts.extend(lut.map(|lut| lut.path.as_path()));
+                if let EventContent::Text { style, .. } = &event.content {
+                    fonts.extend(style.font.as_deref());
+                }
             }
         }
     }
@@ -31,7 +34,9 @@ pub fn missing_files(editor: &Editor, project: &Project, range: (Time, Time)) ->
     let luts = missing(luts, |path| Cube::read(path).is_ok());
     let media = media.map(|files| format!("Médias introuvables, rendus en noir ou en silence : {files}"));
     let luts = luts.map(|files| format!("LUT introuvables, ignorées : {files}"));
-    media.into_iter().chain(luts).collect()
+    let fonts = missing(fonts, Path::is_file);
+    let fonts = fonts.map(|files| format!("Polices introuvables, remplacées par celle de VegaRS : {files}"));
+    media.into_iter().chain(luts).chain(fonts).collect()
 }
 
 /// Whether a sound heard in `project` from `range.0` to `range.1` goes past what
@@ -106,6 +111,12 @@ mod tests {
 
         let all = told(&editor, 0, 30);
         assert!(all[0].ends_with(": a.mp4, b.mp4") && all[1].ends_with(": chaud.cube"), "{all:?}");
+        let mut content = EventContent::default_text();
+        if let EventContent::Text { style, .. } = &mut content {
+            style.font = Some("Z:/polices/Affiche.ttf".into());
+        }
+        let title = vegars_core::ops::insert_generated(&mut editor.project, track, "t", secs(30), secs(5), content);
+        assert!(told(&editor, 30, 35)[0].ends_with(": Affiche.ttf"), "{title:?}");
         let last = told(&editor, 20, 30);
         assert!(last.len() == 1 && last[0].ends_with(": a.mp4"), "{last:?}");
         editor.project.tracks.iter_mut().for_each(|track| std::sync::Arc::make_mut(track).mute = true);

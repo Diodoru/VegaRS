@@ -218,6 +218,7 @@ impl Editor {
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
+        self.pending_imports.clear();
         self.sequence = None;
         self.relinks = Relinks::default();
         self.settings_offer = None;
@@ -322,6 +323,14 @@ impl Editor {
         let label = label_fr(edit.label());
         let result = self.history.apply_merged(&mut self.project, edit, key);
         self.finish(label, result)
+    }
+
+    /// Pause before a gesture that sets a keyframe at the cursor: while playing,
+    /// there would be one for each picture.
+    pub fn hold_still(&mut self) {
+        if self.is_playing() {
+            self.pause(Instant::now());
+        }
     }
 
     /// End the current continuous gesture.
@@ -625,7 +634,9 @@ impl Editor {
             EventContent::Media => "Média",
         };
         let length = self.time_selection.map_or(Time::from_secs(5), |(start, end)| end - start);
-        let start = at.unwrap_or(self.cursor);
+        // Selecting a time leaves the cursor at its end.
+        let selected = self.time_selection.filter(|(_, end)| self.is_cursor_at(*end)).map(|(start, _)| start);
+        let start = at.or(selected).unwrap_or(self.cursor);
         let wanted = track_index.and_then(|index| self.project.tracks.get(index));
         let wanted = wanted.filter(|track| track.kind == TrackKind::Video && track.is_free(start, start + length));
         if let Some(track) = wanted.map(|track| track.id) {
@@ -875,13 +886,28 @@ impl Editor {
         self.clock.position(now).map_or(self.cursor, |position| position.max(Time::ZERO))
     }
 
+    /// Where playback starts: at the cursor. Selecting a time leaves it at the
+    /// end of the selection, where a loop begins again.
+    fn playback_start(&self, direction: Direction) -> Time {
+        match self.time_selection.filter(|_| self.loop_playback) {
+            Some((start, end)) if direction == Direction::Forward && self.is_cursor_at(end) => start,
+            Some((start, end)) if direction == Direction::Reverse && self.is_cursor_at(start) => end,
+            _ => self.cursor,
+        }
+    }
+
+    /// Whether the cursor is at `time`, that a selection may have rounded to a frame.
+    fn is_cursor_at(&self, time: Time) -> bool {
+        self.cursor == time || self.quantize(self.cursor) == time
+    }
+
     /// `Space`: play, or stop and return to where playback started (the
     /// edit cursor does not move).
     pub fn toggle_play_return(&mut self, now: Instant) {
         if self.clock.is_playing() {
             self.clock.stop(now);
         } else {
-            self.clock.start(now, self.cursor, 1.0);
+            self.clock.start(now, self.playback_start(Direction::Forward), 1.0);
         }
     }
 
@@ -890,7 +916,7 @@ impl Editor {
         if self.clock.is_playing() {
             self.pause(now);
         } else {
-            self.clock.start(now, self.cursor, 1.0);
+            self.clock.start(now, self.playback_start(Direction::Forward), 1.0);
         }
     }
 
@@ -903,7 +929,7 @@ impl Editor {
 
     /// `J` / `L`: shuttle at 1x, 2x, 4x.
     pub fn shuttle(&mut self, now: Instant, direction: Direction) {
-        self.clock.shuttle(now, self.cursor, direction);
+        self.clock.shuttle(now, self.playback_start(direction), direction);
     }
 
     /// Move the cursor; playback continues from there when playing.
@@ -1912,5 +1938,48 @@ mod tests {
         editor.project.ignore_groups = true;
         editor.select_only(picture.id);
         assert!(editor.target_sounds().is_empty());
+    }
+
+    #[test]
+    fn a_loop_plays_from_the_selection_that_was_just_made() {
+        let now = Instant::now();
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        editor.time_selection = Some((Time::from_secs(2), Time::from_secs(4)));
+        editor.cursor = Time::from_secs(4);
+        editor.toggle_play_return(now);
+        assert_eq!(editor.playhead(now), Time::from_secs(4), "without a loop, from the cursor");
+        editor.toggle_play_return(now);
+        editor.loop_playback = true;
+        editor.toggle_play_return(now);
+        assert_eq!(editor.playhead(now), Time::from_secs(2));
+        editor.tick(now + Duration::from_millis(2500));
+        assert!(editor.is_playing() && editor.playhead(now + Duration::from_millis(2500)) < Time::from_secs(4));
+        editor.toggle_play_return(now);
+        // At the end of a clip that is between two frames: `O` rounds it.
+        editor.cursor = Time::from_secs(4) + Time::from_millis(7);
+        editor.mark_out(now);
+        assert_ne!(editor.time_selection.unwrap().1, editor.cursor);
+        editor.toggle_play_return(now);
+        assert_eq!(editor.playhead(now), Time::from_secs(2));
+        editor.toggle_play_return(now);
+        editor.time_selection = Some((Time::from_secs(2), Time::from_secs(4)));
+        editor.cursor = Time::from_secs(2);
+        editor.shuttle(now, Direction::Reverse);
+        assert_eq!(editor.playhead(now), Time::from_secs(4));
+        // A title over the selection, not after it.
+        let selection = Some((Time::from_secs(2), Time::from_secs(4)));
+        let mut editor = Editor { time_selection: selection, cursor: Time::from_secs(4), ..Default::default() };
+        editor.insert_generated(EventContent::default_text(), None, None);
+        let title = editor.project.all_events().next().unwrap();
+        assert_eq!((title.start, title.end()), (Time::from_secs(2), Time::from_secs(4)));
+    }
+
+    #[test]
+    fn what_is_still_being_imported_does_not_go_to_a_new_project() {
+        let mut editor = Editor::default();
+        editor.import_media("Z:/vegars/lent.mp4".into(), Some(Placement { at: Time::ZERO, track_index: None }));
+        editor.new_project(Instant::now());
+        assert!(editor.pending_imports.is_empty());
     }
 }
