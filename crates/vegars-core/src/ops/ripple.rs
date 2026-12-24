@@ -377,7 +377,7 @@ fn follow_edge_on_tracks(project: &mut Project, ends: &[(TrackId, Time)], delta:
         let ours: HashSet<Option<GroupId>> = gaps.iter().map(|gap| gap.group).filter(Option::is_some).collect();
         for (track, from) in from {
             // What fades in over an edge comes after it as well, unless it is
-            // grouped with it.
+            // grouped with it. The rest of what starts before the edge stays.
             let over = |event: &&Event| {
                 let fades_in = |(on, start, end): &(TrackId, Time, Time)| {
                     *on == track && *start < event.start && event.start < *end && *end < event.end()
@@ -385,7 +385,13 @@ fn follow_edge_on_tracks(project: &mut Project, ends: &[(TrackId, Time)], delta:
                 !exclude.contains(&event.id) && !ours.contains(&event.group) && edges.iter().any(fades_in)
             };
             let events = project.track(track).into_iter().flat_map(|track| &track.events);
-            let from = events.filter(over).map(|event| event.start).min().map_or(from, |start| start.min(from));
+            let fading: Vec<EventId> = events.filter(over).map(|event| event.id).collect();
+            for id in &fading {
+                let Ok(track) = project.track_mut(track) else { continue };
+                track.events.iter_mut().filter(|event| event.id == *id).for_each(|event| event.start += delta);
+                track.sort_events();
+            }
+            let exclude = exclude.iter().copied().chain(fading).collect();
             shift_after(project, &RippleTargets { tracks: vec![track], markers: false }, from, delta, &exclude);
         }
         return;
@@ -1101,6 +1107,26 @@ mod tests {
             assert_eq!(clips[1].map(|id| span(&project, id)), [(16.0, 32.0); 2], "{scope:?}");
             assert_eq!(ids.map(|id| span(&project, id)), [(11.0, 16.0), (9.0, 11.0)], "{scope:?}");
         }
+    }
+
+    #[test]
+    fn a_longer_clip_leaves_the_effects_before_its_end_in_place() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        let (mut project, video) = project_with_track();
+        let clip = recorded(&mut project, video, &[[(0.0, 30.0), (0.0, 30.0)]])[0];
+        // Music fades in over the voice on its track, where there are effects too.
+        let audio = project.find_event(clip[1]).unwrap().0.id;
+        let ids =
+            [(10.0, 50.0), (12.0, 1.0), (20.0, 1.0)].map(|(start, length)| add(&mut project, audio, start, length));
+        for (time, value) in [(5.0, 1.0), (25.0, 0.0)] {
+            let point = EnvelopePoint { time: secs(time), value, curve: Default::default() };
+            project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume).set_point(point);
+        }
+        let before = project.track(audio).unwrap().envelopes.clone();
+        project.auto_ripple = true;
+        crate::ops::trim_group_end(&mut project, clip[0], secs(31.0)).unwrap();
+        assert_eq!(ids.map(|id| span(&project, id).0), [11.0, 12.0, 20.0]);
+        assert_eq!(project.track(audio).unwrap().envelopes, before);
     }
 
     /// Clips of one recording, each a picture and its sound, grouped.
