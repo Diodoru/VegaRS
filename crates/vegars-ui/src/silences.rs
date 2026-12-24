@@ -47,7 +47,8 @@ fn silences_of(editor: &Editor, event: &Event, settings: &Settings) -> Option<Ve
     let level = 10_f32.powf(settings.threshold / 20.0);
     let margin = Time::from_secs_f64(settings.margin);
     let on_timeline = |frame: u64| {
-        let elapsed = Time::from_secs_f64((frame - from) as f64 / rate / event.rate);
+        // An event can start before its media does.
+        let elapsed = Time::from_secs_f64((frame as f64 / rate - event.source_offset.as_secs_f64()) / event.rate);
         if event.reversed {
             event.end() - elapsed
         } else {
@@ -336,6 +337,20 @@ mod tests {
         (event.reversed, event.rate, event.length) = (false, 2.0, event.length.scale(0.5));
         assert_eq!(found(&editor, &settings), [(10.0, 10.28), (11.72, 12.28)]);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn an_event_that_starts_before_its_media_has_its_silences_in_place() {
+        let (mut editor, path) = editor_with_voice("early");
+        std::fs::remove_file(path).unwrap();
+        let settings = Settings { margin: 0.0, ..Settings::default() };
+        // The left edge is dragged two seconds before the start of the media:
+        // the sounds stay from 11 to 13 s, and from 15 s on.
+        let id = editor.project.tracks[1].events[0].id;
+        editor.apply(vegars_core::Edit::TrimStart { id, new_start: secs(8.0) });
+        assert_eq!(found(&editor, &settings), [(8.0, 11.0), (13.0, 15.0)]);
+        editor.project.event_mut(id).unwrap().reversed = true;
+        assert_eq!(found(&editor, &settings), [(10.32, 12.28), (14.32, 17.3)]);
     }
 
     #[test]
