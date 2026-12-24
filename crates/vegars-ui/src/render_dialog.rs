@@ -9,13 +9,13 @@ use eframe::wgpu;
 use egui::RichText;
 use serde::{Deserialize, Serialize};
 use vegars_core::ops::precompose::{precompose, Precomposition};
-use vegars_core::Project;
+use vegars_core::{EditError, Project};
 use vegars_media::encoders::FALLBACK;
 use vegars_media::{available_encoders, EncoderFamily, ExportSettings, RateControl, VideoCodec, VideoEncoder};
 use vegars_render::{ExportRequest, Outcome, PRESETS};
 
 use crate::audio::audio_sources;
-use crate::editor::Editor;
+use crate::editor::{describe, Editor};
 use crate::render_checks::{missing_files, needs_unread_sound};
 use crate::render_parts::{parts, Part, Scope};
 use crate::render_queue::{same_file, RenderQueue};
@@ -336,8 +336,12 @@ impl RenderDialog {
     pub fn precompose(&mut self, editor: &mut Editor, has_gpu: bool) {
         let events = match precompose(&editor.project, editor.selection()) {
             Ok(events) => events,
-            Err(_) => {
+            Err(EditError::NothingToDo(_)) => {
                 editor.status = "Précomposer : sélectionnez d'abord des événements".to_owned();
+                return;
+            }
+            Err(error) => {
+                editor.status = format!("Précomposer : {}", describe(&error));
                 return;
             }
         };

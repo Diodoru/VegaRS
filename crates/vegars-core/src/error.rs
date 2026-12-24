@@ -34,6 +34,8 @@ pub enum EditError {
     MediaKindMismatch,
     #[error("invalid project properties: {0}")]
     InvalidSettings(&'static str),
+    #[error("a track is turned down by sounds that are not among the events")]
+    DuckedFromOutside,
     #[error("nothing to do: {0}")]
     NothingToDo(&'static str),
 }
