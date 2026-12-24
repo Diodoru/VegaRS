@@ -71,7 +71,9 @@ impl OutputClock {
         let mut opened = (self.open)(self.chosen.as_ref());
         self.place = Place::Wanted;
         if let (Err(error), Some(chosen)) = (&opened, &self.chosen) {
-            tracing::warn!(%error, device = chosen.name, "chosen audio output not opened");
+            if before != Place::Nowhere {
+                tracing::warn!(%error, device = chosen.name, "chosen audio output not opened");
+            }
             opened = (self.open)(None);
             self.place = Place::Elsewhere;
             if opened.is_ok() {
@@ -144,7 +146,7 @@ impl Clock for OutputClock {
         if self.clock.is_lost() && since >= RETRY {
             self.notice = Some("La sortie audio a changé".to_owned());
             self.reopen(now);
-        } else if self.place == Place::Nowhere && since >= SILENT_RETRY {
+        } else if self.place == Place::Nowhere && self.clock.is_playing() && since >= SILENT_RETRY {
             self.reopen(now);
         }
         self.clock.sync(now, project, library);
@@ -178,6 +180,8 @@ mod tests {
         plugged: RefCell<Vec<&'static str>>,
         /// Those opened so far.
         opened: RefCell<Vec<&'static str>>,
+        /// How many times one was to be opened.
+        tried: Cell<usize>,
         /// Everything opened before this is lost.
         lost: Cell<usize>,
     }
@@ -220,6 +224,7 @@ mod tests {
         fn clock(self: &Rc<Self>, now: Instant, chosen: Option<OutputDevice>) -> OutputClock {
             let desk = Rc::clone(self);
             let open = move |device: Option<&OutputDevice>| {
+                desk.tried.set(desk.tried.get() + 1);
                 let plugged = desk.plugged.borrow();
                 let found = match device {
                     Some(device) => plugged.iter().find(|name| **name == device.id),
@@ -310,6 +315,11 @@ mod tests {
         let desk = Desk::with(&[]);
         let mut clock = desk.clock(start, None);
         assert!(clock.take_notice().unwrap().contains("sans son"));
+        // Nobody waits for it: starting to play tries again.
+        let tried = desk.tried.get();
+        sync(&mut clock, at(60));
+        assert_eq!(desk.tried.get(), tried);
+        let at = |seconds: u64| at(60 + seconds);
         clock.start(at(1), Time::ZERO, 1.0);
         clock.take_notice();
         // Tried again, without saying so each time.
