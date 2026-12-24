@@ -37,9 +37,9 @@ pub fn gesture_key(control: &str, id: EventId) -> u64 {
 impl Grading {
     pub fn new(editor: &Editor, ids: Vec<EventId>, now: Instant) -> Option<Self> {
         let event = editor.project.event(*ids.first()?)?.clone();
-        let current = event.fx_at(editor.playhead(now).clamp(event.start, event.end()));
         let keys: Vec<_> = event.fx_keys.iter().map(|key| (key.time, key.interpolation)).collect();
         let cursor = Keys::at_cursor(editor, &event, &keys, now);
+        let current = event.fx_at(event.start + cursor.local);
         Some(Self { ids, event, current, keys, cursor })
     }
 

@@ -157,11 +157,10 @@ pub fn is_real_change(shown: f32, value: f32) -> bool {
 /// selected event and are edited at the main cursor.
 fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, now: Instant) {
     let first_id = event.id;
-    let playhead = editor.playhead(now).clamp(event.start, event.end());
-    let current = event.transform_at(playhead);
     let keys: Vec<(Time, Interpolation)> =
         event.transform_keys.iter().map(|key| (key.time, key.interpolation)).collect();
     let cursor = Keys::at_cursor(editor, event, &keys, now);
+    let current = event.transform_at(event.start + cursor.local);
     let key = |transform, interpolation| TransformKey { time: cursor.time, transform, interpolation };
 
     ui.separator();
@@ -247,7 +246,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
 /// Centre the pictures of `ids` in the frame of the project and either show
 /// them whole or have them cover it. An animated event changes at the cursor.
 pub fn frame_pictures(editor: &mut Editor, ids: &[EventId], fill: bool, now: Instant) {
-    let playhead = editor.playhead(now);
+    let playhead = keys::playhead(editor, now);
     let settings = editor.project.settings;
     let frame = settings.width as f32 / settings.height as f32;
     let framed = |id: &EventId| {
@@ -619,6 +618,14 @@ mod tests {
         assert_eq!(editor.undo_label().as_deref(), Some("Ajuster au cadre"));
         frame_pictures(&mut editor, &[], true, now);
         assert!(editor.status.contains("sélectionnez"));
+
+        // While playing, on a frame.
+        let mut clock = crate::transport::PlaybackClock::default();
+        clock.start(now, Time::from_millis(26_013), 1.0);
+        editor.set_clock(Box::new(clock));
+        frame_pictures(&mut editor, &ids, false, now);
+        let keys = &editor.project.event(ids[1]).unwrap().transform_keys;
+        assert_eq!(keys.last().unwrap().time, Time::from_secs(6));
     }
 
     #[test]
@@ -1012,6 +1019,28 @@ mod tests {
             let level = tab.event().fx.wheels.gain[0];
             assert!((level - wanted).abs() < 0.4, "{level} instead of {wanted}");
         }
+    }
+
+    #[test]
+    fn a_keyframe_set_while_playing_is_where_the_cursor_stops() {
+        let (before, at) = (Time::from_millis(1800), Time::from_secs(2));
+        let mut tab = Driven::new(|event| {
+            let (time, interpolation) = (before, Interpolation::Linear);
+            event.transform_keys = vec![TransformKey { time, transform: event.transform, interpolation }];
+            event.fx_keys = vec![FxKey { time, fx: event.fx, interpolation }];
+        });
+        // The horizontal position, then the exposure.
+        for index in [0, 5] {
+            // Almost still, between two of the 25 frames of a second.
+            let mut clock = crate::transport::PlaybackClock::default();
+            clock.start(Instant::now(), Time::from_millis(2013), 0.001);
+            tab.editor.set_clock(Box::new(clock));
+            let [from, to] = [0.7, 0.9].map(|x| tab.rails[index].lerp_inside(vec2(x, 0.5)));
+            tab.drag(from, to, true);
+            assert_eq!((tab.editor.is_playing(), tab.editor.cursor), (false, at));
+        }
+        assert_eq!(tab.event().transform_keys.iter().map(|key| key.time).collect::<Vec<_>>(), [before, at]);
+        assert_eq!(tab.event().fx_keys.iter().map(|key| key.time).collect::<Vec<_>>(), [before, at]);
     }
 
     #[test]
