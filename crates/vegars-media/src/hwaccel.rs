@@ -108,7 +108,8 @@ pub fn is_hardware_frame(frame: &frame::Video) -> bool {
 }
 
 /// Download a GPU frame into `target` (NV12 for 8-bit video), with its
-/// timestamps and colour properties. Returns whether it worked.
+/// timestamps and colour properties, and without what the file cuts out.
+/// Returns whether it worked.
 pub fn download(source: &frame::Video, target: &mut frame::Video) -> bool {
     // SAFETY: both frames are valid; `target` is emptied first, as the
     // transfer allocates its buffers.
@@ -116,6 +117,7 @@ pub fn download(source: &frame::Video, target: &mut frame::Video) -> bool {
         ffi::av_frame_unref(target.as_mut_ptr());
         ffi::av_hwframe_transfer_data(target.as_mut_ptr(), source.as_ptr(), 0) >= 0
             && ffi::av_frame_copy_props(target.as_mut_ptr(), source.as_ptr()) >= 0
+            && ffi::av_frame_apply_cropping(target.as_mut_ptr(), ffi::AV_FRAME_CROP_UNALIGNED as i32) >= 0
     }
 }
 

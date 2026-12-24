@@ -290,6 +290,10 @@ fn open_decoder(
     threads: usize,
 ) -> Result<ffmpeg::decoder::Video, ffmpeg::Error> {
     let mut context = codec::context::Context::from_parameters(parameters.clone())?;
+    // What a file cuts out on the left would else be left in, for the pixels to
+    // be aligned in memory.
+    // SAFETY: the context is valid and not opened.
+    unsafe { (*context.as_mut_ptr()).flags |= ffmpeg::ffi::AV_CODEC_FLAG_UNALIGNED as i32 };
     match hardware {
         // More threads there would only take more of the memory of the card.
         Some(device) => device.attach(&mut context),
@@ -808,6 +812,24 @@ mod tests {
             }
         }
         drop((software, accelerated));
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn what_a_file_cuts_out_is_not_shown() {
+        // Red, with 40 pixels of green on the left and 60 lines of it at the top.
+        let Some(path) = testutil::make_cropped_video("cropped.mp4") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        for open in [VideoReader::open, VideoReader::open_accelerated] {
+            let frame = open(&path).unwrap().frame_at(5).unwrap().unwrap();
+            assert_eq!((frame.width, frame.height), (600, 420));
+            for (x, y) in [(0, 0), (599, 0), (0, 419), (599, 419)] {
+                let [red, green, ..] = frame.rgba_at(x, y);
+                assert!(red > 0.8 && green < 0.2, "({x}, {y}) of {:?}: {red}, {green}", frame.layout);
+            }
+        }
         std::fs::remove_file(&path).unwrap();
     }
 

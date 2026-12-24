@@ -199,6 +199,15 @@ pub fn make_held_video(name: &str, uneven: bool) -> Option<PathBuf> {
     run_ffmpeg(name, &[arguments.as_slice(), &["-pix_fmt", "yuv420p", "-c:v", "libx264"]].concat())
 }
 
+/// A second of red video in 600x420, cut out without encoding it again of one
+/// whose 40 columns on the left and 60 lines at the top are green.
+pub fn make_cropped_video(name: &str) -> Option<PathBuf> {
+    let source = "color=0x00FF00:size=640x480:rate=25:duration=1,drawbox=x=40:y=60:w=600:h=420:color=red:t=fill";
+    let crop = "h264_metadata=crop_left=40:crop_top=60";
+    let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "5", "-bsf:v", crop];
+    run_ffmpeg(name, &[&["-f", "lavfi", "-i", source], coding.as_slice()].concat())
+}
+
 /// Two frames of a video whose pixels have the given shape.
 pub fn make_shaped_video(size: &str, shape: &str) -> Option<PathBuf> {
     let source = format!("testsrc=size={size}:rate=25:duration=0.08,setsar={shape}");
