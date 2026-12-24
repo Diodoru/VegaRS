@@ -98,7 +98,24 @@ fn read_json(json: &str) -> Result<File, PersistError> {
 pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<(), PersistError> {
     let path = path.as_ref();
     let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
-    let way = |file: &Path| Some(Way { file: file.to_owned(), way: way_to(&folder, file)?, size: size_of(file)? });
+    // Of a file that is not there now, on a drive left at home, only what was
+    // known the last time is.
+    let mut before: Option<Vec<Way>> = None;
+    let mut known_before = |file: &Path, way: &str| {
+        let read = || read_json(&fs::read_to_string(path).ok()?).ok().map(|file| file.ways);
+        let ways = before.get_or_insert_with(|| read().unwrap_or_default());
+        // The project may have moved without it since.
+        let known = ways.iter().find(|known| known.file == file).or(ways.iter().find(|known| known.way == way))?;
+        Some((known.way.clone(), known.size))
+    };
+    let way = |file: &Path| {
+        let way = way_to(&folder, file);
+        let (way, size) = match size_of(file) {
+            Some(size) => (way?, size),
+            None => known_before(file, way.as_deref().unwrap_or_default())?,
+        };
+        Some(Way { file: file.to_owned(), way, size })
+    };
     let ways = project.files().into_iter().filter_map(way).collect();
     write_durably(path, &write_json(project, ways)?)?;
     Ok(())
@@ -307,6 +324,42 @@ mod tests {
             assert!(same(&kept[0], &old.join("projet/medias/a.mp4")), "{kept:?}");
             let _ = fs::remove_file(old.join("projet/medias/a.mp4"));
         }
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_file_that_was_away_when_saving_is_still_followed() {
+        let root = std::env::temp_dir().join(format!("vegars-persist-away-{}", std::process::id()));
+        let (old, new) = (root.join("avant"), root.join("apres"));
+        fs::create_dir_all(old.join("medias")).unwrap();
+        fs::write(old.join("medias/a.mp4"), "abc").unwrap();
+        let mut project = Project::new("film");
+        project.add_media(old.join("medias/a.mp4"), secs(1.0), None, None);
+        save(&project, old.join("film.vrs")).unwrap();
+        // The folder of the media is on a drive that was unplugged.
+        fs::rename(old.join("medias"), root.join("ailleurs")).unwrap();
+        for _ in 0..2 {
+            save(&project, old.join("film.vrs")).unwrap();
+        }
+        fs::rename(root.join("ailleurs"), old.join("medias")).unwrap();
+        fs::rename(&old, &new).unwrap();
+        let found = load(new.join("film.vrs")).unwrap().media[0].path.clone();
+        assert!(found.components().eq(new.join("medias/a.mp4").components()), "{found:?}");
+        // The project moved first, was saved, then its files followed.
+        let later = root.join("plus-tard");
+        fs::create_dir_all(&later).unwrap();
+        fs::rename(new.join("film.vrs"), later.join("film.vrs")).unwrap();
+        fs::rename(new.join("medias"), root.join("ailleurs")).unwrap();
+        let opened = load(later.join("film.vrs")).unwrap();
+        save(&opened, later.join("film.vrs")).unwrap();
+        fs::rename(root.join("ailleurs"), later.join("medias")).unwrap();
+        let found = load(later.join("film.vrs")).unwrap().media[0].path.clone();
+        assert!(found.components().eq(later.join("medias/a.mp4").components()), "{found:?}");
+        // Still not another file of the same name.
+        fs::rename(later.join("film.vrs"), new.join("film.vrs")).unwrap();
+        fs::create_dir_all(new.join("medias")).unwrap();
+        fs::write(new.join("medias/a.mp4"), "another").unwrap();
+        assert_eq!(load(new.join("film.vrs")).unwrap(), project);
         fs::remove_dir_all(&root).unwrap();
     }
 }

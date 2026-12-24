@@ -24,7 +24,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use vegars_core::keying::chroma;
-use vegars_core::{BlendMode, ChromaKey, Mask, MaskShape, MediaId, Time, Transform2D, TransitionKind, VideoFx};
+use vegars_core::{
+    BlendMode, ChromaKey, Mask, MaskShape, MediaId, MediaSource, Time, Transform2D, TransitionKind, VideoFx,
+};
 use vegars_media::color::range_scale;
 use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
@@ -196,6 +198,8 @@ pub struct Compositor {
     texts: Vec<(TextSpec, Arc<Picture>)>,
     /// Last frame drawn for each media, shown while the next one is decoding.
     last: HashMap<MediaId, Arc<VideoFrame>>,
+    /// The media these frames are from.
+    media: Vec<Arc<MediaSource>>,
 }
 
 impl Compositor {
@@ -341,6 +345,7 @@ impl Compositor {
             frames: Vec::new(),
             texts: Vec::new(),
             last: HashMap::new(),
+            media: Vec::new(),
         };
         compositor.resize(16, 16);
         compositor
@@ -606,6 +611,20 @@ impl Compositor {
         params.misc[2] = 0.0;
         params.misc[3] = step / size.1 as f32;
         self.pass(&self.blur, target, false, &params, &[scratch]);
+    }
+
+    /// Tell which media the next pictures are made of. The last frame of a media
+    /// that is not the same file any more, in another project for example, is
+    /// not shown while waiting for the next one.
+    pub fn follow_media(&mut self, media: &[Arc<MediaSource>]) {
+        let unchanged = |(a, b): (&Arc<MediaSource>, &Arc<MediaSource>)| Arc::ptr_eq(a, b);
+        if self.media.len() == media.len() && self.media.iter().zip(media).all(unchanged) {
+            return;
+        }
+        let known = &self.media;
+        let path = |media: &[Arc<MediaSource>], id| media.iter().find(|m| m.id == id).map(|m| m.path.clone());
+        self.last.retain(|id, _| path(media, *id).is_some_and(|new| path(known, *id) == Some(new)));
+        self.media = media.to_vec();
     }
 
     /// Resolve what a layer shows into textures and shader parameters.

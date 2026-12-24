@@ -175,6 +175,7 @@ impl PreviewRenderer {
         let recreated = self.compositor.resize(size.0, size.1);
         let scene = build_scene(project, time);
         let scene = if self.without_effects { scene.without_effects() } else { scene };
+        self.compositor.follow_media(&project.media);
         let mut frames = CachedFrames { project, cache: &self.frames, proxies, reverse };
         self.compositor.render(&scene, &mut frames, size.1 as f32 / settings.height.max(1) as f32);
 

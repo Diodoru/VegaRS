@@ -52,6 +52,9 @@ fn to_ticks(value: i64, time_base_num: i64, time_base_den: i64) -> Time {
     Time::from_ticks((ticks / i128::from(time_base_den.max(1))) as i64)
 }
 
+/// How far above its average the rate of a video that lacks frames can be.
+const MOST_MISSING: f64 = 1.9;
+
 /// The rate a video was shot at. Frames that are missing lower its average, but
 /// what else a file tells can be its clock, or twice the rate for its fields.
 fn usual_rate(average: Rational, finest: Rational) -> Option<Rational> {
@@ -59,10 +62,10 @@ fn usual_rate(average: Rational, finest: Rational) -> Option<Rational> {
     let (Some(average), Some(finest)) = (Some(average).filter(known), Some(finest).filter(known)) else {
         return [average, finest].into_iter().find(known);
     };
+    // A video that lacks half of its frames is less likely than a clock.
     let ratio = f64::from(finest) / f64::from(average);
-    let whole = ratio.round() >= 2.0 && (ratio - ratio.round()).abs() < 0.01;
-    let plausible = ratio > 1.0 && f64::from(finest) <= 120.0;
-    Some(if plausible && !whole { finest } else { average })
+    let plausible = (1.0..MOST_MISSING).contains(&ratio) && f64::from(finest) <= 120.0;
+    Some(if plausible { finest } else { average })
 }
 
 /// Quarter turns clockwise the pictures of `path` ask for.
@@ -263,6 +266,9 @@ mod tests {
         assert_eq!(rate((120, 7), (30, 1)), Some((30, 1)));
         assert_eq!(rate((2953, 100), (90_000, 1)), Some((2953, 100)));
         assert_eq!(rate((25, 1), (50, 1)), Some((25, 1)));
+        // The clock of a phone, and fields with a few frames missing.
+        assert_eq!(rate((2953, 100), (120, 1)), Some((2953, 100)));
+        assert_eq!(rate((2470, 100), (50, 1)), Some((2470, 100)));
         assert_eq!(rate((30_000, 1001), (30_000, 1001)), Some((30_000, 1001)));
         assert_eq!([rate((0, 1), (24, 1)), rate((0, 1), (0, 1))], [Some((24, 1)), None]);
     }
