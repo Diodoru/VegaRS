@@ -196,6 +196,10 @@ impl Envelope {
         };
         let stop = EnvelopePoint { time: at, value, curve: FadeCurve::Linear };
         let next = self.points.partition_point(|point| point.time < at);
+        if self.points.get(next + 1).is_some_and(|after| self.points[next].time == at && after.value == value) {
+            // It already stops there: that only lasts longer.
+            return self.shift_after(at + Time::from_ticks(1), length);
+        }
         // A value on its way to another one stops at `at`, and goes on once the
         // time that is added is over.
         let changes = next > 0 && {
@@ -273,6 +277,10 @@ mod tests {
                 let mut envelope = Envelope { kind: EnvelopeKind::Volume, points: points.to_vec() };
                 envelope.insert_range(tenths(at), tenths(50));
                 let longer = envelope.clone();
+                envelope.insert_range(tenths(at), tenths(50));
+                assert_eq!(envelope.points().len(), longer.points().len(), "more time at the same place");
+                envelope.remove_range(tenths(at), tenths(at + 50));
+                assert_eq!(envelope, longer);
                 envelope.remove_range(tenths(at), tenths(at + 50));
                 for tenth in 0..130 {
                     let time = tenths(tenth) + Time::from_millis(50);

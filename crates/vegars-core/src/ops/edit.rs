@@ -53,7 +53,7 @@ pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_de
     if let Some(targets) = ripple::targets(project, &affected).filter(|_| ripple::holds_footage(project, &ids)) {
         let moved: HashSet<EventId> = ids.iter().copied().collect();
         ripple::with_whole_clips(project, &ids, |project| {
-            ripple::shift_after(project, &targets, pivot, delta, &moved);
+            ripple::slide_after(project, &targets, pivot, delta, &moved);
         });
     }
 
