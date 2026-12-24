@@ -40,8 +40,9 @@ pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
 /// Pictures drawn between two times a same frame is put back.
 const PUT_BACK_EVERY: u64 = 30;
-/// Decoders a single media can have.
-const LANES: usize = 4;
+/// Decoders a single media can have: each moment of a recording that is on
+/// screen at once needs its own, up to a split screen of three by three.
+const LANES: usize = 9;
 /// Decoders a [`FrameCache`] keeps open besides those of the picture on screen.
 /// On a graphics card, each holds up to 300 MB of its memory for a 4K video.
 const OPEN_DECODERS: usize = 6;
@@ -716,8 +717,9 @@ mod tests {
         assert_eq!(choose_lane(&[lane(42, 3), lane(9000, 2)], 3, 9001), Some(1));
         // The very same frame twice in a picture is read once.
         assert_eq!(choose_lane(&[lane(42, 3)], 3, 42), Some(0));
-        // There is a limit: past it they are shared.
-        let busy = [lane(0, 5), lane(100, 5), lane(200, 5), lane(300, 5)];
+        // So does each part of a split screen. There is a limit: past it they are shared.
+        let busy: Vec<Lane> = (0..9).map(|part| lane(part * 100, 5)).collect();
+        assert_eq!(choose_lane(&busy[..8], 5, 190), None);
         assert_eq!(choose_lane(&busy, 5, 190), Some(2));
     }
 
