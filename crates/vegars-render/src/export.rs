@@ -9,17 +9,23 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
 use vegars_media::mixer::{Mixer, Sources, StretchCache};
-use vegars_media::{ExportSettings, FramePool, Mp4Encoder, PcmStore, VideoFrame, EXPORT_AUDIO_RATE};
+use vegars_media::{
+    ExportSettings, FramePool, MediaError, Mp4Encoder, Nv12Picture, PcmStore, VideoFrame, EXPORT_AUDIO_RATE,
+};
 
 use crate::compositor::{Compositor, FrameSource};
 use crate::scene::build_scene;
 
 mod loudness;
+
+/// Pictures waiting for the encoder.
+const STEPS_AHEAD: usize = 3;
 
 /// A named choice of frame size, frame rate and bit rate.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -197,6 +203,45 @@ fn unfinished_path(path: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// A picture and the sound that goes with it, on their way to the encoder.
+#[derive(Default)]
+struct Step {
+    luma: Vec<u8>,
+    chroma: Vec<u8>,
+    stride: usize,
+    sound: Vec<f32>,
+}
+
+impl Step {
+    fn copy_picture(&mut self, picture: &Nv12Picture<'_>) {
+        for (copy, plane) in [(&mut self.luma, picture.luma), (&mut self.chroma, picture.chroma)] {
+            copy.clear();
+            copy.extend_from_slice(plane);
+        }
+        self.stride = picture.stride;
+    }
+}
+
+/// Encode `steps` as they come, and give them back to be filled again. Returns
+/// the encoder once there are no more, for its file to be finished.
+fn encode(
+    mut encoder: Mp4Encoder,
+    (width, height): (u32, u32),
+    steps: &Receiver<Step>,
+    used: &Sender<Step>,
+    progress: &Progress,
+) -> Result<Mp4Encoder, MediaError> {
+    for step in steps {
+        let Step { luma, chroma, stride, sound } = &step;
+        encoder.write_video(&Nv12Picture { width, height, luma, chroma, stride: *stride })?;
+        encoder.write_audio(sound)?;
+        progress.frames_done.fetch_add(1, Ordering::Relaxed);
+        // Nobody needs it any more at the end.
+        let _ = used.send(step);
+    }
+    Ok(encoder)
+}
+
 /// `Ok(false)` when cancelled.
 fn render_to_file(
     device: wgpu::Device,
@@ -207,7 +252,7 @@ fn render_to_file(
     total: u64,
 ) -> Result<bool, String> {
     let settings = request.settings;
-    let mut encoder = Mp4Encoder::create(path, &settings).map_err(|error| error.to_string())?;
+    let encoder = Mp4Encoder::create(path, &settings).map_err(|error| error.to_string())?;
     let _ = progress.encoder.set(encoder.video_encoder());
     let mut compositor = Compositor::new(device.clone(), queue.clone());
     compositor.resize(settings.width, settings.height);
@@ -235,45 +280,55 @@ fn render_to_file(
     }
     let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
     let mut audio_written: u64 = 0;
-    let mut audio_block = Vec::new();
 
     // The pictures are encoded a few frames after they are drawn, the time
-    // for them to come back from the GPU.
-    let mut drawn = 0;
-    for index in 0..total {
-        if progress.is_cancelled() {
-            return Ok(false);
-        }
-        while drawn < total && !readback.is_full() {
-            let time = start + Time::from_frames(drawn as i64, settings.frame_rate);
-            compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
-            readback.push(&mut compositor);
-            if let Some(failure) = frames.pool.take_failure() {
-                // Hours of black pictures would be worse than no file.
-                return Err(failure.to_string());
+    // for them to come back from the GPU. Encoding takes as long as all the
+    // rest: it has its own thread.
+    let encoded = thread::scope(|scope| {
+        let (steps, received) = sync_channel(STEPS_AHEAD);
+        let (used, free) = channel::<Step>();
+        let size = (settings.width, settings.height);
+        let encoding = scope.spawn(move || encode(encoder, size, &received, &used, progress));
+        let mut drawn = 0;
+        for index in 0..total {
+            if progress.is_cancelled() {
+                return Ok(None);
             }
-            drawn += 1;
+            while drawn < total && !readback.is_full() {
+                let time = start + Time::from_frames(drawn as i64, settings.frame_rate);
+                compositor.render(&build_scene(&request.project, time), &mut frames, blur_scale);
+                readback.push(&mut compositor);
+                if let Some(failure) = frames.pool.take_failure() {
+                    // Hours of black pictures would be worse than no file.
+                    return Err(failure.to_string());
+                }
+                drawn += 1;
+            }
+            let mut step = free.try_recv().unwrap_or_default();
+            readback.pop(|picture| step.copy_picture(&picture)).ok_or("the graphics device stopped responding")?;
+
+            // The audio that goes with the frames written so far. Counting from
+            // the start keeps sound and picture together at any frame rate.
+            let audio_due = (((index + 1) as f64 / settings.frame_rate.as_f64()) * audio_rate).round() as u64;
+            let samples = audio_due.saturating_sub(audio_written) as usize;
+            step.sound.resize(samples * 2, 0.0);
+            let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
+            let seconds = 1.0 / audio_rate;
+            mixer.mix(&project, &sources, Some(&stretched), block_start, seconds, &mut step.sound);
+            audio_written = audio_due;
+            if steps.send(step).is_err() {
+                // It failed: the reason is told below.
+                break;
+            }
         }
-        readback
-            .pop(|picture| encoder.write_video(&picture))
-            .ok_or("the graphics device stopped responding")?
-            .map_err(|error| error.to_string())?;
-
-        // The audio that goes with the frames written so far. Counting from
-        // the start keeps sound and picture together at any frame rate.
-        let audio_due = (((index + 1) as f64 / settings.frame_rate.as_f64()) * audio_rate).round() as u64;
-        let samples = audio_due.saturating_sub(audio_written) as usize;
-        audio_block.resize(samples * 2, 0.0);
-        let block_start = start.as_secs_f64() + audio_written as f64 / audio_rate;
-        let step = 1.0 / audio_rate;
-        mixer.mix(&project, &sources, Some(&stretched), block_start, step, &mut audio_block);
-        encoder.write_audio(&audio_block).map_err(|error| error.to_string())?;
-        audio_written = audio_due;
-
-        progress.frames_done.store(index + 1, Ordering::Relaxed);
+        drop(steps);
+        let encoder = encoding.join().map_err(|_| "l'encodage s'est arrêté de façon inattendue")?;
+        encoder.map(Some).map_err(|error| error.to_string())
+    });
+    match encoded? {
+        Some(encoder) => encoder.finish().map(|()| true).map_err(|error| error.to_string()),
+        None => Ok(false),
     }
-    encoder.finish().map_err(|error| error.to_string())?;
-    Ok(true)
 }
 
 /// An export running on its own thread.
