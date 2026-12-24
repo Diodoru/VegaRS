@@ -43,7 +43,7 @@ pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use media::{relink_media, remove_media, turn_media, unused_media};
 pub use ripple::{delete_events, delete_events_and_close, insert_event, insert_events, merge_spans};
 pub use settings::set_project_settings;
-pub use split::{split_at, split_event};
+pub use split::{covered_part, split_at, split_event, Side};
 pub use subtitles::{insert_subtitles, set_title_look, subtitles_of};
 pub use track::{duplicate_track, move_track, rename_track, set_track_audio_fx, set_track_color};
 pub use velocity::freeze_frame;

@@ -50,10 +50,27 @@ pub fn split_event(project: &mut Project, id: EventId, at: Time) -> EditResult<E
     Ok(new_id)
 }
 
+/// One side of a cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Left,
+    Right,
+}
+
+/// The part of an event that a cut inside a crossfade would leave wholly over
+/// the other event: it would hide it, where both were mixed until then.
+pub fn covered_part(project: &Project, id: EventId, at: Time) -> Option<Side> {
+    let crossfade = project.tracks.iter().find_map(|track| track.crossfade_of(id, at))?;
+    Some(if crossfade.outgoing == id { Side::Right } else { Side::Left })
+}
+
 /// Split at the cursor (`S`): the selected events, or every event under the
 /// cursor when the selection is empty. Grouped events are split together and
 /// their right parts form a new group, so linked audio/video stays linked on
 /// both sides of the cut. Returns the ids of the new right parts.
+///
+/// Inside a crossfade, the cut takes its place: the outgoing event ends there
+/// and the incoming one starts there, with no new event.
 pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditResult<Vec<EventId>> {
     let candidates = if selection.is_empty() {
         project.events_at(at)
@@ -69,10 +86,17 @@ pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditR
         return Err(EditError::NothingToDo("no event to split at the cursor"));
     }
 
+    // All of them before the first cut, which changes the crossfades.
+    let targets: Vec<_> = targets.into_iter().map(|id| (id, covered_part(project, id, at))).collect();
+
     let mut right_groups: HashMap<GroupId, GroupId> = HashMap::new();
     let mut created = Vec::with_capacity(targets.len());
-    for id in targets {
+    for (id, covered) in targets {
         let right = split_event(project, id, at)?;
+        if let Some(side) = covered {
+            keep_one_part(project, id, right, side)?;
+            continue;
+        }
         if let Some(group) = project.event(right).and_then(|e| e.group) {
             let new_group = match right_groups.get(&group) {
                 Some(existing) => *existing,
@@ -98,12 +122,27 @@ pub fn split_at(project: &mut Project, at: Time, selection: &[EventId]) -> EditR
     Ok(created)
 }
 
+/// Remove the part on one side of a cut: the other one is the event `left`.
+fn keep_one_part(project: &mut Project, left: EventId, right: EventId, removed: Side) -> EditResult<()> {
+    let track = project.track_of_event_mut(left)?;
+    if removed == Side::Right {
+        track.remove_event(right);
+        return Ok(());
+    }
+    let transition = track.remove_event(left).and_then(|event| event.transition);
+    let event = track.event_mut(right).ok_or(EditError::EventNotFound(right))?;
+    (event.id, event.transition) = (left, transition);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::crossfade::OverlapKind;
     use crate::ops::group::group_events;
     use crate::project::testutil::*;
     use crate::track::TrackKind;
+    use crate::transition::{Transition, TransitionKind};
 
     #[test]
     fn split_produces_two_contiguous_parts() {
@@ -178,6 +217,59 @@ mod tests {
 
         let after = [levels(&project, left), levels(&project, right)].concat();
         assert_eq!(after, before);
+    }
+
+    #[test]
+    fn a_cut_inside_a_crossfade_takes_its_place() {
+        // Cut in the middle, then right where the second event starts.
+        for at in [9.0, 8.0] {
+            let (mut project, track) = project_with_track();
+            let first = add(&mut project, track, 0.0, 10.0);
+            let second = add(&mut project, track, 8.0, 10.0);
+            let source = project.event(second).unwrap().source_time_at(secs(9.0));
+
+            assert_eq!(split_at(&mut project, secs(at), &[]).unwrap(), vec![]);
+
+            assert_eq!((span(&project, first), span(&project, second)), ((0.0, at), (at, 18.0)));
+            assert_eq!(project.event(second).unwrap().source_time_at(secs(9.0)), source);
+            let track = project.track(track).unwrap();
+            assert_eq!((track.events.len(), track.overlaps().len()), (2, 0));
+        }
+    }
+
+    #[test]
+    fn cutting_one_event_of_a_crossfade_shortens_it() {
+        let cut = |second_only: bool| {
+            let (mut project, track) = project_with_track();
+            let events = [(0.0, 10.0), (8.0, 10.0)].map(|(start, length)| add(&mut project, track, start, length));
+            project.event_mut(events[1]).unwrap().transition =
+                Some(Transition { kind: TransitionKind::Wipe, direction: Default::default() });
+            split_at(&mut project, secs(9.0), &[events[usize::from(second_only)]]).unwrap();
+            assert!(project.event(events[1]).unwrap().transition.is_some());
+            let overlaps = project.track(track).unwrap().overlaps();
+            assert_eq!(overlaps.iter().map(|o| o.kind).collect::<Vec<_>>(), vec![OverlapKind::Crossfade]);
+            (overlaps[0].start, overlaps[0].end)
+        };
+        assert_eq!(cut(false), (secs(8.0), secs(9.0)));
+        assert_eq!(cut(true), (secs(9.0), secs(10.0)));
+    }
+
+    #[test]
+    fn sounds_without_a_crossfade_are_split_with_their_picture() {
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        let first = add(&mut project, video, 0.0, 10.0);
+        // The sound of the second event starts well before its picture.
+        let picture = add(&mut project, video, 8.0, 10.0);
+        let sound = add(&mut project, audio, 2.0, 16.0);
+        group_events(&mut project, &[picture, sound]).unwrap();
+
+        let right = split_at(&mut project, secs(9.0), &[]).unwrap();
+
+        let group = |id| project.event(id).unwrap().group;
+        assert_eq!((right.len(), span(&project, picture), span(&project, first)), (1, (9.0, 18.0), (0.0, 9.0)));
+        assert_eq!((span(&project, sound), span(&project, right[0])), ((2.0, 9.0), (9.0, 18.0)));
+        assert!(group(picture).is_some() && group(picture) == group(right[0]) && group(sound) != group(picture));
     }
 
     #[test]
