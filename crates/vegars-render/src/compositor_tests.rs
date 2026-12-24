@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use vegars_core::{
-    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, Time, Transform2D, Transition, TransitionKind, VideoFx,
-    Wheels,
+    BlendMode, ChromaKey, Direction, Mask, MaskShape, MediaId, MediaSource, Time, Transform2D, Transition,
+    TransitionKind, VideoFx, Wheels,
 };
 use vegars_media::color::{yuv_to_rgb, ColorMatrix};
 use vegars_media::{PixelLayout, VideoFrame};
@@ -562,4 +562,38 @@ fn a_turned_media_is_drawn_upright_and_in_its_shape() {
         assert!(close(picture.at(red.0, red.1), [1.0, 0.0, 0.0]), "{quarter_turns} turns");
         assert!(close(picture.at(bar.0, bar.1), [0.0; 3]), "{quarter_turns} turns: beside the picture");
     }
+}
+
+#[test]
+fn the_picture_of_another_file_does_not_stand_in() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(64, 36);
+    let scene = Scene { tracks: vec![track(vec![media(1)])] };
+    let source = |path: &str| {
+        let duration = Time::from_secs(1);
+        Arc::new(MediaSource {
+            id: MediaId(1),
+            path: path.into(),
+            name: "a".into(),
+            duration,
+            video: None,
+            audio: vec![],
+        })
+    };
+    let red = frame(2, 2, PixelLayout::Rgba, vec![[255, 0, 0, 255].repeat(4)]);
+    let mut shown = |file: &Arc<MediaSource>, frames: &[(MediaId, Arc<VideoFrame>)]| {
+        compositor.follow_media(std::slice::from_ref(file));
+        compositor.render(&scene, &mut Frames(frames.iter().cloned().collect()), 1.0);
+        let pixels = compositor.read_pixels();
+        Picture { size: (64, 36), pixels }.centre()
+    };
+    let first = source("a/plan.mp4");
+    assert!(close(shown(&first, &[(MediaId(1), red)]), [1.0, 0.0, 0.0]));
+    // The next frame is late: the last one stays, even if the media was edited.
+    assert!(close(shown(&first, &[]), [1.0, 0.0, 0.0]));
+    assert!(close(shown(&source("a/plan.mp4"), &[]), [1.0, 0.0, 0.0]));
+    // Another project gives the same number to another file.
+    assert!(close(shown(&source("b/plan.mp4"), &[]), [0.0; 3]));
+    assert!(close(shown(&first, &[]), [0.0; 3]), "it is gone for good");
 }
