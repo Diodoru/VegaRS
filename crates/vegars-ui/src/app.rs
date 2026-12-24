@@ -78,8 +78,9 @@ pub struct VegarsApp {
     to_open: Vec<PathBuf>,
     /// The audio outputs, listed when their menu opens.
     outputs: Option<Vec<OutputDevice>>,
-    /// Tells other VegaRS windows that this one is running.
-    _instance: Option<InstanceLock>,
+    /// Tells other VegaRS windows that this one is running. `None` while another
+    /// one that was there before does.
+    instance: Option<InstanceLock>,
 }
 
 impl VegarsApp {
@@ -161,7 +162,7 @@ impl VegarsApp {
             collector: Collector::default(),
             collecting: false,
             outputs: None,
-            _instance: instance,
+            instance,
         }
     }
 
@@ -187,6 +188,11 @@ impl VegarsApp {
     /// Write the configuration when it changed; checked every few seconds.
     fn sync_config(&mut self, now: Instant, force: bool) {
         if force || self.config_store.is_due(now) {
+            if self.instance.is_none() {
+                // Once the window that had it is closed, the next one to start would
+                // take the backups of this one for those of a crash.
+                self.instance = recovery::lock_instance(config::config_dir().as_deref());
+            }
             self.collect_config();
             self.config_store.save_if_changed(&self.config, now);
         }
@@ -783,6 +789,7 @@ impl eframe::App for VegarsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.leaving = Some(Leave::Quit);
         }
+        self.sync_config(now, false);
         self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
         ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
     }
@@ -928,7 +935,7 @@ pub fn show_failure(error: Option<&str>) {
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use egui::{pos2, vec2, Event, Pos2, Rect};
+    use egui::{pos2, vec2, Event, Pos2, Rect, ViewportCommand, ViewportId};
     use vegars_core::persist;
 
     use super::*;
@@ -974,6 +981,15 @@ mod tests {
         (0..3).map(|_| frame(app, ctx, vec![], text)).last().flatten()
     }
 
+    /// What the application does while its window is minimised, and what it asks of it.
+    fn run_minimised(app: &mut VegarsApp) -> Vec<ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
+        let run = |ctx: &egui::Context| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
+        let mut output = egui::Context::default().run_logic(&input, run);
+        output.viewport_commands.remove(&ViewportId::ROOT).unwrap_or_default()
+    }
+
     impl Drop for Bench {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -991,6 +1007,23 @@ mod tests {
         drop(app);
         let app = bench.start();
         assert_eq!((app.render.preset_name(), &app.render.encoding), ("720p", &chosen));
+    }
+
+    #[test]
+    fn the_work_of_a_window_still_open_is_not_taken_for_that_of_a_crash() {
+        let bench = Bench::new("windows");
+        let (first, mut second) = (bench.start(), bench.start());
+        second.editor.add_marker(Instant::now());
+        second.autosave.back_up(&second.editor, config::config_dir().as_deref()).unwrap();
+        second.autosave.wait();
+        drop(first);
+        // The other one goes on, minimised.
+        second.config_store = ConfigStore::open(None, Instant::now() - Duration::from_secs(10)).0;
+        run_minimised(&mut second);
+        assert!(!bench.start().recovery.is_open());
+        // Until it stops without closing.
+        drop(second);
+        assert!(bench.start().recovery.is_open());
     }
 
     #[test]
