@@ -50,9 +50,10 @@ impl Overlap {
     }
 }
 
-/// Overlap between two events, `first` starting no later than `second`.
+/// Overlap between two events, `first` starting no later than `second`. One that
+/// is muted takes nothing from the other.
 fn overlap_of(first: &Event, second: &Event) -> Option<Overlap> {
-    if second.start >= first.end() {
+    if second.start >= first.end() || first.muted || second.muted {
         return None;
     }
     let (kind, outer, inner) = if second.end() <= first.end() {

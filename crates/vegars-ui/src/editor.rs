@@ -1009,7 +1009,7 @@ impl Editor {
         };
         let mut levels = [0.0_f32; 2];
         for track in active_tracks(&self.project, TrackKind::Audio) {
-            for event in track.events_at(time) {
+            for event in track.events_at(time).filter(|event| !event.muted) {
                 let gain = event_gain_at(track, event.id, time).unwrap_or(0.0);
                 let amplitude = placeholder::amplitude(placeholder::content_seed(event), event.source_time_at(time));
                 let level = amplitude * gain * event.level_at(time) * track.level;
