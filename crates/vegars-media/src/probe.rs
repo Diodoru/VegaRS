@@ -97,9 +97,78 @@ fn turns(path: &Path) -> u8 {
     reader.turns()
 }
 
+/// How long a file says it lasts, if it does.
+fn told_length(input: &Input) -> Option<Time> {
+    // SAFETY: the context is valid as long as `input` is.
+    let method = unsafe { (*input.as_ptr()).duration_estimation_method };
+    // A guess from the size of the file and the pace of its beginning, which is
+    // only right for DV tapes: all their pictures have the same size.
+    let guessed = method == ffmpeg::ffi::AVDurationEstimationMethod::AVFMT_DURATION_FROM_BITRATE;
+    if guessed && input.format().name() != "dv" {
+        return None;
+    }
+    // The container duration is in microseconds; fall back to the longest stream.
+    let container = input.duration();
+    if container > 0 {
+        return Some(to_ticks(container, 1, i64::from(ffmpeg::ffi::AV_TIME_BASE)));
+    }
+    let lengths = input.streams().filter(|stream| stream.duration() > 0).map(|stream| {
+        let base = stream.time_base();
+        to_ticks(stream.duration(), i64::from(base.numerator()), i64::from(base.denominator()))
+    });
+    lengths.max()
+}
+
 /// Whether a file, just opened, holds a single packet.
 fn is_single_picture(input: &mut Input) -> bool {
     matches!(next_packet(input), Ok(Some(_))) && matches!(next_packet(input), Ok(None))
+}
+
+/// How much of each end of a Matroska file is read to know its length. The
+/// clusters it is made of take a few megabytes at most.
+const ENDS: u64 = 32 << 20;
+
+/// How long a file that does not tell it lasts, from its packets. It is a
+/// recording left by a crash or made by a browser, or a raw sound.
+fn read_length(path: &Path) -> Result<Time, MediaError> {
+    let mut input = ffmpeg::format::input(path).map_err(MediaError::ffmpeg(path))?;
+    if input.format().name().contains("matroska") {
+        if let Some(length) = read_ends(path, ENDS) {
+            return Ok(length);
+        }
+    }
+    let span = time_span(&mut input).map_err(|source| MediaError::Cut { path: path.to_owned(), source });
+    span.map(|(length, _)| length)
+}
+
+/// The length of a Matroska file from `part` bytes at each of its ends. The
+/// recording of an evening is tens of gigabytes, which would be read again each
+/// time its project is opened. `None` when the last part tells nothing.
+fn read_ends(path: &Path, part: u64) -> Option<Time> {
+    let size = std::fs::metadata(path).ok()?.len();
+    let last = size.checked_sub(part).filter(|last| *last > part)?;
+    // FFmpeg finds its way again after the hole, as in a damaged file.
+    let piece = |from: u64, to: u64| format!("subfile,,start,{from},end,{to},,:{}", path.display());
+    let mut input = ffmpeg::format::input(&format!("concat:{}|{}", piece(0, part), piece(last, size))).ok()?;
+    let (length, furthest) = time_span(&mut input).ok()?;
+    (furthest >= part as isize).then_some(length)
+}
+
+/// The time from the first packet of a file to the end of the last one, and
+/// where the furthest one is in the file.
+fn time_span(input: &mut Input) -> Result<(Time, isize), ffmpeg::Error> {
+    let bases: Vec<Rational> = input.streams().map(|stream| stream.time_base()).collect();
+    let (mut first, mut last, mut furthest) = (None, Time::ZERO, 0);
+    while let Some(packet) = next_packet(input)? {
+        let Some(base) = bases.get(packet.stream()) else { continue };
+        let time = |value: i64| to_ticks(value, i64::from(base.numerator()), i64::from(base.denominator()));
+        // Those of a raw video have no time: they follow each other.
+        let start = packet.pts().or(packet.dts()).map_or(last, time);
+        first = Some(first.map_or(start, |first: Time| first.min(start)));
+        last = last.max(start + time(packet.duration()));
+        furthest = furthest.max(packet.position());
+    }
+    Ok((last - first.unwrap_or(last), furthest))
 }
 
 /// Read the duration and the properties of the main video stream and of
@@ -147,30 +216,16 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
         return Err(MediaError::NoStreams(path.to_owned()));
     }
 
-    // The container duration is in microseconds; fall back to the longest stream.
-    let container = input.duration();
-    let duration = if container > 0 {
-        to_ticks(container, 1, i64::from(ffmpeg::ffi::AV_TIME_BASE))
-    } else {
-        input
-            .streams()
-            .filter(|stream| stream.duration() > 0)
-            .map(|stream| {
-                let base = stream.time_base();
-                to_ticks(stream.duration(), i64::from(base.numerator()), i64::from(base.denominator()))
-            })
-            .max()
-            .unwrap_or(Time::ZERO)
-    };
-
+    let told = told_length(&input);
     // A picture without sound is a photo in any format, such as GIF, unless
     // the file wants it to stay.
-    let brief = duration < Time::from_secs(1);
+    let brief = told.is_none_or(|length| length < Time::from_secs(1));
     if is_image_path(path) || audio.is_empty() && brief && is_single_picture(&mut input) {
         // A still image is a one-frame video to FFmpeg: it lasts as long as
         // the event showing it.
         return Ok(MediaInfo { duration: Time::ZERO, video, audio: Vec::new(), main_audio: None });
     }
+    let duration = told.map_or_else(|| read_length(path), Ok)?;
     Ok(MediaInfo { duration, video, audio, main_audio })
 }
 
@@ -284,6 +339,49 @@ mod tests {
         let video = info.video.unwrap();
         assert_eq!((video.width, video.height), (64, 48));
         assert_eq!((info.duration, info.audio, info.main_audio), (Time::ZERO, vec![], None));
+    }
+
+    #[test]
+    fn a_file_that_does_not_tell_its_length_is_read() {
+        // A recording left by a crash, or made by a browser; then a sound whose
+        // first half, silent, is lighter than the other.
+        let picture = "testsrc=size=160x90:rate=25:duration=12";
+        let sound = "aevalsrc='if(lt(t,6),0.0001,0.5)*sin(2764*t)':s=48000:d=12";
+        let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-live", "1"];
+        let files = [
+            testutil::make_coded_video("crashed.mkv", picture, &coding),
+            testutil::make_coded_video("raw.mp3", sound, &["-c:a", "libmp3lame", "-q:a", "4", "-write_xing", "0"]),
+        ];
+        for path in files {
+            let Some(path) = path else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let info = probe(&path);
+            std::fs::remove_file(&path).unwrap();
+            let seconds = info.unwrap().duration.as_secs_f64();
+            assert!((seconds - 12.0).abs() < 0.1, "{}: {seconds} s", path.display());
+        }
+    }
+
+    #[test]
+    fn the_ends_of_a_long_recording_tell_its_length() {
+        init();
+        let source = "testsrc=size=320x180:rate=25:duration=12,noise=alls=80:allf=t";
+        let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-g", "25", "-live", "1"];
+        let Some(path) = testutil::make_coded_video("long.mkv", source, &coding) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let bytes = std::fs::read(&path).unwrap();
+        let part = bytes.len() as u64 / 5;
+        let whole = read_ends(&path, part).unwrap().as_secs_f64();
+        // What is written after a power cut can be blank: only a full reading tells.
+        std::fs::write(&path, [bytes.as_slice(), &vec![0; bytes.len()]].concat()).unwrap();
+        let (blank, read) = (read_ends(&path, part), probe(&path).unwrap().duration.as_secs_f64());
+        std::fs::remove_file(&path).unwrap();
+        assert!((whole - 12.0).abs() < 0.1 && (read - 12.0).abs() < 0.1, "{whole} s, {read} s");
+        assert_eq!(blank, None);
     }
 
     #[test]
