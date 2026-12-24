@@ -376,7 +376,7 @@ fn decode_loop(
             waker();
         }
     };
-    let mut reader = match VideoReader::open_accelerated(path) {
+    let mut reader = match VideoReader::open_fast(path) {
         Ok(reader) => reader,
         Err(_) => {
             *lock(info) = Some(Err(()));
@@ -435,7 +435,7 @@ fn decode_loop(
                 Err(error) => {
                     tracing::warn!(%error, "video not read");
                     // The drive may be back: the next request will tell.
-                    if let Ok(again) = VideoReader::open_accelerated(path) {
+                    if let Ok(again) = VideoReader::open_fast(path) {
                         reader = again;
                     }
                     break;
