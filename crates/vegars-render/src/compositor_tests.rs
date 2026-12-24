@@ -661,9 +661,16 @@ fn blend_modes_match_the_cpu_reference() {
             }
         }
     }
-    // Over nothing, a track shows as it is, whatever its mode.
-    let alone = TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
-    assert!(close(render(&Scene { tracks: vec![alone] }).unwrap().centre(), ORANGE));
+    // Over nothing, a track shows as it is, whatever its mode. An adjustment,
+    // with a mask or not, does not make something of nothing.
+    let alone = || TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
+    assert!(close(render(&Scene { tracks: vec![alone()] }).unwrap().centre(), ORANGE));
+    for shape in [MaskShape::None, MaskShape::Ellipse] {
+        let fx = VideoFx { mask: Mask { shape, ..Default::default() }, ..Default::default() };
+        let adjustments = vec![Adjustment { fx, lut: None, amount: 1.0 }];
+        let neutral = TrackScene { level: 1.0, adjustments, ..Default::default() };
+        assert!(close(render(&Scene { tracks: vec![neutral, alone()] }).unwrap().centre(), ORANGE), "{shape:?}");
+    }
 }
 
 #[test]
