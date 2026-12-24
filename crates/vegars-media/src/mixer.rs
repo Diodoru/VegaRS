@@ -604,7 +604,18 @@ mod tests {
         // Nothing is heard before the second one: it starts without a click.
         let start = fixture.left(1.0, 96);
         assert!(start[0] < 0.01 && start[24] < 0.2 && near(start[95], 0.25), "{:?}", &start[..4]);
-        // The track it is on goes through its effects as in silence.
+        // Over another one, it neither replaces it nor fades it.
+        let music = fixture.add(constant(16_384, 16_384, 10.0), 10.0, 6.0);
+        for (at, length) in [(12.0, 1.0), (15.0, 3.0)] {
+            let jingle = fixture.add(constant(3000, 3000, 10.0), at, length);
+            assert!(!near(fixture.left(at + 0.5, 8)[0], 0.5));
+            fixture.project.event_mut(jingle).unwrap().muted = true;
+            for time in [at - 0.002, at + 0.001, at + 0.5, at + 0.9] {
+                assert!(fixture.left(time, 96).iter().all(|sample| near(*sample, 0.5)), "at {time}");
+            }
+        }
+        fixture.project.track_mut(fixture.track).unwrap().remove_event(music);
+        // Alone, there is only silence.
         fixture.project.event_mut(ids[1]).unwrap().muted = true;
         assert!(fixture.left(0.0, 2048).iter().all(|sample| *sample == 0.0));
     }

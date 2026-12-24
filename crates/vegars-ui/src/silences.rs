@@ -2,7 +2,7 @@
 //! them on the timeline and cuts them out, picture included.
 
 use egui::{ComboBox, Grid, RichText, Slider, Ui};
-use vegars_core::{ops, Event, RippleScope, Time, Track, TrackId, TrackKind};
+use vegars_core::{ops, Channels, Event, RippleScope, Time, Track, TrackId, TrackKind};
 use vegars_media::{peaks::BASE_FRAMES_PER_PEAK, PCM_RATE};
 
 use crate::editor::Editor;
@@ -184,6 +184,12 @@ impl SilencesDialog {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("L'image et les sons groupés avec cette piste sont coupés avec elle.").small());
+        let one_sided = |event: &Event| !event.muted && event.channels != Channels::Both;
+        if self.track.and_then(|id| editor.project.track(id)).is_some_and(|track| track.events.iter().any(one_sided)) {
+            let note =
+                "Des clips ne jouent qu'un canal : les deux sont analysés, un bruit sur l'autre cache des silences.";
+            ui.label(RichText::new(note).color(theme::METER_MID).small());
+        }
         ui.separator();
 
         let none = Vec::new();
