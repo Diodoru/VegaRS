@@ -188,6 +188,36 @@ impl Envelope {
         }
     }
 
+    /// Add time to the envelope from `at` on, for `length`. What is on either
+    /// side keeps its values.
+    pub fn insert_range(&mut self, at: Time, length: Time) {
+        let Some(value) = self.value_at(at).filter(|_| self.points.last().is_some_and(|last| last.time > at)) else {
+            return;
+        };
+        let stop = EnvelopePoint { time: at, value, curve: FadeCurve::Linear };
+        let next = self.points.partition_point(|point| point.time < at);
+        // A value on its way to another one stops at `at`, and goes on once the
+        // time that is added is over.
+        let changes = next > 0 && {
+            let (before, after) = (self.points[next - 1], self.points[next]);
+            before.value != after.value && before.curve != FadeCurve::Hold
+        };
+        if changes && self.points[next].time > at {
+            if let Some(first) = curved_around(&self.points, at) {
+                // A curved segment that is cut becomes straight pieces.
+                let (from, to) = (self.points[first].time, self.points[first + 1].time);
+                let pieces = [straightened(&self.points, from, at), straightened(&self.points, at, to)].concat();
+                self.points[first].curve = FadeCurve::Linear;
+                pieces.into_iter().for_each(|piece| self.set_point(piece));
+            }
+            self.set_point(stop);
+        }
+        self.shift_after(at, length);
+        if changes {
+            self.set_point(stop);
+        }
+    }
+
     /// Shift every point at or after `from` by `delta` (used by ripple edits).
     pub fn shift_after(&mut self, from: Time, delta: Time) {
         for point in self.points.iter_mut().filter(|p| p.time >= from) {
@@ -228,6 +258,34 @@ mod tests {
                 let origin = if tenth < 40 { time } else { time + Time::from_secs(4) };
                 let (before, after) = (value_at(&points, origin).unwrap(), envelope.value_at(time).unwrap());
                 assert!((before - after).abs() < 0.01, "{curve:?} at {time:?}: {before} became {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn time_that_is_added_leaves_both_sides_as_they_were() {
+        let tenths = |tenths: i64| Time::from_millis(tenths * 100);
+        for curve in FadeCurve::BETWEEN_POINTS {
+            let points =
+                [EnvelopePoint { curve, ..point(2, 0.0) }, EnvelopePoint { curve, ..point(6, 1.0) }, point(9, 0.2)];
+            // Before the first point, in a segment, on a point, and after the last one.
+            for at in [10, 35, 60, 72, 90, 120] {
+                let mut envelope = Envelope { kind: EnvelopeKind::Volume, points: points.to_vec() };
+                envelope.insert_range(tenths(at), tenths(50));
+                let longer = envelope.clone();
+                envelope.remove_range(tenths(at), tenths(at + 50));
+                for tenth in 0..130 {
+                    let time = tenths(tenth) + Time::from_millis(50);
+                    let moved = if tenth < at { time } else { time + tenths(50) };
+                    let before = value_at(&points, time).unwrap();
+                    for (after, name) in [(longer.value_at(moved), "added"), (envelope.value_at(time), "and removed")] {
+                        let after = after.unwrap();
+                        assert!((before - after).abs() < 0.013, "{curve:?}, {name} at {at}: {before} became {after}");
+                    }
+                }
+                if at >= 90 {
+                    assert_eq!(longer.points(), points, "nothing changes from there on");
+                }
             }
         }
     }
