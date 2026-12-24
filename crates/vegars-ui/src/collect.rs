@@ -135,6 +135,13 @@ pub struct Collector {
 }
 
 impl Collector {
+    /// Whether a copy is not done yet.
+    pub fn is_busy(&self) -> bool {
+        // Its end is only told, and the job dropped, once the window is drawn again.
+        let is_running = |job: &Job| job.outcome.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).is_none();
+        self.job.as_ref().is_some_and(is_running)
+    }
+
     /// Ask where to, then start copying in the background.
     pub fn ask(&mut self, ctx: &egui::Context, editor: &mut Editor) {
         if self.job.is_some() {
@@ -190,6 +197,18 @@ impl Collector {
             job.progress.cancelled.store(true, Ordering::Relaxed);
         }
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+}
+
+#[cfg(test)]
+impl Collector {
+    /// One whose copy goes on until [`Collector::end`].
+    pub fn copying() -> Self {
+        Self { job: Some(Job { progress: Arc::default(), outcome: Arc::default(), thread: None }) }
+    }
+
+    pub fn end(&self) {
+        self.job.iter().for_each(|job| *job.outcome.lock().unwrap() = Some(Outcome::Cancelled));
     }
 }
 
