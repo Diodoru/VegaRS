@@ -118,6 +118,7 @@ impl VegarsApp {
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
         }
+        render.encoding = config.export_encoding.clone();
         if let Some(proxies) = &editor.proxies {
             let ctx = creation.egui_ctx.clone();
             proxies.set_waker(move || ctx.request_repaint());
@@ -171,6 +172,7 @@ impl VegarsApp {
         self.config.media_view = self.panels.media.view;
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
+        self.config.export_encoding = self.render.encoding.clone();
         if let Some(proxies) = &self.editor.proxies {
             (self.config.use_proxies, self.config.proxy_size) = (self.editor.use_proxies, proxies.size());
         }
@@ -914,4 +916,53 @@ pub fn show_failure(error: Option<&str>) {
     }
     tracing::error!("{text}");
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VegaRS").set_description(text).show();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use super::*;
+    use crate::render_dialog::{EncodingChoice, RateChoice};
+
+    /// The application without its window, with preferences of its own.
+    struct Bench {
+        dir: PathBuf,
+        /// The folder of the preferences is that of the process: one test at a time.
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            static TURN: Mutex<()> = Mutex::new(());
+            let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+            let dir = std::env::temp_dir().join(format!("vegars-app-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var(config::CONFIG_DIR_VARIABLE, dir.join("config"));
+            Self { dir, _turn: turn }
+        }
+
+        fn start(&self) -> VegarsApp {
+            VegarsApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), Vec::new())
+        }
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn the_choices_of_the_last_export_come_back() {
+        let bench = Bench::new("export");
+        let chosen = EncodingChoice { encoder: Some("hevc_nvenc".to_owned()), rate: RateChoice::Quality(18) };
+        let mut app = bench.start();
+        app.render.select_preset("720p");
+        app.render.encoding = chosen.clone();
+        app.save_on_exit();
+        drop(app);
+        let app = bench.start();
+        assert_eq!((app.render.preset_name(), &app.render.encoding), ("720p", &chosen));
+    }
 }
