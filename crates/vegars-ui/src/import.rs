@@ -68,13 +68,14 @@ pub fn register_media(project: &mut Project, path: &Path, info: &MediaInfo) -> M
 
 /// Bring what is listed for a file already in the pool in line with what the
 /// file holds: projects saved by earlier versions only list one of its audio
-/// streams, and no duration for a recording that does not tell it.
+/// streams, and too short a duration, if any, for a file that does not tell it.
+/// One that was still being recorded gets longer too.
 pub fn refresh_media(project: &mut Project, path: &Path, info: &MediaInfo) {
     for media in project.media.iter_mut().filter(|media| media.path == path) {
         if media.audio != info.audio {
             Arc::make_mut(media).audio = info.audio.clone();
         }
-        if media.duration == Time::ZERO && info.duration > Time::ZERO {
+        if media.duration < info.duration {
             Arc::make_mut(media).duration = info.duration;
         }
     }
@@ -364,12 +365,15 @@ mod tests {
     }
 
     #[test]
-    fn a_recording_once_taken_for_a_still_gets_its_duration() {
-        let mut project = Project::new("test");
-        let path = Path::new("crashed.mkv");
-        project.add_media(path, Time::ZERO, None, None);
-        refresh_media(&mut project, path, &info(true, true));
-        assert_eq!(project.media[0].duration, Time::from_secs(12));
+    fn a_recording_longer_than_was_known_gets_its_duration() {
+        // Once taken for a still, wrongly guessed, or not over when it was imported.
+        for known in [0, 8] {
+            let mut project = Project::new("test");
+            let path = Path::new("crashed.mkv");
+            project.add_media(path, Time::from_secs(known), None, None);
+            refresh_media(&mut project, path, &info(true, true));
+            assert_eq!(project.media[0].duration, Time::from_secs(12));
+        }
     }
 
     #[test]
