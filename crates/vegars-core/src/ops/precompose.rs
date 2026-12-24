@@ -112,8 +112,10 @@ pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precompositi
                 Destination::On(only.id)
             }
             several => {
-                // What stays on the track would hide the file, or fade it.
-                let is_free = |track: &Track| left_on(track.id, taken).next().is_none();
+                // What stays on the track would hide the file, or fade it. What
+                // touched its events is over it by less than a frame.
+                let frame = rate.frame_duration();
+                let is_free = |track: &Track| left_on(track.id, (taken.0 + frame, taken.1 - frame)).next().is_none();
                 let neutral = several.iter().find(|track| is_neutral(track) && is_free(track));
                 neutral.map_or(Destination::Above(several[0].id), |track| Destination::On(track.id))
             }
@@ -268,23 +270,24 @@ mod tests {
         // The sound starts a second before its picture and ends one after it.
         let clip = [add(&mut project, video, 10.0, 10.0), add(&mut project, audio, 9.0, 12.0)];
         group_events(&mut project, &clip).unwrap();
-        let next = [add(&mut project, video, 20.0, 10.0), add(&mut project, audio, 21.0, 9.0)];
+        add(&mut project, video, 20.0, 10.0);
+        add(&mut project, audio, 21.0, 9.0);
         let plan = precompose(&project, &clip[..1]).unwrap();
         let media = project.add_media("precomp.mp4", secs(12.0), None, []);
         let created = plan.replace(&mut project, "Intro", media, None).unwrap();
         assert_eq!([0, 1].map(|index| span(&project, created[index])), [(10.0, 20.0), (9.0, 21.0)]);
         let shown = [0, 1].map(|index| project.event(created[index]).unwrap().source_time_at(secs(15.0)));
         assert_eq!(shown, [secs(6.0); 2]);
-        assert!(project.tracks.iter().all(|track| track.overlaps().is_empty()), "{next:?}");
+        assert!(project.tracks.iter().all(|track| track.overlaps().is_empty()));
     }
 
     #[test]
     fn a_file_never_goes_where_something_else_is_shown() {
         let (project, [titles, clips, _], [title, clip, ..]) = fixture();
-        for (start, on) in [(7.0, None), (9.0, Some(titles))] {
+        for (start, on) in [(7.0, None), (8.01, Some(titles)), (9.0, Some(titles))] {
             let mut project = project.clone();
             project.track_mut(clips).unwrap().level = 0.5;
-            // Another title, over the end of the file or after it.
+            // Another title, over the end of the file, right after it, or later.
             add(&mut project, titles, start, 3.0);
             let plan = precompose(&project, &[title, clip]).unwrap();
             assert_eq!(plan.picture.unwrap().0, on.map_or(Destination::Above(titles), Destination::On));
