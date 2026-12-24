@@ -205,8 +205,6 @@ struct Shared {
 
 struct Worker {
     lane: Lane,
-    /// The frame at the target of its lane was there once.
-    was_there: bool,
     /// Picture for which it was last put back.
     put_back: Option<u64>,
     /// Last picture this media was asked for.
@@ -327,7 +325,7 @@ impl FrameCache {
         workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
         let target = index_at(source, info.frame_rate, info.still);
-        let index = {
+        {
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
                 workers.push(self.spawn(path));
@@ -336,11 +334,13 @@ impl FrameCache {
             let worker = &mut workers[index];
             let is_there = lock(&self.shared.store).peek(path, target).is_some();
             // Other videos can push it out of the store while nothing moves, or
-            // for a photo, whose target never changes: it is to be put back.
-            // One that was never there may be unreadable, and is not insisted on.
-            // Nor are photos that do not all fit, which would push each other out.
+            // for a photo, whose target never changes, before one comes back to it:
+            // it is to be put back. It is not insisted on: it may be unreadable, or
+            // one of several photos that do not all fit, which would push each other
+            // out.
+            let comes_back = worker.lane.picture.saturating_add(1) < picture;
             let rested = worker.put_back.is_none_or(|last| picture > last + PUT_BACK_EVERY);
-            let lost = worker.lane.target == target && worker.was_there && !is_there && rested;
+            let lost = worker.lane.target == target && !is_there && (comes_back || rested);
             if lost {
                 worker.put_back = Some(picture);
             }
@@ -354,13 +354,9 @@ impl FrameCache {
                 request.generation += 1;
                 wake.notify_one();
             }
-            index
-        };
+        }
 
-        let path: Arc<Path> = Arc::from(path);
-        let found = lock(&self.shared.store).nearest(&path, target, NEAREST * info.step);
-        workers[index].was_there = found.as_ref().is_some_and(|frame| frame.covers(target));
-        found
+        lock(&self.shared.store).nearest(&Arc::from(path), target, NEAREST * info.step)
     }
 
     fn spawn(&self, path: &Path) -> Worker {
@@ -374,15 +370,7 @@ impl FrameCache {
             .ok();
         // Not used for any picture yet.
         let used = self.picture.load(Ordering::Relaxed);
-        Worker {
-            lane: Lane { target: 0, picture: u64::MAX },
-            was_there: false,
-            put_back: None,
-            used,
-            request,
-            info,
-            thread,
-        }
+        Worker { lane: Lane { target: 0, picture: u64::MAX }, put_back: None, used, request, info, thread }
     }
 }
 
@@ -947,6 +935,37 @@ mod tests {
         }
         drop(cache);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_photo_gone_past_before_it_was_decoded_is_shown_when_one_comes_back() {
+        let make = |name, color| testutil::make_test_image(name, color);
+        let (Some(first), Some(second)) = (make("past-1.png", "red"), make("past-2.png", "blue")) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // Room for one of them.
+        let cache = FrameCache::with_budget(64 * 48 * 4);
+        let (wake, woken) = crossbeam_channel::unbounded();
+        cache.set_waker(move || wake.send(()).unwrap_or_default());
+        let see = |path: &Path| {
+            cache.next_picture();
+            cache.frame(path, Time::ZERO, false).is_some()
+        };
+        // Asked for once it is open, then decoded while it is not looked at.
+        see(&first);
+        wait_until(|| cache.info(&first).is_some());
+        see(&first);
+        wait_until(|| cache.bytes() > 0);
+        wait_until(|| see(&second));
+
+        // Nothing moves any more: it is only drawn again when something is ready.
+        woken.try_iter().for_each(drop);
+        while !see(&first) {
+            woken.recv_timeout(Duration::from_secs(20)).expect("it never comes");
+        }
+        drop(cache);
+        [first, second].iter().for_each(|path| std::fs::remove_file(path).unwrap());
     }
 
     #[test]
