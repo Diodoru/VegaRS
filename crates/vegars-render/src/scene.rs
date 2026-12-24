@@ -185,7 +185,7 @@ fn layer_content(project: &Project, event: &Event, time: Time) -> Option<LayerCo
             Some(media) => {
                 // A media without picture (an audio file on a video track) shows nothing.
                 let VideoStreamInfo { turns, pixel_shape: [wide, high], .. } = project.media(media)?.video?;
-                let (source, reversed) = (event.source_time_at(time), event.is_backwards_at(time));
+                let (source, reversed) = (event.picture_time_at(time), event.is_backwards_at(time));
                 LayerContent::Media {
                     media,
                     source,
@@ -347,6 +347,8 @@ mod tests {
             let LayerContent::Media { source, reversed, .. } = scene.tracks[0].layers[0].content else { panic!() };
             assert!((source.as_secs_f64() - expected).abs() < 1e-6, "at {time}: {source:?}");
             assert_eq!(reversed, backwards, "at {time}");
+            // Backwards, the frame that ends there.
+            assert_eq!(source < secs(expected), backwards, "at {time}");
         }
     }
 
