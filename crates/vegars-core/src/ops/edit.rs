@@ -44,7 +44,7 @@ pub fn move_events(project: &mut Project, ids: &[EventId], delta: Time, track_de
     }
 
     let affected: Vec<TrackId> = moves.iter().map(|m| project.tracks[m.1].id).collect();
-    if let Some(targets) = ripple::targets(project, &affected) {
+    if let Some(targets) = ripple::targets(project, &affected).filter(|_| ripple::holds_footage(project, &ids)) {
         let moved: HashSet<EventId> = ids.iter().copied().collect();
         ripple::shift_after(project, &targets, pivot, delta, &moved);
     }
@@ -115,9 +115,7 @@ fn resize_end_with_ripple(project: &mut Project, id: EventId, new_end: Time, str
     let (track, old_end) =
         project.find_event(id).map(|(track, event)| (track.id, event.end())).ok_or(EditError::EventNotFound(id))?;
     resize_end(project, id, new_end, stretch)?;
-    if let Some(targets) = ripple::targets(project, &[track]) {
-        ripple::shift_after(project, &targets, old_end, new_end - old_end, &HashSet::from([id]));
-    }
+    ripple::follow_edge(project, &[(track, old_end)], new_end - old_end, &[id]);
     Ok(())
 }
 
@@ -210,10 +208,10 @@ pub fn trim_start_to(project: &mut Project, ids: &[EventId], at: Time) -> EditRe
     let mut gaps = Vec::new();
     for id in events_around(project, ids, at)? {
         let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
-        gaps.push(Gap { track: track.id, group: event.group, start: event.start, end: at });
+        gaps.push(Gap::left_by(track.id, event, event.start, at));
         trim_event_start(project, id, at)?;
     }
-    ripple::close_gaps(project, &gaps);
+    ripple::close_gaps(project, &ripple::of_footage(gaps));
     Ok(())
 }
 
@@ -223,10 +221,10 @@ pub fn trim_end_to(project: &mut Project, ids: &[EventId], at: Time) -> EditResu
     let mut gaps = Vec::new();
     for id in events_around(project, ids, at)? {
         let (track, event) = project.find_event(id).ok_or(EditError::EventNotFound(id))?;
-        gaps.push(Gap { track: track.id, group: event.group, start: at, end: event.end() });
+        gaps.push(Gap::left_by(track.id, event, at, event.end()));
         resize_end(project, id, at, false)?;
     }
-    ripple::close_gaps(project, &gaps);
+    ripple::close_gaps(project, &ripple::of_footage(gaps));
     Ok(())
 }
 

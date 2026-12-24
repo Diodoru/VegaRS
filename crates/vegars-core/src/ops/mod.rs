@@ -40,7 +40,7 @@ pub use group::{group_events, ungroup_events};
 pub use group_edges::{set_group_fade, stretch_group, trim_group_end, trim_group_start, Edge};
 pub use marker::{add_marker, add_region, remove_marker, remove_region};
 pub use media::{relink_media, remove_media, turn_media, unused_media};
-pub use ripple::{delete_events, insert_event, insert_events, merge_spans};
+pub use ripple::{delete_events, delete_events_and_close, insert_event, insert_events, merge_spans};
 pub use settings::set_project_settings;
 pub use split::{split_at, split_event};
 pub use subtitles::{insert_subtitles, set_title_look, subtitles_of};
