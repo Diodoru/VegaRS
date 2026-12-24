@@ -49,7 +49,8 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, track: &Track) {
         if track.pan != 0.0 {
             editor.apply(Edit::SetTrackPan { track: track.id, pan: 0.0 });
         }
-    } else if response.dragged() {
+    } else if response.dragged() || response.drag_stopped() {
+        // The mouse can still move in the frame of the release.
         if let Some(pointer) = response.interact_pointer_pos() {
             let pan = pan_at(pointer.x, rail.left(), rail.right());
             if pan != track.pan {
@@ -149,11 +150,13 @@ mod tests {
 
         bench.frame(vec![Event::PointerMoved(centre)]);
         bench.button(centre, true);
-        for step in 1..=6 {
+        for step in 1..=3 {
             bench.frame(vec![Event::PointerMoved(centre - vec2(step as f32 * 5.0, 0.0))]);
         }
-        assert_eq!(bench.pan(), -1.0);
+        // The last movement comes in the frame of the release.
+        assert!(bench.pan() < 0.0 && bench.pan() > -1.0);
         bench.button(centre - vec2(30.0, 0.0), false);
+        assert_eq!(bench.pan(), -1.0);
         bench.editor.undo();
         assert_eq!(bench.pan(), 0.0);
         assert!(bench.editor.undo_label().is_none());
