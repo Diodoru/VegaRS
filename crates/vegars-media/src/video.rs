@@ -220,6 +220,8 @@ pub struct VideoReader {
     next: Option<VideoFrame>,
     /// Where the last seek went.
     sought: i64,
+    /// The decoder was changed, and what it was reading is read again.
+    reopened: bool,
     /// To open a decoder again, in software, if the hardware one fails.
     parameters: codec::Parameters,
     /// Threads of the decoder, when it is in software.
@@ -364,6 +366,7 @@ impl VideoReader {
             last: None,
             next: None,
             sought: 0,
+            reopened: false,
             parameters,
             threads,
             hardware,
@@ -385,6 +388,7 @@ impl VideoReader {
         self.seek(self.resume_at());
         self.decoder = decoder;
         self.hardware = None;
+        self.reopened = true;
         true
     }
 
@@ -448,17 +452,20 @@ impl VideoReader {
         if self.last.as_ref().is_some_and(|last| last.covers(target)) {
             return Ok(self.last.clone());
         }
-        let (position, reach) = (self.last.as_ref().map_or(0, |last| last.end), SEEK_AHEAD * self.step);
         // Where the last seek went, if there was one, and how much earlier the
         // next one goes.
-        let (mut sought, mut earlier) = (None, reach);
+        let (mut sought, mut earlier) = (None, SEEK_AHEAD * self.step);
         let lost = self.last.is_none() && self.draining;
-        if !self.still && (lost || target < position || target - position > reach) {
+        if !self.still && (lost || !self.goes_on_to(target)) {
             sought = Some(target);
             self.seek(target);
         }
         loop {
             let frame = self.advance()?;
+            if std::mem::take(&mut self.reopened) {
+                // That was a seek too.
+                sought = sought.or(Some(self.sought));
+            }
             let too_late = self.last.is_none() && frame.as_ref().is_none_or(|frame| frame.index > target);
             if let Some(place) = sought.filter(|_| too_late) {
                 // Files are searched by the time of decoding: after a hole, the
@@ -489,6 +496,13 @@ impl VideoReader {
             }
         }
         Ok(self.last.clone())
+    }
+
+    /// Whether the frame at `target` is close enough after the last one to be
+    /// reached by decoding those between them, rather than by a seek.
+    pub(crate) fn goes_on_to(&self, target: i64) -> bool {
+        let position = self.last.as_ref().map_or(0, |last| last.end);
+        (0..=SEEK_AHEAD * self.step).contains(&(target - position))
     }
 
     /// The next frame, with its end: when the one after it starts.
@@ -981,5 +995,25 @@ mod tests {
         assert_eq!(reader.frame_at(41).unwrap().unwrap().index, 41);
         drop(reader);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn nothing_is_lost_of_a_stream_the_gpu_refuses() {
+        // Transport streams have no index: a seek can lead past the key frame.
+        for name in ["refused.ts", "refused.mp4"] {
+            let Some(path) = testutil::make_long_full_chroma_video(name) else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            for first in [0, 1, 30, 60] {
+                let (mut software, mut fast) =
+                    (VideoReader::open(&path).unwrap(), VideoReader::open_fast(&path).unwrap());
+                for target in first..first + 35 {
+                    let [expected, frame] = [&mut software, &mut fast].map(|reader| reader.frame_at(target).unwrap());
+                    assert!(frame == expected, "{name}: frame {target} from {first}");
+                }
+            }
+            std::fs::remove_file(&path).unwrap();
+        }
     }
 }

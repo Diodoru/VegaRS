@@ -187,6 +187,19 @@ pub fn make_keyed_video(name: &str) -> Option<PathBuf> {
     run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
 }
 
+/// Four seconds of noise, whose frames are too heavy for many of them to be
+/// read at once.
+pub fn make_heavy_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc=size=640x360:rate=25:duration=4,noise=alls=80:allf=t";
+    run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "10"])
+}
+
+/// Four seconds of H.264 video in 4:4:4 with a key frame every second.
+pub fn make_long_full_chroma_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc=size=320x180:rate=25:duration=4";
+    run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-pix_fmt", "yuv444p", "-c:v", "libx264", "-g", "25"])
+}
+
 /// One second of H.264 video in 4:4:4, which GPUs do not decode.
 pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=1";
