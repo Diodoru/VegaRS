@@ -154,6 +154,12 @@ impl ConfigStore {
         now.saturating_duration_since(self.last_check) >= CHECK_INTERVAL
     }
 
+    /// Have the project written at the next save, even if it did not change.
+    pub fn forget_project(&mut self) {
+        let written = serde_json::from_str::<UserConfig>(&self.written).unwrap_or_default();
+        self.written = UserConfig { last_project: None, ..written }.to_json();
+    }
+
     /// Write `config` if it differs from the file. Returns whether it was written.
     pub fn save_if_changed(&mut self, config: &UserConfig, now: Instant) -> bool {
         self.last_check = now;

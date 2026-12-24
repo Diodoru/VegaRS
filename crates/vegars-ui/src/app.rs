@@ -195,6 +195,20 @@ impl VegarsApp {
         }
     }
 
+    /// Back the project up when it is time.
+    fn protect(&mut self, now: Instant) {
+        if self.autosave.tick(&self.editor, config::config_dir().as_deref(), now).is_some() {
+            self.lead_to_backup(now);
+        }
+    }
+
+    /// Have the preferences name the project just backed up, for the next start to
+    /// find it: another window may have put its own there.
+    fn lead_to_backup(&mut self, now: Instant) {
+        self.config_store.forget_project();
+        self.sync_config(now, true);
+    }
+
     /// Whether a render or a copy of the project is running, or about to.
     fn is_working(&self) -> bool {
         self.render.queue.is_busy() || self.editor.precompositions.are_waiting() || self.collector.is_busy()
@@ -801,7 +815,7 @@ impl eframe::App for VegarsApp {
             self.leaving = None;
             self.leave(Leave::Quit, ctx, now);
         }
-        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
+        self.protect(now);
         ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
     }
 
@@ -880,7 +894,7 @@ impl eframe::App for VegarsApp {
             ctx.copy_text(text);
         }
         self.sync_config(now, false);
-        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
+        self.protect(now);
         let playing = self.editor.is_playing() || self.panels.trimmer.editor.is_playing();
         // The playhead and timecode are derived from the clock every frame. And
         // what was said or shown once this frame was drawn takes another one.
@@ -906,6 +920,7 @@ impl VegarsApp {
         } else {
             self.autosave.wait();
             self.autosave.back_up(&self.editor, config::config_dir().as_deref());
+            self.lead_to_backup(Instant::now());
         }
         self.autosave.wait();
     }
@@ -1039,6 +1054,42 @@ mod tests {
             drop(crashed);
             open.sync_config(Instant::now(), true);
             assert!(bench.start().recovery.is_open(), "came after: {came_after}");
+        }
+    }
+
+    /// The preferences name a single project, whatever the number of windows.
+    #[test]
+    fn the_project_of_a_window_that_crashed_is_offered_whichever_was_opened_last() {
+        for state in ["drawn", "minimised", "closed without asking"] {
+            for names in [["film", "autre"], ["autre", "film"]] {
+                let bench = Bench::new("projects");
+                let [first, last] = names.map(|name| {
+                    let path = bench.dir.join(name).with_extension("vrs");
+                    persist::save(&vegars_core::Project::new(name), &path).unwrap();
+                    let mut app = bench.start();
+                    app.leave(Leave::Open(path), &egui::Context::default(), Instant::now());
+                    app.sync_config(Instant::now(), true);
+                    app
+                });
+                let (mut crashed, mut other) = if names[0] == "film" { (first, last) } else { (last, first) };
+                crashed.editor.add_marker(Instant::now());
+                crashed.autosave = Autosave::new(Duration::ZERO, Instant::now());
+                match state {
+                    "drawn" => _ = frame(&mut crashed, &egui::Context::default(), vec![], ""),
+                    "minimised" => _ = run_minimised(&mut crashed),
+                    _ => crashed.save_on_exit(),
+                }
+                crashed.autosave.wait();
+                drop(crashed);
+                // The other one goes on, and is closed as usual.
+                other.editor.adapt_to_first_video ^= true;
+                other.save_on_exit();
+                drop(other);
+                let film = bench.dir.join("film.vrs");
+                let next = bench.start();
+                assert_eq!(next.config.last_project, Some(film), "{state}, opened in this order: {names:?}");
+                assert!(next.recovery.is_open());
+            }
         }
     }
 
