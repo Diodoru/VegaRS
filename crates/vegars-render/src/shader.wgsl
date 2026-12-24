@@ -163,6 +163,24 @@ fn turned(uv: vec2<f32>) -> vec2<f32> {
     return vec2<f32>(1.0 - uv.y, uv.x);
 }
 
+// The RGBA picture at a point, between its four closest texels. Each counts as
+// much as it is opaque: the colour of what is transparent, black most of the
+// time, would show as a line around the shapes. The alpha is not multiplied.
+fn picture_at(at: vec2<f32>) -> vec4<f32> {
+    let last = vec2<i32>(textureDimensions(tex0)) - 1;
+    let position = at * vec2<f32>(last + 1) - 0.5;
+    let first = floor(position);
+    let part = position - first;
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i = i + 1) {
+        let next = vec2<i32>(i % 2, i / 2);
+        let texel = textureLoad(tex0, clamp(vec2<i32>(first) + next, vec2<i32>(0), last), 0);
+        let weights = mix(vec2<f32>(1.0) - part, part, vec2<f32>(next));
+        sum = sum + vec4<f32>(texel.rgb * texel.a, texel.a) * weights.x * weights.y;
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 0.0001), sum.a);
+}
+
 // Content of a layer: solid colour, RGBA picture or YUV frame, keyed, masked
 // and graded.
 @fragment
@@ -174,7 +192,7 @@ fn fs_content(in: VertexOutput) -> @location(0) vec4<f32> {
     let mode = params.row0.w;
     var rgba = params.color;
     if (mode > 0.5 && mode < 1.5) {
-        rgba = s0;
+        rgba = picture_at(at);
     } else if (mode > 1.5) {
         var cb = s1.r;
         var cr = s2.r;
