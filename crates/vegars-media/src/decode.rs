@@ -85,7 +85,7 @@ struct StreamDecoder {
     /// Samples to drop from the start of the sound.
     to_skip: usize,
     time_base: f64,
-    /// Timestamp of the first sound, in seconds.
+    /// Timestamp the sound should start at, in seconds.
     origin: Option<f64>,
     /// Seconds of sound decoded since, with the silences that fill the gaps.
     decoded: f64,
@@ -106,12 +106,15 @@ impl StreamDecoder {
         let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
         // Some codecs drop their first samples: their timestamps follow.
         decoder.set_packet_time_base(stream.time_base());
-        let lead = audio_lead(stream_start(stream), video_start);
+        let start = stream_start(stream);
+        let lead = audio_lead(start, video_start);
         Ok(Self {
             index: stream.index(),
             decoder: decoder.audio()?,
             time_base: f64::from(stream.time_base()),
-            origin: None,
+            // The first sound may come later than the container tells, and it may
+            // not tell: it looks for it in the first seconds only.
+            origin: start.or(video_start),
             decoded: 0.0,
             longest,
             held: None,
@@ -137,8 +140,13 @@ impl StreamDecoder {
         if self.decoder.send_eof().is_ok() && !self.drain(sink) || !self.release(true, sink) {
             return false;
         }
-        // A resampler holds at most a few frames: the bound only guards
-        // against a misbehaving build looping forever.
+        self.flush_resampler(sink)
+    }
+
+    /// Emit what the resampler still holds.
+    fn flush_resampler(&mut self, sink: Sink) -> bool {
+        // It is at most a few frames: the bound only guards against a
+        // misbehaving build looping forever.
         for _ in 0..64 {
             let Some(resampler) = self.resampler.as_mut() else { return true };
             let mut converted = output_frame(RESAMPLER_SLACK);
@@ -209,6 +217,22 @@ impl StreamDecoder {
             return true;
         }
         self.decoded += length_of(&decoded);
+        // Some formats (WAV among them) leave the layout unspecified.
+        if decoded.channel_layout().is_empty() {
+            decoded.set_channel_layout(ChannelLayout::default(i32::from(decoded.channels())));
+        }
+        // Television goes from a film in 5.1 to an advert in stereo.
+        let changed = self.resampler.as_ref().is_some_and(|resampler| {
+            let input = resampler.input();
+            (input.format, input.rate) != (decoded.format(), decoded.rate())
+                || input.channel_layout != decoded.channel_layout()
+        });
+        if changed {
+            if !self.flush_resampler(sink) {
+                return false;
+            }
+            self.resampler = None;
+        }
         match self.convert(&mut decoded) {
             Ok(converted) => self.emit(&converted, sink),
             Err(error) => {
@@ -219,10 +243,6 @@ impl StreamDecoder {
     }
 
     fn convert(&mut self, decoded: &mut frame::Audio) -> Result<frame::Audio, ffmpeg::Error> {
-        // Some formats (WAV among them) leave the layout unspecified.
-        if decoded.channel_layout().is_empty() {
-            decoded.set_channel_layout(ChannelLayout::default(i32::from(decoded.channels())));
-        }
         let resampler = match &mut self.resampler {
             Some(resampler) => resampler,
             none => none.insert(resampling::Context::get(
@@ -450,6 +470,30 @@ mod tests {
 
         assert!(level(&decoded, 0.0, 0.45) < 0.01, "start level {}", level(&decoded, 0.0, 0.45));
         assert!(level(&decoded, 0.6, 1.5) > 0.05, "tone level {}", level(&decoded, 0.6, 1.5));
+    }
+
+    #[test]
+    fn sound_that_starts_after_what_the_container_looks_at_is_in_its_place() {
+        let Some(path) = testutil::make_late_sound("very-late.mkv", 8.0) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(level(&decoded, 0.0, 7.9) < 0.01, "start level {}", level(&decoded, 0.0, 7.9));
+        assert!(level(&decoded, 8.1, 9.5) > 0.05, "tone level {}", level(&decoded, 8.1, 9.5));
+    }
+
+    #[test]
+    fn a_stream_that_changes_layout_goes_on() {
+        let Some(path) = testutil::make_changing_sound("changing.ts") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+        assert!(decoded.len() / 2 > PCM_RATE as usize * 38 / 10, "{} frames", decoded.len() / 2);
+        assert!(level(&decoded, 0.5, 1.5) > 0.05 && level(&decoded, 2.5, 3.5) > 0.05);
     }
 
     #[test]

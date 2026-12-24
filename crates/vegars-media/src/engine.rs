@@ -128,8 +128,9 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
     let mut sources = Sources::new();
     let mut stretched = StretchCache::default();
     let mut mixer = Mixer::new(rate);
-    // Timeline position (seconds) of the next block, and seconds per output frame.
-    let mut playing: Option<(f64, f64)> = None;
+    // Where playback started on the timeline (seconds), seconds per output frame,
+    // and frames mixed since. Adding up the seconds instead would drift.
+    let mut playing: Option<(f64, f64, u64)> = None;
     let mut block = vec![0.0_f32; BLOCK_FRAMES * 2];
 
     loop {
@@ -160,7 +161,9 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 while shared.callback_epoch.load(Ordering::Acquire) != epoch && Instant::now() < deadline {
                     thread::sleep(Duration::from_millis(1));
                 }
-                playing = Some((from, speed / f64::from(rate)));
+                // On a whole sample, for the sources to be played as they are.
+                let from = (from * f64::from(rate)).round() / f64::from(rate);
+                playing = Some((from, speed / f64::from(rate), 0));
             }
             Some(Command::Stop { epoch }) => {
                 shared.epoch.store(epoch, Ordering::Release);
@@ -170,7 +173,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             None => {}
         }
 
-        let (Some((position, step)), Some(project)) = (playing.as_mut(), project.as_deref()) else {
+        let (Some((from, step, mixed)), Some(project)) = (playing.as_mut(), project.as_deref()) else {
             if playing.is_some() {
                 thread::sleep(Duration::from_millis(2));
             }
@@ -187,7 +190,8 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             }
         }
         stretched.prepare(project, &sources, false);
-        mixer.mix(project, &sources, Some(&stretched), *position, *step, &mut block);
+        let position = *from + *step * *mixed as f64;
+        mixer.mix(project, &sources, Some(&stretched), position, *step, &mut block);
         if let Ok(mut chunk) = producer.write_chunk(block.len()) {
             let (first, second) = chunk.as_mut_slices();
             let split = first.len();
@@ -195,7 +199,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
             second.copy_from_slice(&block[split..]);
             chunk.commit_all();
         }
-        *position += *step * BLOCK_FRAMES as f64;
+        *mixed += BLOCK_FRAMES as u64;
     }
 }
 

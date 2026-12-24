@@ -264,3 +264,28 @@ pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {
         .ok()?;
     status.success().then_some(path)
 }
+
+/// Ten seconds of video whose sound, a tone, only starts after `delay`.
+pub fn make_late_sound(name: &str, delay: f64) -> Option<PathBuf> {
+    let (picture, tone) = ("testsrc=size=160x90:rate=25:duration=10", "sine=frequency=440:sample_rate=48000");
+    let (delay, length) = (format!("{delay}"), format!("{}", 10.0 - delay));
+    let sound = ["-itsoffset", &delay, "-f", "lavfi", "-t", &length, "-i", tone, "-af", "volume=4", "-ac", "2"];
+    let coding = ["-pix_fmt", "yuv420p", "-c:v", "libx264", "-c:a", "mp2"];
+    run_ffmpeg(name, &[&["-f", "lavfi", "-i", picture], sound.as_slice(), &coding].concat())
+}
+
+/// Two seconds of tone in 5.1, then two in stereo, one after the other as
+/// television sends them.
+pub fn make_changing_sound(name: &str) -> Option<PathBuf> {
+    let part = |name: String, layout: &str| {
+        let tone = "sine=frequency=440:sample_rate=48000:duration=2";
+        let mix = format!("volume=8,aformat=channel_layouts={layout}");
+        run_ffmpeg(&name, &["-f", "lavfi", "-i", tone, "-af", &mix, "-c:a", "ac3", "-f", "mpegts"])
+    };
+    let parts = [part(format!("a-{name}"), "5.1")?, part(format!("b-{name}"), "stereo")?];
+    let path = temp_path(name);
+    let bytes: Vec<u8> = parts.iter().flat_map(|part| std::fs::read(part).unwrap_or_default()).collect();
+    parts.iter().for_each(|part| drop(std::fs::remove_file(part)));
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
