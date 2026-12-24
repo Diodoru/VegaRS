@@ -44,16 +44,18 @@ fn within_limits((width, height): (u32, u32)) -> (u32, u32) {
 /// What FFmpeg makes of the colours of a video whose frames are in `format` when
 /// it converts them: `None` for no change.
 fn converted_colors(format: Pixel) -> Option<Option<ColorMatrix>> {
-    let is_rgb = format.descriptor().is_some_and(|format| {
+    let (flags, components) = format.descriptor().map_or((0, 3), |format| {
         // SAFETY: descriptors are static data of the library.
-        unsafe { (*format.as_ptr()).flags & u64::from(ffmpeg::ffi::AV_PIX_FMT_FLAG_RGB as u32) != 0 }
+        unsafe { ((*format.as_ptr()).flags, (*format.as_ptr()).nb_components) }
     });
+    let has = |flag: i32| flags & u64::from(flag as u32) != 0;
     let full =
         matches!(format, Pixel::YUVJ420P | Pixel::YUVJ422P | Pixel::YUVJ444P | Pixel::YUVJ440P | Pixel::YUVJ411P);
-    if is_rgb {
+    if has(ffmpeg::ffi::AV_PIX_FMT_FLAG_RGB) || has(ffmpeg::ffi::AV_PIX_FMT_FLAG_PAL) {
         Some(Some(ColorMatrix::Bt601))
     } else {
-        full.then_some(None)
+        // Grey, with or without alpha, is taken for full range.
+        (full || components <= 2).then_some(None)
     }
 }
 
@@ -1098,6 +1100,7 @@ mod tests {
         for (name, coding) in [
             ("range.mkv", ["-c:v", "mjpeg", "-pix_fmt", "yuvj422p"]),
             ("rgb.mkv", ["-c:v", "ffv1", "-pix_fmt", "bgr0"]),
+            ("grey.mkv", ["-c:v", "ffv1", "-pix_fmt", "gray"]),
         ] {
             for (color, expected) in
                 [("white", [1.0; 3]), ("black", [0.0; 3]), ("red", [1.0, 0.0, 0.0]), ("0x00FF00", [0.0, 1.0, 0.0])]

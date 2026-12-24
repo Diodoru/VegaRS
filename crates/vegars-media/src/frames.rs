@@ -202,6 +202,8 @@ struct Shared {
 
 struct Worker {
     lane: Lane,
+    /// The frame at the target of its lane was there once.
+    was_there: bool,
     /// Last picture this media was asked for.
     used: u64,
     request: Arc<(Mutex<Request>, Condvar)>,
@@ -320,28 +322,35 @@ impl FrameCache {
         workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
         let target = index_at(source, info.frame_rate, info.still);
-        {
+        let index = {
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
                 workers.push(self.spawn(path));
                 workers.len() - 1
             });
             let worker = &mut workers[index];
+            let is_there = lock(&self.shared.store).peek(path, target).is_some();
+            // Other videos can push it out of the store while nothing moves, or
+            // for a photo, whose target never changes: it is to be put back.
+            // One that was never there may be unreadable, and is not insisted on.
+            let lost = worker.lane.target == target && worker.was_there && !is_there;
             worker.lane = Lane { target, picture };
             worker.used = picture;
             let (request, wake) = &*worker.request;
             let mut request = lock(request);
-            if request.target != target || request.reverse != reverse || request.generation == 0 {
+            if request.target != target || request.reverse != reverse || request.generation == 0 || lost {
                 request.target = target;
                 request.reverse = reverse;
                 request.generation += 1;
                 wake.notify_one();
             }
-        }
+            index
+        };
 
         let path: Arc<Path> = Arc::from(path);
-        let mut store = lock(&self.shared.store);
-        store.nearest(&path, target, NEAREST * info.step)
+        let found = lock(&self.shared.store).nearest(&path, target, NEAREST * info.step);
+        workers[index].was_there = found.as_ref().is_some_and(|frame| frame.covers(target));
+        found
     }
 
     fn spawn(&self, path: &Path) -> Worker {
@@ -355,7 +364,7 @@ impl FrameCache {
             .ok();
         // Not used for any picture yet.
         let used = self.picture.load(Ordering::Relaxed);
-        Worker { lane: Lane { target: 0, picture: u64::MAX }, used, request, info, thread }
+        Worker { lane: Lane { target: 0, picture: u64::MAX }, was_there: false, used, request, info, thread }
     }
 }
 
@@ -864,6 +873,24 @@ mod tests {
         let frame = wait_for(&cache, &path, secs(42.0), false, 0);
         assert_eq!(frame.layout, PixelLayout::Rgba);
         assert_eq!(cache.info(&path).map(|info| info.still), Some(true));
+        drop(cache);
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_photo_that_was_evicted_comes_back() {
+        let Some(path) = testutil::make_test_image("evicted.png", "blue") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let cache = FrameCache::default();
+        wait_for(&cache, &path, secs(1.0), false, 0);
+        // Another picture takes all the room, twice.
+        for _ in 0..2 {
+            lock(&cache.shared.store).insert(&Arc::from(Path::new("other.png")), &blank(0, DEFAULT_BUDGET));
+            assert!(lock(&cache.shared.store).peek(&path, 0).is_none());
+            wait_for(&cache, &path, secs(1.0), false, 0);
+        }
         drop(cache);
         std::fs::remove_file(&path).ok();
     }
