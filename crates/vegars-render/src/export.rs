@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
 use vegars_media::mixer::{Mixer, Sources, StretchCache};
@@ -286,7 +287,17 @@ fn render_to_file(
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
     let mut stretched = StretchCache::default();
-    stretched.prepare(&request.project, &sources, true);
+    // The limiter listens a little further than the range.
+    let margin = Time::from_secs(1);
+    let heard = (request.range.0 - margin, request.range.1 + margin);
+    stretched.prepare(&request.project, &sources, heard);
+    while stretched.is_busy() {
+        if progress.is_cancelled() {
+            return Ok(false);
+        }
+        thread::sleep(Duration::from_millis(5));
+        stretched.prepare(&request.project, &sources, heard);
+    }
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
     let sound_start = loudness::whole_sample(start);
@@ -302,6 +313,10 @@ fn render_to_file(
     }
     let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
     let mut audio_written: u64 = 0;
+    // The last picture can go past the end of the range. The sound stops there,
+    // but it is not faded out for nothing: a loop has to go on from its end.
+    let sound_length = ((request.range.1 - start).as_secs_f64() * audio_rate).round() as u64;
+    let goes_past = (total as f64 / settings.frame_rate.as_f64() * audio_rate).round() as u64 > sound_length + 1;
 
     // The pictures are encoded a few frames after they are drawn, the time
     // for them to come back from the GPU. Encoding takes as long as all the
@@ -337,6 +352,13 @@ fn render_to_file(
             let block_start = sound_start + audio_written as f64 / audio_rate;
             let seconds = 1.0 / audio_rate;
             mixer.mix(&project, &sources, Some(&stretched), block_start, seconds, &mut step.sound);
+            if goes_past {
+                for (index, frame) in (audio_written..).zip(step.sound.as_chunks_mut::<2>().0) {
+                    // Over a millisecond, not to end with a click.
+                    let level = (sound_length.saturating_sub(index) as f32 / 48.0).min(1.0);
+                    *frame = frame.map(|sample| sample * level);
+                }
+            }
             audio_written = audio_due;
             if steps.send(step).is_err() {
                 // It failed: the reason is told below.
@@ -411,7 +433,7 @@ impl Drop for ExportJob {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use vegars_core::{ops, Channels, EventContent, EventSpec, TrackKind};
     use vegars_media::encoders::FALLBACK;
@@ -632,6 +654,26 @@ mod tests {
     }
 
     #[test]
+    fn a_range_that_ends_within_a_picture_has_no_sound_of_what_follows() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("tail.mp4");
+        // 11 pictures at 25 per second are 13.2 at 30: 14 are written.
+        request.settings.frame_rate = FrameRate::FPS_30;
+        request.range.1 = Time::from_frames(11, FrameRate::FPS_25);
+        let event = request.project.tracks[1].events[0].id;
+        request.project.event_mut(event).unwrap().start = request.range.1;
+        assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
+        let mut loudest = 0;
+        vegars_media::decode::decode_audio(&request.path, |block| {
+            loudest = block.iter().fold(loudest, |loudest, sample| loudest.max(sample.unsigned_abs()));
+            true
+        })
+        .unwrap();
+        std::fs::remove_file(&request.path).unwrap();
+        assert!(loudest < 100, "the next clip is heard: {loudest} of 32768");
+    }
+
+    #[test]
     fn an_export_is_brought_to_the_loudness_of_the_project() {
         let Some((device, queue)) = device() else { return };
         let mut request = request("loud.mp4");
@@ -681,6 +723,34 @@ mod tests {
         assert_eq!(export(device, queue, &request, &Progress::default()), Outcome::Finished);
         assert!(probe(&request.path).is_ok() && !unfinished_path(&request.path).exists());
         std::fs::remove_file(&request.path).unwrap();
+    }
+
+    #[test]
+    fn a_render_that_stretches_sounds_can_be_cancelled() {
+        let Some((device, queue)) = device() else { return };
+        let mut request = request("stretching.mp4");
+        let (track, media) = (request.project.tracks[1].id, request.project.tracks[1].events[0].media);
+        for store in request.audio.values_mut() {
+            *store = Arc::new(PcmStore::from_samples(&[1000; 96_000 * 25]));
+        }
+        // Many speeds of the same sound: more than ten seconds of work.
+        for step in 0..1000 {
+            let spec = EventSpec {
+                name: "tone".into(),
+                media,
+                start: Time::from_secs(i64::from(step) + 2),
+                length: secs(1.0),
+                source_offset: Time::ZERO,
+            };
+            let id = request.project.add_event(track, spec).unwrap();
+            request.project.event_mut(id).unwrap().rate = 1.1 + 0.001 * f64::from(step);
+        }
+        request.range.1 = secs(1002.0);
+        let progress = Progress::default();
+        progress.cancel();
+        let start = Instant::now();
+        assert_eq!(export(device, queue, &request, &progress), Outcome::Cancelled);
+        assert!(start.elapsed() < Duration::from_secs(5), "{:?}", start.elapsed());
     }
 
     #[test]
