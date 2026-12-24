@@ -380,6 +380,37 @@ fn what_is_transparent_does_not_darken_the_edges() {
 }
 
 #[test]
+fn thin_details_do_not_come_and_go_in_reduced_pictures() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    // Four times smaller, then fifteen times.
+    for (width, height) in [(16, 90), (4, 24)] {
+        compositor.resize(width, height);
+        for offset in 0..8 {
+            // A white line of two pixels, at places one pixel apart.
+            let texels = || (0..64 * 360).map(|n| (176 + offset..178 + offset).contains(&(n / 64)));
+            let luma = texels().map(|white| if white { 235 } else { 16 }).collect();
+            let video = frame(64, 360, PixelLayout::Yuv420p, vec![luma, vec![128; 32 * 180], vec![128; 32 * 180]]);
+            let photo = texels().flat_map(|white| if white { [255; 4] } else { [0, 0, 0, 255] }).collect();
+            let photo = frame(64, 360, PixelLayout::Rgba, vec![photo]);
+            for picture in [video, photo] {
+                let mut frames = Frames(HashMap::from([(MediaId(1), picture)]));
+                compositor.render(&Scene { tracks: vec![track(vec![media(1)])] }, &mut frames, 1.0);
+                let pixels = compositor.read_pixels();
+                // All its light is there, wherever it falls.
+                let column = pixels.iter().skip(8).step_by(width as usize * 4);
+                let light = column.map(|level| f32::from(*level)).sum::<f32>() / 255.0;
+                let expected = 2.0 * height as f32 / 360.0;
+                assert!(
+                    (0.7..1.3).contains(&(light / expected)),
+                    "{light} for {expected}, line {offset}, {height} rows"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn pan_crop_places_layers_like_the_reference_geometry() {
     let placed =
         |transform: Transform2D| Scene { tracks: vec![track(vec![Layer { transform, ..solid(ORANGE, 1.0) }])] };
