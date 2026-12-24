@@ -87,6 +87,9 @@ fn run(mut reader: VideoReader, requests: &Receiver<i64>, messages: &Sender<Mess
     let mut ready: VecDeque<Arc<VideoFrame>> = VecDeque::new();
     let mut last: Option<Arc<VideoFrame>> = None;
     let mut goes_on = false;
+    // Why the frame that follows them could not be read. What the reader would
+    // give after that could be another one.
+    let mut failure: Option<MediaError> = None;
     loop {
         let request = if goes_on && ready.len() < AHEAD {
             match requests.try_recv() {
@@ -95,8 +98,9 @@ fn run(mut reader: VideoReader, requests: &Receiver<i64>, messages: &Sender<Mess
                 Err(TryRecvError::Empty) => {
                     match reader.next_frame() {
                         Ok(Some(frame)) => ready.push_back(frame),
-                        // An error is told when that frame is asked for.
-                        Ok(None) | Err(_) => goes_on = false,
+                        Ok(None) => goes_on = false,
+                        // Told when that frame is asked for.
+                        Err(error) => (goes_on, failure) = (false, Some(error)),
                     }
                     continue;
                 }
@@ -121,12 +125,16 @@ fn run(mut reader: VideoReader, requests: &Receiver<i64>, messages: &Sender<Mess
             Some(last) if last.covers(request) => Ok(Some(Arc::clone(last))),
             _ => {
                 ready.clear();
-                reader.read_to(request, &mut |frame| {
-                    let _ = messages.send(Message::Decoded(Arc::clone(frame)));
+                // Somewhere else in the file, it does not matter.
+                let failure = failure.take().filter(|_| reader.goes_on_to(request));
+                failure.map_or(Ok(()), Err).and_then(|()| {
+                    reader.read_to(request, &mut |frame| {
+                        let _ = messages.send(Message::Decoded(Arc::clone(frame)));
+                    })
                 })
             }
         };
-        goes_on = !backwards && matches!(shown, Ok(Some(_)));
+        goes_on = !backwards && failure.is_none() && matches!(shown, Ok(Some(_)));
         last = shown.as_ref().ok().cloned().flatten();
         if messages.send(Message::Shown(shown)).is_err() {
             return;
@@ -192,5 +200,46 @@ mod tests {
         drop(reader);
         std::fs::remove_file(&path).unwrap();
         assert!(AheadReader::open(&path).is_err());
+    }
+
+    /// Windows refuses to read a locked file, as it does one on a lost drive.
+    #[cfg(windows)]
+    #[test]
+    fn a_failure_while_reading_ahead_is_told_even_if_the_drive_is_back() {
+        let Some(path) = testutil::make_heavy_video("ahead-cut.mp4") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut reader = AheadReader::open(&path).unwrap();
+        let wait = || thread::sleep(std::time::Duration::from_millis(100));
+        for target in 0..5 {
+            assert_eq!(reader.read_to(target, &mut |_| {}).unwrap().unwrap().index, target);
+        }
+        wait();
+        let mut told = false;
+        for target in 5..95 {
+            // The drive goes for a moment, while the next ones are read ahead.
+            let lock = (target % 6 == 0).then(|| {
+                let lock = std::fs::File::open(&path).unwrap();
+                lock.lock().unwrap();
+                lock
+            });
+            let read = reader.read_to(target, &mut |_| {});
+            if lock.is_some() {
+                wait();
+            }
+            drop(lock);
+            match read {
+                Ok(frame) => assert_eq!(frame.unwrap().index, target),
+                Err(error) => {
+                    assert!(matches!(error, MediaError::Cut { .. }), "{error}");
+                    told = true;
+                    break;
+                }
+            }
+        }
+        assert!(told, "the failure was never told");
+        drop(reader);
+        std::fs::remove_file(&path).unwrap();
     }
 }
