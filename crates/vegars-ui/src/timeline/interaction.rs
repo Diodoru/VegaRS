@@ -17,7 +17,7 @@ use super::layout::Layout;
 use super::markers::{self, MarkHit, Part};
 use super::track_envelope;
 use super::velocity;
-use crate::editor::{Editor, Peek};
+use crate::editor::{same_content, Editor, Peek};
 use crate::snap;
 
 #[derive(Clone, Debug)]
@@ -97,9 +97,45 @@ enum Drag {
     },
 }
 
+impl Drag {
+    /// Whether it only selects events or a time: it edits nothing.
+    fn only_selects(&self) -> bool {
+        matches!(self, Drag::Marquee { .. } | Drag::TimeSelect { .. })
+    }
+
+    /// Whether what is held is the same, at the same place, in both projects.
+    fn holds_the_same(&self, before: &Project, now: &Project) -> bool {
+        let ids = match self {
+            Drag::Move { moving, .. } => moving.clone(),
+            Drag::Slip { ids, .. } => ids.iter().copied().collect(),
+            Drag::Edge { id, .. }
+            | Drag::Fade { id, .. }
+            | Drag::Level { id, .. }
+            | Drag::EnvelopePoint { id, .. }
+            | Drag::Velocity { id, .. } => HashSet::from([*id]),
+            Drag::TrackEnvelope { hit, .. } => {
+                let [before, now] = [before, now].map(|project| project.track(hit.track)?.envelope(hit.kind));
+                return before == now;
+            }
+            Drag::Mark { hit, .. } => return hit.mark.span(before) == hit.mark.span(now),
+            Drag::Marquee { .. } | Drag::TimeSelect { .. } => return true,
+        };
+        placed_events(before, &ids).eq(placed_events(now, &ids))
+    }
+}
+
+/// The events of `ids`, each with the position of its track.
+fn placed_events<'a>(project: &'a Project, ids: &'a HashSet<EventId>) -> impl Iterator<Item = (usize, &'a Event)> + 'a {
+    let events =
+        project.tracks.iter().enumerate().flat_map(|(index, track)| track.events.iter().map(move |e| (index, e)));
+    events.filter(|(_, event)| ids.contains(&event.id))
+}
+
 #[derive(Default)]
 pub struct Interaction {
     drag: Option<Drag>,
+    /// The project as it was when the drag began.
+    began_on: Option<Project>,
     /// Where the button was pressed, until the pointer moves.
     pressed_at: Option<Pos2>,
     /// Edit that will be committed if the drag ends now.
@@ -184,6 +220,7 @@ impl Interaction {
     /// - on an event: move, trim, fade or level, depending on the zone.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
+        self.began_on = Some(editor.project.clone());
         self.pressed_at = Some(pos);
         if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
             let Some((start, end)) = hit.mark.span(&editor.project) else { return };
@@ -264,10 +301,13 @@ impl Interaction {
     /// Follow the pointer during a drag.
     pub fn update(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         let Some(drag) = self.drag.clone() else { return };
+        if self.is_outdated(&drag, editor) {
+            self.cancel();
+            return;
+        }
         // A long press is a drag for egui, even if the pointer does not move:
         // what was pressed a few pixels off its line or its edge must not jump.
-        let selects = matches!(drag, Drag::Marquee { .. } | Drag::TimeSelect { .. });
-        if self.pressed_at == Some(pos) && !selects {
+        if self.pressed_at == Some(pos) && !drag.only_selects() {
             return;
         }
         self.pressed_at = None;
@@ -357,11 +397,13 @@ impl Interaction {
                 // Nothing behind the headers or the ruler: it could not be seen.
                 let rect = egui::Rect::from_two_pos(origin, layout.tracks.clamp(pos));
                 self.marquee = Some(rect.intersect(layout.tracks));
-                let mut selected = base;
+                // An undo may have taken away some of those selected before.
+                let mut others: HashSet<EventId> = editor.project.all_events().map(|event| event.id).collect();
+                let mut selected: Vec<EventId> = base.into_iter().filter(|id| others.remove(id)).collect();
                 for (index, track) in editor.project.tracks.iter().enumerate() {
                     for event in &track.events {
                         let touched = layout.event_rect(&editor.view, index, event).intersects(rect);
-                        if touched && !selected.contains(&event.id) {
+                        if touched && others.contains(&event.id) {
                             selected.push(event.id);
                         }
                     }
@@ -475,6 +517,16 @@ impl Interaction {
         }
     }
 
+    /// Whether the project changed under the drag, which must be given up: what
+    /// it holds is no longer where it was, or an undo was made that its own edit
+    /// would keep from being redone. The rest can change meanwhile: files are
+    /// imported, markers are added...
+    fn is_outdated(&self, drag: &Drag, editor: &Editor) -> bool {
+        let changed = self.began_on.as_ref().filter(|before| !same_content(before, &editor.project));
+        let Some(before) = changed.filter(|_| !drag.only_selects()) else { return false };
+        editor.redo_label().is_some() || !drag.holds_the_same(before, &editor.project)
+    }
+
     /// Where something of `length` dragged to `desired` starts: whichever of
     /// its ends is the closest to a target sticks to it.
     fn snap_start(&mut self, editor: &Editor, desired: Time, length: Time, targets: &[Time]) -> Time {
@@ -549,16 +601,14 @@ mod tests {
         (editor, layout)
     }
 
+    fn spec(start: f64, length: f64) -> EventSpec {
+        let (start, length) = (secs(start), secs(length));
+        EventSpec { name: "clip".into(), media: None, start, length, source_offset: Time::ZERO }
+    }
+
     fn add(editor: &mut Editor, track_index: usize, start: f64, length: f64) -> EventId {
         let track = editor.project.tracks[track_index].id;
-        let spec = EventSpec {
-            name: "clip".into(),
-            media: None,
-            start: secs(start),
-            length: secs(length),
-            source_offset: Time::ZERO,
-        };
-        editor.project.add_event(track, spec).unwrap()
+        editor.project.add_event(track, spec(start, length)).unwrap()
     }
 
     /// Screen position of a time (seconds) on a track, `y` pixels into its lane.
@@ -632,6 +682,103 @@ mod tests {
 
         assert_eq!(span(interaction.project(&editor), id), (10.0, 20.0));
         assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn a_drag_is_given_up_when_what_it_holds_changes() {
+        let shift = |id| Edit::MoveEvents { ids: vec![id], delta: secs(10.0), track_delta: 0 };
+        type Change<'a> = &'a dyn Fn(&mut Editor, EventId);
+        let on_clip = (23.0, 0, 50.0);
+        let cases: [(Spot, Change); 6] = [
+            (on_clip, &|editor, _| (0..2).for_each(|_| editor.undo())),
+            // About another clip, but it can be redone.
+            (on_clip, &|editor, _| editor.undo()),
+            // An import can push what follows.
+            (on_clip, &|editor, id| _ = editor.apply(shift(id))),
+            ((20.2, 0, 50.0), &|editor, id| _ = editor.apply(Edit::DeleteEvents { ids: vec![id] })),
+            // The second keyframe is now the first one.
+            ((25.0, 0, 19.0), &|editor, id| _ = editor.apply(Edit::RemoveEnvelopePoint { id, index: 0 })),
+            // In the marker bar.
+            ((50.5, 0, -32.0), &|editor, _| {
+                editor.apply(Edit::MoveMarker { id: editor.project.markers[0].id, time: secs(70.0) });
+            }),
+        ];
+        for (case, (spot, change)) in cases.into_iter().enumerate() {
+            let (mut editor, layout) = fixture();
+            editor.snapping = false;
+            let [id, other] = [0, 1].map(|track| add(&mut editor, track, 10.0, 10.0));
+            let point = |at: f64| EnvelopePoint { time: secs(at), value: 1.0, curve: Default::default() };
+            editor.project.event_mut(id).unwrap().envelope = vec![point(1.5), point(5.0), point(9.0)];
+            vegars_core::ops::add_marker(&mut editor.project, secs(50.0), "").unwrap();
+            editor.apply(shift(id));
+            editor.apply(shift(other));
+            let mut interaction = Interaction::default();
+            let further = |seconds: f64| (spot.0 + seconds, spot.1, spot.2);
+            begin(&mut interaction, &mut editor, &layout, spot, NONE);
+            update(&mut interaction, &mut editor, &layout, further(1.0), NONE);
+            assert!(*interaction.project(&editor) != editor.project, "case {case}");
+
+            change(&mut editor, id);
+            let (changed, redo) = (editor.project.clone(), editor.redo_label());
+            update(&mut interaction, &mut editor, &layout, further(2.0), NONE);
+            assert!(*interaction.project(&editor) == changed, "case {case}");
+            update(&mut interaction, &mut editor, &layout, further(3.0), NONE);
+            interaction.finish(&mut editor);
+            assert!(editor.project == changed && editor.redo_label() == redo, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_on_while_the_rest_of_the_project_changes() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (15.0, 0, 50.0), NONE);
+        let changes: [fn(&mut Editor); 6] = [
+            |editor| editor.project.name = "Film".to_owned(),
+            // A file is imported, then another one is placed.
+            |editor| {
+                editor.apply_with("Importer un média", |project| {
+                    project.add_media("a.wav", secs(5.0), None, None);
+                    Ok(())
+                });
+            },
+            |editor| _ = add(editor, 0, 100.0, 10.0),
+            |editor| editor.add_marker(std::time::Instant::now()),
+            |editor| {
+                let track = editor.project.tracks[0].id;
+                editor.apply_live(Edit::SetTrackLevel { track, level: 0.5 }, 1);
+            },
+            |editor| {
+                let track = editor.project.tracks[0].id;
+                editor.project.track_mut(track).unwrap().set_height(150.0);
+            },
+        ];
+        for (step, change) in changes.into_iter().enumerate() {
+            change(&mut editor);
+            let moved = 1.0 + step as f64;
+            update(&mut interaction, &mut editor, &layout, (15.0 + moved, 0, 50.0), NONE);
+            assert_eq!(span(interaction.project(&editor), id), (10.0 + moved, 20.0 + moved), "change {step}");
+        }
+        interaction.finish(&mut editor);
+        assert_eq!(span(&editor.project, id), (16.0, 26.0));
+        assert_eq!((editor.project.markers.len(), editor.project.tracks[0].events.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_rectangle_does_not_select_what_an_undo_took_away() {
+        let (mut editor, layout) = fixture();
+        let [kept, swept] = [10.0, 30.0].map(|start| add(&mut editor, 0, start, 5.0));
+        let track = editor.project.tracks[0].id;
+        editor.apply_with("Couper", move |project| project.add_event(track, spec(50.0, 5.0)).map(|_| ()));
+        editor.select_all();
+        editor.toggle_selected(swept);
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (28.0, 0, 30.0), Modifiers::COMMAND);
+        editor.undo();
+        update(&mut interaction, &mut editor, &layout, (32.0, 0, 50.0), Modifiers::COMMAND);
+        assert_eq!(editor.selection(), [kept, swept]);
     }
 
     #[test]
