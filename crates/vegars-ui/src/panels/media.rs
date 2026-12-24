@@ -129,13 +129,6 @@ pub fn show(ui: &mut Ui, editor: &mut Editor, state: &mut MediaPanelState) {
         if !state.search.is_empty() && ui.small_button("Effacer").clicked() {
             state.search.clear();
         }
-        if ui
-            .button("Générer des clips de test")
-            .on_hover_text("Ajoute quatre clips vidéo et leur audio groupé à la fin de la timeline")
-            .clicked()
-        {
-            editor.generate_test_clips();
-        }
         ui.label(RichText::new(format!("{} média(s)", editor.project.media.len())).color(theme::TEXT_DIM));
         let missing: Vec<MediaId> = editor.offline_media().map(|media| media.id).collect();
         if let Some(first) = missing.first() {
@@ -317,7 +310,7 @@ mod tests {
 
     #[test]
     fn a_media_takes_clicks_as_well_as_drags() {
-        for (view, on_media) in [(ViewMode::Grid, pos2(60.0, 120.0)), (ViewMode::List, pos2(100.0, 72.0))] {
+        for (view, on_media) in [(ViewMode::Grid, pos2(60.0, 98.0)), (ViewMode::List, pos2(100.0, 50.0))] {
             let mut bench = Bench::new(view);
             bench.click(on_media, PointerButton::Primary);
             assert!(!bench.editor.status.starts_with("Import de"), "{view:?}: one click does nothing");
