@@ -1,6 +1,7 @@
 //! Editing from the keyboard: removing a stretch of time, going from cut to
 //! cut, nudging, selecting what follows.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use vegars_core::{ops, Edit, Time};
@@ -57,13 +58,17 @@ impl Editor {
 
     /// Move the selected events by a number of frames.
     pub fn nudge(&mut self, frames: i64) {
-        let Some(first) = self.selection().iter().min() else {
+        let ids = self.selection().to_vec();
+        if ids.is_empty() {
             self.status = "Aucun événement sélectionné".to_owned();
             return;
-        };
-        let key = NUDGE ^ first.0 ^ (self.selection().len() as u64) << 24;
+        }
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        let mut hasher = DefaultHasher::new();
+        (NUDGE, sorted).hash(&mut hasher);
         let delta = Time::from_frames(frames, self.project.settings.frame_rate);
-        self.apply_live(Edit::MoveEvents { ids: self.selection().to_vec(), delta, track_delta: 0 }, key);
+        self.apply_live(Edit::MoveEvents { ids, delta, track_delta: 0 }, hasher.finish());
     }
 
     /// Select every event that starts at the cursor or after it.
@@ -163,6 +168,23 @@ mod tests {
         assert_eq!(start(&editor), before + Time::from_frames(11, editor.project.settings.frame_rate));
         editor.undo();
         assert_eq!(start(&editor), before);
+    }
+
+    #[test]
+    fn nudges_of_another_selection_are_another_undo_step() {
+        let mut editor = editor();
+        let ids: Vec<_> = editor.project.tracks[0].events.iter().map(|event| event.id).collect();
+        // As many events, and the same first one.
+        editor.set_selection(vec![ids[0], ids[2]]);
+        editor.nudge(10);
+        let nudged = editor.project.clone();
+        editor.set_selection(vec![ids[3], ids[0]]);
+        editor.nudge(1);
+        // The same ones, selected in another order.
+        editor.set_selection(vec![ids[0], ids[3]]);
+        editor.nudge(1);
+        editor.undo();
+        assert_eq!(editor.project, nudged);
     }
 
     #[test]
