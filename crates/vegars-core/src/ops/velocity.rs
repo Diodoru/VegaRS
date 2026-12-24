@@ -112,7 +112,8 @@ fn animated(project: &mut Project, id: EventId) -> EditResult<&mut Event> {
 }
 
 /// Add a point (`index` is `None`) or move the one at `index`. Its time is
-/// relative to the start of the event and kept inside of it.
+/// relative to the start of the event and kept inside of it, unless a cut left the
+/// point outside and it stays where it was.
 pub fn set_velocity_point(
     project: &mut Project,
     id: EventId,
@@ -120,13 +121,15 @@ pub fn set_velocity_point(
     point: EnvelopePoint,
 ) -> EditResult<()> {
     let event = animated(project, id)?;
+    let mut time = point.time.clamp(Time::ZERO, event.length);
     if let Some(index) = index {
         if index >= event.velocity.len() {
             return Err(EditError::NothingToDo("no such keyframe"));
         }
-        event.velocity.remove(index);
+        if event.velocity.remove(index).time == point.time {
+            time = point.time;
+        }
     }
-    let time = point.time.clamp(Time::ZERO, event.length);
     let value = point.value.clamp(MIN_VELOCITY, MAX_VELOCITY);
     envelope::insert_point(&mut event.velocity, EnvelopePoint { time, value, ..point });
     Ok(())
@@ -323,6 +326,25 @@ mod tests {
         slip_events(&mut project, &[id], secs(500.0)).unwrap();
         set_velocity_point(&mut project, id, Some(0), point(0.0, -1.0)).unwrap();
         assert_eq!(source_at(&project, id, 10.5), 0.0);
+    }
+
+    #[test]
+    fn a_point_that_a_cut_left_outside_stays_there_when_its_curve_changes() {
+        let (mut project, id) = fixture(false);
+        for (time, value) in [(1.0, 0.0), (5.0, 1.0)] {
+            let point = EnvelopePoint { curve: FadeCurve::Smooth, ..point(time, value) };
+            crate::ops::set_envelope_point(&mut project, id, None, point).unwrap();
+        }
+        // In the middle of a segment of both envelopes.
+        let right = split_event(&mut project, id, secs(13.0)).unwrap();
+        let event = project.event(right).unwrap().clone();
+        let (speed, level) = (event.velocity[1], event.envelope[0]);
+        assert_eq!([speed.time, level.time], [-1.0, -2.0].map(secs));
+        let sharp = |point| EnvelopePoint { curve: FadeCurve::Sharp, ..point };
+        set_velocity_point(&mut project, right, Some(1), sharp(speed)).unwrap();
+        crate::ops::set_envelope_point(&mut project, right, Some(0), sharp(level)).unwrap();
+        let changed = project.event(right).unwrap();
+        assert_eq!((changed.velocity[1], changed.envelope[0]), (sharp(speed), sharp(level)));
     }
 
     #[test]

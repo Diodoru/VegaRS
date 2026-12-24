@@ -27,7 +27,8 @@ pub fn set_event_gain(project: &mut Project, ids: &[EventId], gain: f32) -> Edit
 }
 
 /// Add a keyframe (`index` is `None`) or move the keyframe at `index`. The
-/// point time is relative to the event start and is kept inside the event.
+/// point time is relative to the event start and is kept inside the event,
+/// unless a cut left the keyframe outside of it and it stays where it was.
 pub fn set_envelope_point(
     project: &mut Project,
     id: EventId,
@@ -36,14 +37,16 @@ pub fn set_envelope_point(
 ) -> EditResult<()> {
     let max = max_level(project, id)?;
     let event = project.event_mut(id)?;
+    let mut time = point.time.clamp(Time::ZERO, event.length);
     if let Some(index) = index {
         if index >= event.envelope.len() {
             return Err(EditError::NothingToDo("no such keyframe"));
         }
-        event.envelope.remove(index);
+        if event.envelope.remove(index).time == point.time {
+            time = point.time;
+        }
     }
-    let point =
-        EnvelopePoint { time: point.time.clamp(Time::ZERO, event.length), value: point.value.clamp(0.0, max), ..point };
+    let point = EnvelopePoint { time, value: point.value.clamp(0.0, max), ..point };
     envelope::insert_point(&mut event.envelope, point);
     Ok(())
 }
