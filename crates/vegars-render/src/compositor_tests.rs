@@ -624,6 +624,22 @@ fn titles_are_kept_from_a_picture_to_the_next_however_many() {
     // Once they are gone, only the last ones stay.
     compositor.render(&scene(1), &mut Frames::default(), 1.0);
     assert_eq!(compositor.kept_titles().len(), 8);
+
+    // Nor do the large ones pile up: one that a pan/crop brings from 7 frames
+    // away takes 7168 by 4032 pixels, that is 116 MB.
+    compositor.resize(512, 288);
+    let far = |text: &str| {
+        let mut layer = title(text, 0.2);
+        let LayerContent::Text { position, .. } = &mut layer.content else { unreachable!() };
+        *position = [7.2; 2];
+        layer.transform.scale = [0.1; 2];
+        track(vec![layer])
+    };
+    for (texts, kept) in [(&["a"][..], 1), (&["b"], 2), (&["c"], 2), (&["a", "b", "c"], 3)] {
+        let tracks = texts.iter().map(|text| far(text)).collect();
+        compositor.render(&Scene { tracks }, &mut Frames::default(), 1.0);
+        assert_eq!(compositor.kept_titles().len(), kept, "{texts:?}");
+    }
 }
 
 #[test]

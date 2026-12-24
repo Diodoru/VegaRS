@@ -61,6 +61,8 @@ fn trim_to<T>(frames: &mut Vec<T>, budget: usize, least: usize, frame: impl Fn(&
 }
 /// Rasterised titles kept on the GPU, unless a picture shows more.
 const TEXT_TEXTURES: usize = 8;
+/// Memory they can take, in bytes, unless a picture shows more.
+const TEXT_BYTES: usize = 256 * 1024 * 1024;
 /// Taps on each side of the centre in the blur shader.
 const BLUR_TAPS: f32 = 16.0;
 
@@ -880,8 +882,12 @@ impl Compositor {
         self.pass(&self.present, &targets.output_view, false, &Params::new(), &[&targets.accum.view]);
         self.targets = Some(targets);
         // Those of this picture are all kept: the next one needs them too.
-        let extra = self.texts.len().saturating_sub(scene.titles().max(TEXT_TEXTURES));
-        self.texts.drain(..extra);
+        let bytes = |(spec, ..): &(TextSpec, bool, Arc<Picture>)| spec.frame.0 as usize * spec.frame.1 as usize * 4;
+        while self.texts.len() > scene.titles()
+            && (self.texts.len() > TEXT_TEXTURES || self.texts.iter().map(bytes).sum::<usize>() > TEXT_BYTES)
+        {
+            self.texts.remove(0);
+        }
     }
 
     /// Convert the picture last rendered to NV12 (BT.709, video range), as
