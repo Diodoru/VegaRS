@@ -21,7 +21,7 @@ use vegars_render::FontEntry;
 use crate::editor::Editor;
 use crate::panels::keys::{self, KeyAction, Keys};
 use crate::panels::looks::{self, gesture_key, Grading};
-use crate::panels::{add_slider, edit_slider};
+use crate::panels::{add_slider, edit_slider, is_reset};
 use crate::theme;
 
 /// One slider of the grading panel.
@@ -219,7 +219,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
             let slider = edit_slider(&mut value, control.range.0..=control.range.1, 1)
                 .suffix(control.suffix)
                 .logarithmic(control.logarithmic);
-            if add_slider(ui, editor, slider).double_clicked() {
+            if is_reset(&add_slider(ui, editor, slider)) {
                 value = control.neutral;
             }
             if is_real_change(shown, value) {
@@ -410,7 +410,7 @@ fn grading(ui: &mut Ui, editor: &mut Editor, grading: &Grading, now: Instant) {
             let slider = edit_slider(&mut value, control.range.0..=control.range.1, 2)
                 .suffix(control.suffix)
                 .trailing_fill(true);
-            if add_slider(ui, editor, slider).double_clicked() {
+            if is_reset(&add_slider(ui, editor, slider)) {
                 value = control.neutral;
             }
             // The slider rounds what it shows, which is not a change.
@@ -919,6 +919,12 @@ mod tests {
             self.frame(vec![]);
         }
 
+        fn double_click(&mut self, pos: Pos2) {
+            self.click(pos);
+            [true, false].into_iter().for_each(|pressed| self.button(pos, pressed));
+            self.frame(vec![]);
+        }
+
         /// Type a number, one key after the other.
         fn write(&mut self, number: Pos2, text: &str) {
             self.click(number);
@@ -974,6 +980,26 @@ mod tests {
         let threshold = *tab.rails.iter().find(|rail| !rails.contains(rail)).unwrap();
         tab.drag(threshold.lerp_inside(vec2(0.2, 0.5)), threshold.lerp_inside(vec2(0.8, 0.5)), false);
         assert_eq!(tab.steps(), 1);
+    }
+
+    #[test]
+    fn a_double_click_on_the_rail_or_the_number_resets_a_slider() {
+        let mut tab = Driven::new(|_| {});
+        for (index, (name, get)) in SLIDERS.iter().enumerate() {
+            let neutral = if *name == "Ombres" { 0.0 } else { get(tab.event()) };
+            for on_the_rail in [true, false] {
+                let slider = if on_the_rail { tab.rails[index] } else { tab.numbers[index] };
+                tab.double_click(slider.lerp_inside(vec2(0.8, 0.5)));
+                assert!((get(tab.event()) - neutral).abs() < 1e-3, "{name}, on the rail: {on_the_rail}");
+                tab.steps();
+            }
+        }
+        // What is greyed out stays as it is.
+        let key = &mut tab.editor.project.event_mut(tab.id).unwrap().fx.key;
+        (key.enabled, key.spill) = (false, 0.2);
+        tab.frame(vec![]);
+        tab.double_click(tab.rails[16].center());
+        assert_eq!((tab.event().fx.key.spill, tab.steps()), (0.2, 0));
     }
 
     #[test]
