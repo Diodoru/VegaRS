@@ -2,7 +2,7 @@
 //! them on the timeline and cuts them out, picture included.
 
 use egui::{ComboBox, Grid, RichText, Slider, Ui};
-use vegars_core::{ops, Event, RippleScope, Time, Track, TrackId, TrackKind};
+use vegars_core::{ops, Channels, Event, RippleScope, Time, Track, TrackId, TrackKind};
 use vegars_media::{peaks::BASE_FRAMES_PER_PEAK, PCM_RATE};
 
 use crate::editor::Editor;
@@ -98,7 +98,8 @@ fn subtract(ranges: &[Range], holes: &[Range]) -> Vec<Range> {
 fn silences(editor: &Editor, track: &Track, settings: &Settings) -> Option<Vec<Range>> {
     let mut quiet = Vec::new();
     let mut loud = Vec::new();
-    for event in &track.events {
+    // Muted events are left alone: neither a sound nor a silence to cut.
+    for event in track.events.iter().filter(|event| !event.muted) {
         let found = silences_of(editor, event, settings)?;
         loud.extend(subtract(&[(event.start, event.end())], &found));
         quiet.extend(found);
@@ -183,6 +184,12 @@ impl SilencesDialog {
         });
         ui.add_space(4.0);
         ui.label(RichText::new("L'image et les sons groupés avec cette piste sont coupés avec elle.").small());
+        let one_sided = |event: &Event| !event.muted && event.channels != Channels::Both;
+        if self.track.and_then(|id| editor.project.track(id)).is_some_and(|track| track.events.iter().any(one_sided)) {
+            let note =
+                "Des clips ne jouent qu'un canal : les deux sont analysés, un bruit sur l'autre cache des silences.";
+            ui.label(RichText::new(note).color(theme::METER_MID).small());
+        }
         ui.separator();
 
         let none = Vec::new();
@@ -367,5 +374,20 @@ mod tests {
         // A sound that cannot be read is not taken for a silence.
         assert!(silences(&Editor::with_project(before.clone()), &before.tracks[1], &Settings::default()).is_none());
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_muted_event_is_neither_a_sound_nor_a_silence() {
+        let mut editor = Editor::default();
+        editor.generate_test_clips();
+        let index = editor.project.tracks.iter().position(|track| track.kind == TrackKind::Audio).unwrap();
+        let settings = Settings::default();
+        // Their sound is not known: nothing can be said of the track.
+        assert_eq!(silences(&editor, &editor.project.tracks[index], &settings), None);
+        std::sync::Arc::make_mut(&mut editor.project.tracks[index])
+            .events
+            .iter_mut()
+            .for_each(|event| event.muted = true);
+        assert_eq!(silences(&editor, &editor.project.tracks[index], &settings), Some(Vec::new()));
     }
 }

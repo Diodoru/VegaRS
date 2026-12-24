@@ -117,7 +117,7 @@ impl StretchCache {
             .tracks
             .iter()
             .filter(|track| track.kind == TrackKind::Audio)
-            .flat_map(|track| track.events.iter().filter_map(StretchKey::of))
+            .flat_map(|track| track.events.iter().filter(|event| !event.muted).filter_map(StretchKey::of))
             .collect();
         // A media can be given another file: what was made from the previous one is wrong.
         self.ready.retain(|key, stretched| {
@@ -239,7 +239,7 @@ fn level_breaks(track: &Track, low: Time, high: Time) -> Vec<Time> {
 /// must stay a cut.
 fn open_edges(track: &Track, event: &Event) -> [bool; 2] {
     let (start, end) = (event.start, event.end());
-    let others = || track.events.iter().filter(|other| other.id != event.id);
+    let others = || track.events.iter().filter(|other| other.id != event.id && !other.muted);
     [
         !others().any(|other| other.start < start && start <= other.end()),
         !others().any(|other| other.start <= end && end < other.end()),
@@ -428,7 +428,8 @@ fn mix_events(
     let frame_at = |time: Time| (((time.as_secs_f64() - start) / step - 1e-6).ceil().max(0.0) as usize).min(frames);
     let breaks = level_breaks(track, low, high);
     let mut heard = false;
-    for event in track.events.iter().filter(|event| event.start < high && low < event.end()) {
+    let playing = |event: &&Event| !event.muted && event.start < high && low < event.end();
+    for event in track.events.iter().filter(playing) {
         let Some(source) = event.audio_source().and_then(|source| sources.get(&source)) else { continue };
         let (event_start, event_end) = (event.start.as_secs_f64(), event.end().as_secs_f64());
         let source_offset = event.source_offset.as_secs_f64();
@@ -466,7 +467,7 @@ fn mix_events(
                 if open_end {
                     level *= ((event_end - time) / DECLICK).clamp(0.0, 1.0) as f32;
                 }
-                let [left, right] = reader.sample(source_at(time));
+                let [left, right] = event.channels.of(reader.sample(source_at(time)));
                 out[index * 2] += left * level;
                 out[index * 2 + 1] += right * level;
             }
@@ -477,7 +478,7 @@ fn mix_events(
 
 #[cfg(test)]
 mod tests {
-    use vegars_core::{ops, EventId, EventSpec};
+    use vegars_core::{ops, Channels, EventId, EventSpec};
 
     use super::*;
     use crate::pcm::PcmStore;
@@ -571,6 +572,52 @@ mod tests {
         assert!(inside.as_chunks::<2>().0.iter().all(|frame| near(frame[0], 0.5) && near(frame[1], -0.25)));
         assert!(fixture.left(0.2, 64).iter().all(|sample| *sample == 0.0));
         assert!(fixture.left(4.0, 64).iter().all(|sample| *sample == 0.0));
+    }
+
+    #[test]
+    fn one_channel_is_heard_on_both_sides() {
+        let mut fixture = Fixture::new();
+        let event = fixture.add(constant(16_384, -8192, 10.0), 0.0, 5.0);
+        let mut heard = |channels, stretched: bool| {
+            let playing = fixture.project.event_mut(event).unwrap();
+            (playing.channels, playing.rate) = (channels, if stretched { 0.5 } else { 1.0 });
+            let mut cache = StretchCache::default();
+            cache.prepare(&fixture.project, &fixture.sources, true);
+            let mut out = [0.0; 2];
+            mix_block_with(&fixture.project, &fixture.sources, Some(&cache), 1.0, 1.0 / RATE, &mut out);
+            out.map(|sample| (sample * 100.0).round() / 100.0)
+        };
+        for stretched in [false, true] {
+            assert_eq!(heard(Channels::Both, stretched), [0.5, -0.25]);
+            assert_eq!(heard(Channels::Left, stretched), [0.5; 2]);
+            assert_eq!(heard(Channels::Right, stretched), [-0.25; 2]);
+        }
+    }
+
+    #[test]
+    fn a_muted_event_is_as_if_it_were_not_there() {
+        let mut fixture = Fixture::new();
+        let ids = [(0.0, 16_384), (1.0, 8192)].map(|(at, level)| fixture.add(constant(level, level, 10.0), at, 1.0));
+        fixture.project.event_mut(ids[0]).unwrap().muted = true;
+        assert!(fixture.left(0.5, 64).iter().all(|sample| *sample == 0.0));
+        assert!(near(fixture.left(1.5, 8)[0], 0.25));
+        // Nothing is heard before the second one: it starts without a click.
+        let start = fixture.left(1.0, 96);
+        assert!(start[0] < 0.01 && start[24] < 0.2 && near(start[95], 0.25), "{:?}", &start[..4]);
+        // Over another one, it neither replaces it nor fades it.
+        let music = fixture.add(constant(16_384, 16_384, 10.0), 10.0, 6.0);
+        for (at, length) in [(12.0, 1.0), (15.0, 3.0)] {
+            let jingle = fixture.add(constant(3000, 3000, 10.0), at, length);
+            assert!(!near(fixture.left(at + 0.5, 8)[0], 0.5));
+            fixture.project.event_mut(jingle).unwrap().muted = true;
+            for time in [at - 0.002, at + 0.001, at + 0.5, at + 0.9] {
+                assert!(fixture.left(time, 96).iter().all(|sample| near(*sample, 0.5)), "at {time}");
+            }
+        }
+        fixture.project.track_mut(fixture.track).unwrap().remove_event(music);
+        // Alone, there is only silence.
+        fixture.project.event_mut(ids[1]).unwrap().muted = true;
+        assert!(fixture.left(0.0, 2048).iter().all(|sample| *sample == 0.0));
     }
 
     #[test]
