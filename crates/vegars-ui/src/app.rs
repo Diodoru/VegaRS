@@ -13,7 +13,7 @@ use vegars_media::{media_cache, MediaCache, MediaLibrary, OutputDevice, ProxyLib
 
 use crate::attributes_dialog::AttributesDialog;
 use crate::audio_output::OutputClock;
-use crate::autosave::{Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
+use crate::autosave::{backup_of, Autosave, AUTOSAVE_INTERVAL, BACKUP_SUFFIX};
 use crate::cleanup::CleanupDialog;
 use crate::collect::Collector;
 use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
@@ -29,6 +29,7 @@ use crate::proxies::size_name;
 use crate::recovery::{self, Choice, InstanceLock, RecoveryDialog};
 use crate::relink;
 use crate::render_dialog::RenderDialog;
+use crate::render_queue::same_file;
 use crate::shortcut_keys::Keymap;
 use crate::shortcuts::{self, Action, FileAction};
 use crate::shortcuts_dialog::ShortcutsDialog;
@@ -78,7 +79,9 @@ pub struct VegarsApp {
     to_open: Vec<PathBuf>,
     /// The audio outputs, listed when their menu opens.
     outputs: Option<Vec<OutputDevice>>,
-    /// Tells other VegaRS windows that this one is running.
+    /// Tells other VegaRS windows that this one is running. A window that starts
+    /// without it must not take it later: the next one to start would no longer
+    /// offer the work of a window that crashed.
     _instance: Option<InstanceLock>,
 }
 
@@ -118,6 +121,7 @@ impl VegarsApp {
         if let Some(preset) = &config.export_preset {
             render.select_preset(preset);
         }
+        render.encoding = config.export_encoding.clone();
         if let Some(proxies) = &editor.proxies {
             let ctx = creation.egui_ctx.clone();
             proxies.set_waker(move || ctx.request_repaint());
@@ -171,6 +175,7 @@ impl VegarsApp {
         self.config.media_view = self.panels.media.view;
         self.config.layout = dock::layout_to_text(&self.dock);
         self.config.export_preset = Some(self.render.preset_name().to_owned());
+        self.config.export_encoding = self.render.encoding.clone();
         if let Some(proxies) = &self.editor.proxies {
             (self.config.use_proxies, self.config.proxy_size) = (self.editor.use_proxies, proxies.size());
         }
@@ -190,22 +195,36 @@ impl VegarsApp {
         }
     }
 
-    /// Whether a render is running or about to.
-    fn is_rendering(&self) -> bool {
-        self.render.queue.is_busy() || self.editor.precompositions.are_waiting()
+    /// Back the project up when it is time.
+    fn protect(&mut self, now: Instant) {
+        if self.autosave.tick(&self.editor, config::config_dir().as_deref(), now).is_some() {
+            self.lead_to_backup(now);
+        }
     }
 
-    /// Whether quitting now would lose changes, or a render.
+    /// Have the preferences name the project just backed up, for the next start to
+    /// find it: another window may have put its own there.
+    fn lead_to_backup(&mut self, now: Instant) {
+        self.config_store.forget_project();
+        self.sync_config(now, true);
+    }
+
+    /// Whether a render or a copy of the project is running, or about to.
+    fn is_working(&self) -> bool {
+        self.render.queue.is_busy() || self.editor.precompositions.are_waiting() || self.collector.is_busy()
+    }
+
+    /// Whether quitting now would lose changes, a render or a copy.
     fn has_something_to_lose(&self) -> bool {
-        self.editor.is_dirty() || self.is_rendering()
+        self.editor.is_dirty() || self.is_working()
     }
 
-    /// Leave the project when asked to. With unsaved changes, or renders that
+    /// Leave the project when asked to. With unsaved changes, or work that
     /// quitting would stop, ask what to do first.
     fn guard_leave(&mut self, ctx: &egui::Context, now: Instant) {
         let dirty = self.editor.is_dirty();
-        let rendering = self.is_rendering();
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || rendering) {
+        let working = self.is_working();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || working) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leaving = Some(Leave::Quit);
         }
@@ -215,10 +234,10 @@ impl VegarsApp {
             None => {}
         }
         let Some(leaving) = self.leaving.clone() else { return };
-        let stops_renders = rendering && leaving == Leave::Quit;
+        let stops_work = working && leaving == Leave::Quit;
         if !dirty {
-            // Only the renders are in the way, unless they ended meanwhile.
-            let quit = if stops_renders { ask_to_stop_renders(ctx) } else { Some(true) };
+            // Only the work is in the way, unless it ended meanwhile.
+            let quit = if stops_work { ask_to_stop_work(ctx) } else { Some(true) };
             if let Some(quit) = quit {
                 self.leaving = None;
                 if quit {
@@ -241,8 +260,9 @@ impl VegarsApp {
                     Leave::Quit => "Voulez-vous les enregistrer avant de quitter ?",
                     Leave::New | Leave::Open(_) => "Voulez-vous les enregistrer avant de changer de projet ?",
                 });
-                if stops_renders {
-                    ui.colored_label(theme::METER_MID, "Un rendu est en cours : quitter l'annulera.");
+                if stops_work {
+                    let text = "Un rendu ou une copie du projet est en cours : quitter l'annulera.";
+                    ui.colored_label(theme::METER_MID, text);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -259,7 +279,15 @@ impl VegarsApp {
             });
         match choice {
             Some(CloseChoice::Save) => {
-                self.file_action(FileAction::Save);
+                let is_backup =
+                    |project: &PathBuf| matches!(&leaving, Leave::Open(file) if same_file(file, &backup_of(project)));
+                match self.editor.project_path.clone().filter(is_backup) {
+                    // The usual command would delete the backup that is about to be opened.
+                    Some(project) => {
+                        self.editor.save_project(project);
+                    }
+                    None => self.file_action(FileAction::Save),
+                }
                 // Still dirty if the save dialog was cancelled or the save failed: stay open.
                 if !self.editor.is_dirty() {
                     self.leaving = None;
@@ -275,6 +303,12 @@ impl VegarsApp {
         }
     }
 
+    /// Another project is open: have the windows forget the one before.
+    fn project_replaced(&mut self) {
+        self.render.project_replaced(&self.editor);
+        self.properties = ProjectDialog::default();
+    }
+
     /// Leave the project: its changes are saved, or the user gave them up.
     fn leave(&mut self, to: Leave, ctx: &egui::Context, now: Instant) {
         match to {
@@ -285,7 +319,7 @@ impl VegarsApp {
             Leave::New => {
                 self.autosave.discard();
                 self.editor.new_project(now);
-                self.render.project_replaced(&self.editor);
+                self.project_replaced();
             }
             Leave::Open(path) => {
                 let backup = recovery::protected_project(&path, config::config_dir().as_deref());
@@ -296,7 +330,7 @@ impl VegarsApp {
                 // A project that cannot be opened leaves the current one in place.
                 if opened {
                     self.autosave.discard();
-                    self.render.project_replaced(&self.editor);
+                    self.project_replaced();
                     self.recovery.ask(recovery::newer_backup(&path));
                 }
             }
@@ -312,7 +346,7 @@ impl VegarsApp {
             Choice::Restore => {
                 if self.editor.restore_backup(&backup.file, backup.project, now) {
                     self.autosave.adopt(backup.file);
-                    self.render.project_replaced(&self.editor);
+                    self.project_replaced();
                 }
             }
             Choice::Ignore => {}
@@ -729,19 +763,20 @@ impl VegarsApp {
     }
 }
 
-/// Ask whether to quit although it stops the renders. `None` until the answer.
-fn ask_to_stop_renders(ctx: &egui::Context) -> Option<bool> {
+/// Ask whether to quit although it stops the renders, or the copy of the
+/// project. `None` until the answer.
+fn ask_to_stop_work(ctx: &egui::Context) -> Option<bool> {
     let mut answer = None;
-    egui::Window::new("Rendu en cours")
+    egui::Window::new("Travail en cours")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.label("Quitter maintenant annule le rendu en cours et ceux de la file.");
-            ui.label("Sans réponse, VegaRS se fermera quand ils seront terminés.");
+            ui.label("Un rendu ou une copie du projet est en cours : quitter maintenant l'annulera.");
+            ui.label("Sans réponse, VegaRS se fermera quand tout sera terminé.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Continuer le rendu").clicked() {
+                if ui.button("Continuer").clicked() {
                     answer = Some(false);
                 }
                 if ui.button("Quitter quand même").clicked() {
@@ -775,7 +810,12 @@ impl eframe::App for VegarsApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             self.leaving = Some(Leave::Quit);
         }
-        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
+        if self.leaving == Some(Leave::Quit) && !self.has_something_to_lose() {
+            // What the question was about has ended.
+            self.leaving = None;
+            self.leave(Leave::Quit, ctx, now);
+        }
+        self.protect(now);
         ctx.request_repaint_after(if self.editor.is_playing() { HIDDEN_PLAYBACK } else { HEARTBEAT });
     }
 
@@ -791,7 +831,8 @@ impl eframe::App for VegarsApp {
         self.editor.sync_proxies();
         self.editor.tick(now);
         self.update_trimmer(now);
-        if !self.recovery.is_open() {
+        // Not behind a question about the project: Delete would edit what it is about.
+        if !self.recovery.is_open() && self.leaving.is_none() {
             if !self.editor.choosing_shortcut && project_dialog::shortcut_pressed(&ctx) {
                 self.properties.show_window(&self.editor);
             }
@@ -854,7 +895,7 @@ impl eframe::App for VegarsApp {
             ctx.copy_text(text);
         }
         self.sync_config(now, false);
-        self.autosave.tick(&self.editor, config::config_dir().as_deref(), now);
+        self.protect(now);
         let playing = self.editor.is_playing() || self.panels.trimmer.editor.is_playing();
         // The playhead and timecode are derived from the clock every frame. And
         // what was said or shown once this frame was drawn takes another one.
@@ -880,6 +921,7 @@ impl VegarsApp {
         } else {
             self.autosave.wait();
             self.autosave.back_up(&self.editor, config::config_dir().as_deref());
+            self.lead_to_backup(Instant::now());
         }
         self.autosave.wait();
     }
@@ -915,4 +957,233 @@ pub fn show_failure(error: Option<&str>) {
     }
     tracing::error!("{text}");
     rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("VegaRS").set_description(text).show();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Mutex, MutexGuard, PoisonError};
+
+    use egui::{pos2, vec2, Event, Key, Modifiers, Pos2, Rect, ViewportCommand, ViewportId};
+    use vegars_core::persist;
+
+    use super::*;
+    use crate::render_dialog::{EncodingChoice, RateChoice};
+
+    /// The application without its window, with preferences of its own.
+    struct Bench {
+        dir: PathBuf,
+        /// The folder of the preferences is that of the process: one test at a time.
+        _turn: MutexGuard<'static, ()>,
+    }
+
+    impl Bench {
+        fn new(name: &str) -> Self {
+            static TURN: Mutex<()> = Mutex::new(());
+            let turn = TURN.lock().unwrap_or_else(PoisonError::into_inner);
+            let dir = std::env::temp_dir().join(format!("vegars-app-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::env::set_var(config::CONFIG_DIR_VARIABLE, dir.join("config"));
+            Self { dir, _turn: turn }
+        }
+
+        fn start(&self) -> VegarsApp {
+            VegarsApp::new(&eframe::CreationContext::_new_kittest(egui::Context::default()), Vec::new())
+        }
+    }
+
+    /// Draw a frame of the application, and tell where `text` is, if it is there.
+    fn frame(app: &mut VegarsApp, ctx: &egui::Context, events: Vec<Event>, text: &str) -> Option<Pos2> {
+        ctx.enable_accesskit();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0)));
+        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        let shown = output.platform_output.accesskit_update.take().map_or(Vec::new(), |update| update.nodes);
+        output.drop_without_applying_deltas();
+        let says = |node: &egui::accesskit::Node| node.label().or(node.value()) == Some(text);
+        let bounds = shown.iter().find(|(_, node)| says(node))?.1.bounds()?;
+        Some(pos2((bounds.x0 + bounds.x1) as f32 / 2.0, (bounds.y0 + bounds.y1) as f32 / 2.0))
+    }
+
+    /// Where `text` is, once a window that has just opened has found its place.
+    fn find(app: &mut VegarsApp, ctx: &egui::Context, text: &str) -> Option<Pos2> {
+        (0..3).map(|_| frame(app, ctx, vec![], text)).last().flatten()
+    }
+
+    /// What the application does while its window is minimised, and what it asks of it.
+    fn run_minimised(app: &mut VegarsApp) -> Vec<ViewportCommand> {
+        let mut input = egui::RawInput::default();
+        input.viewports.entry(ViewportId::ROOT).or_default().minimized = Some(true);
+        let run = |ctx: &egui::Context| eframe::App::logic(app, ctx, &mut eframe::Frame::_new_kittest());
+        let mut output = egui::Context::default().run_logic(&input, run);
+        output.viewport_commands.remove(&ViewportId::ROOT).unwrap_or_default()
+    }
+
+    impl Drop for Bench {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn the_choices_of_the_last_export_come_back() {
+        let bench = Bench::new("export");
+        let chosen = EncodingChoice { encoder: Some("hevc_nvenc".to_owned()), rate: RateChoice::Quality(18) };
+        let mut app = bench.start();
+        app.render.select_preset("720p");
+        app.render.encoding = chosen.clone();
+        app.save_on_exit();
+        drop(app);
+        let app = bench.start();
+        assert_eq!((app.render.preset_name(), &app.render.encoding), ("720p", &chosen));
+    }
+
+    #[test]
+    fn the_work_of_a_window_that_crashed_is_offered_while_another_one_is_open() {
+        // It was there first, or it came after the other one.
+        for came_after in [false, true] {
+            let bench = Bench::new("windows");
+            let (mut crashed, mut open) = (bench.start(), bench.start());
+            if came_after {
+                crashed.save_on_exit();
+                drop(crashed);
+                open.sync_config(Instant::now(), true);
+                crashed = bench.start();
+            }
+            crashed.editor.add_marker(Instant::now());
+            crashed.autosave.back_up(&crashed.editor, config::config_dir().as_deref()).unwrap();
+            crashed.autosave.wait();
+            drop(crashed);
+            open.sync_config(Instant::now(), true);
+            assert!(bench.start().recovery.is_open(), "came after: {came_after}");
+        }
+    }
+
+    /// The preferences name a single project, whatever the number of windows.
+    #[test]
+    fn the_project_of_a_window_that_crashed_is_offered_whichever_was_opened_last() {
+        for state in ["drawn", "minimised", "closed without asking"] {
+            for names in [["film", "autre"], ["autre", "film"]] {
+                let bench = Bench::new("projects");
+                let [first, last] = names.map(|name| {
+                    let path = bench.dir.join(name).with_extension("vrs");
+                    persist::save(&vegars_core::Project::new(name), &path).unwrap();
+                    let mut app = bench.start();
+                    app.leave(Leave::Open(path), &egui::Context::default(), Instant::now());
+                    app.sync_config(Instant::now(), true);
+                    app
+                });
+                let (mut crashed, mut other) = if names[0] == "film" { (first, last) } else { (last, first) };
+                crashed.editor.add_marker(Instant::now());
+                crashed.autosave = Autosave::new(Duration::ZERO, Instant::now());
+                match state {
+                    "drawn" => _ = frame(&mut crashed, &egui::Context::default(), vec![], ""),
+                    "minimised" => _ = run_minimised(&mut crashed),
+                    _ => crashed.save_on_exit(),
+                }
+                crashed.autosave.wait();
+                drop(crashed);
+                // The other one goes on, and is closed as usual.
+                other.editor.adapt_to_first_video ^= true;
+                other.save_on_exit();
+                drop(other);
+                let film = bench.dir.join("film.vrs");
+                let next = bench.start();
+                assert_eq!(next.config.last_project, Some(film), "{state}, opened in this order: {names:?}");
+                assert!(next.recovery.is_open());
+            }
+        }
+    }
+
+    #[test]
+    fn a_minimised_window_closes_when_the_last_render_ends() {
+        let bench = Bench::new("minimised");
+        let mut app = bench.start();
+        assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+        // The question about the renders has no answer, and they have just ended.
+        app.leaving = Some(Leave::Quit);
+        assert!(run_minimised(&mut app).contains(&ViewportCommand::Close) && app.allow_close);
+        // Changes that are not saved wait for the answer.
+        app.leaving = Some(Leave::Quit);
+        app.editor.add_marker(Instant::now());
+        assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn a_backup_can_be_opened_after_saving_its_project() {
+        let bench = Bench::new("backup");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        let film = bench.dir.join("film.vrs");
+        assert!(app.editor.save_project(film.clone()));
+        // Work left by a crash, then ignored.
+        let mut lost = vegars_core::Project::new("film");
+        lost.add_track(TrackKind::Video, "une heure de travail");
+        persist::save(&lost, backup_of(&film)).unwrap();
+        app.editor.add_marker(Instant::now());
+        app.editor.leave_request = Some(Leave::Open(backup_of(&film)));
+
+        let pos = find(&mut app, &ctx, "Enregistrer").unwrap();
+        let button = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        for event in [Event::PointerMoved(pos), button(true), button(false)] {
+            frame(&mut app, &ctx, vec![event], "");
+        }
+        assert_eq!(app.editor.project.tracks[0].name, "une heure de travail", "{}", app.editor.status);
+        assert_eq!(app.editor.project_path.as_ref(), Some(&film));
+        assert_eq!(persist::load(&film).unwrap().markers.len(), 1);
+    }
+
+    #[test]
+    fn closing_asks_before_giving_up_a_copy_of_the_project() {
+        let bench = Bench::new("copy");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        app.collector = Collector::copying();
+        assert!(app.has_something_to_lose());
+        app.leaving = Some(Leave::Quit);
+        assert!(find(&mut app, &ctx, "Quitter quand même").is_some() && !app.allow_close);
+        // Once it is over, even if nobody was there to see it, nothing is in the way.
+        app.collector.end();
+        assert!(run_minimised(&mut app).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn shortcuts_change_nothing_behind_the_question_about_unsaved_changes() {
+        let bench = Bench::new("question");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        app.editor.generate_test_clips();
+        app.editor.select_all();
+        app.editor.leave_request = Some(Leave::New);
+        assert!(find(&mut app, &ctx, "Ne pas enregistrer").is_some());
+        let before = app.editor.project.clone();
+        let press = |app: &mut VegarsApp, key: Key| {
+            let modifiers = Modifiers::NONE;
+            let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            frame(app, &ctx, vec![event], "");
+        };
+        press(&mut app, Key::Delete);
+        press(&mut app, Key::Enter);
+        assert!(app.editor.project == before && !app.editor.is_playing());
+        // They work again once it is answered.
+        app.leaving = None;
+        press(&mut app, Key::Delete);
+        assert!(app.editor.project != before);
+    }
+
+    #[test]
+    fn the_properties_window_closes_with_its_project() {
+        let bench = Bench::new("properties");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        let film = bench.dir.join("film.vrs");
+        persist::save(&vegars_core::Project::new("film"), &film).unwrap();
+        for next in [Leave::New, Leave::Open(film)] {
+            app.properties.show_window(&app.editor);
+            assert!(find(&mut app, &ctx, "Taille de l'image").is_some());
+            // Otherwise its OK gives the settings it shows to the project just opened.
+            app.leave(next, &ctx, Instant::now());
+            assert!(find(&mut app, &ctx, "Taille de l'image").is_none());
+        }
+    }
 }

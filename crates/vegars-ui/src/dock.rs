@@ -14,7 +14,7 @@
 use std::time::Instant;
 
 use egui::{Id, Ui, WidgetText};
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, NodeIndex, NodePath, Style, SurfaceIndex, TabViewer};
 
 use crate::editor::{Editor, Leave};
 use crate::import::Placement;
@@ -110,6 +110,9 @@ pub fn layout_from_text(text: &str) -> Option<DockState<Tab>> {
     if tabs.is_empty() || !tabs.iter().all(once) {
         return None;
     }
+    // In a damaged one, the focus may be on a window that is not there, which would
+    // stop the application. On a group that does not exist, it is nowhere.
+    dock.set_focused_node_and_surface(NodePath::new(SurfaceIndex::main(), NodeIndex(usize::MAX)));
     let front = dock.find_tab(&tabs[0]);
     for missing in Tab::ALL.into_iter().filter(|tab| !tabs.contains(tab)) {
         dock.push_to_first_leaf(missing);
@@ -238,6 +241,15 @@ mod tests {
         assert!(layout_from_text("").is_none());
         let twice: DockState<Tab> = DockState::new(vec![Tab::Timeline, Tab::Preview, Tab::Timeline]);
         assert!(layout_from_text(&layout_to_text(&twice).unwrap()).is_none());
+    }
+
+    #[test]
+    fn a_focus_on_a_window_that_is_not_there_does_no_harm() {
+        let text = layout_to_text(&default_layout()).unwrap();
+        let damaged = text.replace("focused_surface:None", "focused_surface:Some((1))");
+        assert_ne!(damaged, text);
+        // What is looked at first when the layout is shown.
+        assert_eq!(layout_from_text(&damaged).unwrap().focused_leaf(), None);
     }
 
     #[test]

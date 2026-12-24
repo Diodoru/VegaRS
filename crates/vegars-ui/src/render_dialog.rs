@@ -87,6 +87,12 @@ fn precomposition_settings(choice: &EncodingChoice, project: &Project) -> Export
     ExportSettings { encoder, rate, audio_bitrate: 320_000, ..PRESETS[DEFAULT_PRESET].settings(project) }
 }
 
+/// The files of `project` that are not there. What the render needs of them was
+/// told to the user: see [`missing_files`].
+fn absent_files(project: &Project) -> Vec<PathBuf> {
+    project.files().into_iter().filter(|file| !file.is_file()).map(Path::to_owned).collect()
+}
+
 /// Name of an encoder for the user.
 pub fn encoder_name(encoder: VideoEncoder) -> String {
     let by = match (encoder.family, encoder.codec) {
@@ -157,6 +163,7 @@ impl RenderDialog {
     pub fn project_replaced(&mut self, editor: &Editor) {
         (self.chosen, self.may_replace) = (false, false);
         self.doubts.clear();
+        self.queue.replace_nothing();
         self.suggest_file(editor);
     }
 
@@ -384,6 +391,7 @@ impl RenderDialog {
             settings: precomposition_settings(&self.encoding, &editor.project),
             range: events.range,
             audio: audio_sources(&events.project, &editor.library),
+            missing: absent_files(&events.project),
             project: events.project.clone(),
         };
         editor.status = "Précomposition en cours : les événements seront remplacés à la fin".to_owned();
@@ -429,10 +437,11 @@ impl RenderDialog {
             1 => "Rendu en cours...".to_owned(),
             count => format!("Rendu de {count} fichiers en cours..."),
         };
+        let missing = absent_files(&editor.project);
         for Part { path, range } in parts {
             let audio = audio_sources(&editor.project, &editor.library);
-            let project = editor.project.clone();
-            self.queue.push(ExportRequest { path, settings, range, audio, project }, None);
+            let (project, missing) = (editor.project.clone(), missing.clone());
+            self.queue.push(ExportRequest { path, settings, range, audio, project, missing }, None);
         }
     }
 
@@ -705,6 +714,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// Versions of a film have the same events: those of the one opened while a
+    /// precomposition of another is rendered, or read, stay.
+    #[test]
+    fn a_precomposition_stays_in_its_project() {
+        let Some(gpu) = vegars_render::headless_device() else { return };
+        let dir = std::env::temp_dir().join(format!("vegars-precompose-versions-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut editor, ctx) = (Editor::default(), egui::Context::default());
+        (editor.project.settings.width, editor.project.settings.height) = (320, 180);
+        editor.generate_test_clips();
+        let film = dir.join("film-v2.vrs");
+        assert!(editor.save_project(film.clone()));
+        let mut dialog = RenderDialog::default();
+        for (name, once_rendered) in [("pendant.mp4", false), ("apres.mp4", true)] {
+            editor.set_selection(editor.project.tracks[0].events[..1].iter().map(|event| event.id).collect());
+            let events = precompose(&editor.project, editor.selection()).unwrap();
+            dialog.queue_precomposition(&mut editor, events, dir.join(name), true);
+            assert!(dialog.queue.is_busy(), "{}", editor.status);
+            let mut opened = false;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while dialog.queue.is_busy() || editor.library.is_busy() || !opened {
+                assert!(std::time::Instant::now() < deadline, "{}", editor.status);
+                dialog.run(&ctx, &mut editor, Some(gpu.clone()));
+                if !opened && (!once_rendered || editor.precompositions.are_waiting()) {
+                    // As the application does.
+                    opened = editor.open_project(&film, std::time::Instant::now());
+                    dialog.project_replaced(&editor);
+                }
+                editor.poll_media();
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            editor.poll_media();
+            assert!(dir.join(name).exists() && !editor.is_dirty(), "{name}: {}", editor.status);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_file_that_was_not_listed_is_not_replaced() {
         let dir = std::env::temp_dir().join(format!("vegars-listed-{}", std::process::id()));
@@ -741,6 +787,9 @@ mod tests {
             let [start, end] = [start, end].map(Time::from_secs);
             vegars_core::ops::add_region(&mut editor.project, start, end, label).unwrap();
         }
+        // A LUT that is already gone, as the user was told, does not stop them.
+        let (lut, shown) = (editor.project.add_lut("Z:/perdue.cube".into()), editor.project.tracks[0].events[0].id);
+        editor.project.event_mut(shown).unwrap().fx.lut = Some(vegars_core::LutUse { id: lut, amount: 1.0 });
         let mut dialog = RenderDialog { path: Some(dir.join("film.mp4")), scope: Scope::Regions, ..Default::default() };
         let parts = parts(&editor, dialog.scope, dialog.path.as_deref().unwrap());
         assert_eq!(dialog.blocker(&editor, true, &editor.project, &parts), None);

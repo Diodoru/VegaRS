@@ -121,11 +121,23 @@ pub fn write_atomically(path: &Path, contents: &str) -> std::io::Result<()> {
     std::fs::rename(&temporary, path)
 }
 
+/// What to write to `path` when the configuration of this window goes from
+/// `before` to `after`: another window may have changed the rest of the file.
+/// `None` when there is no file, or one that would be refused at the next start.
+fn merged(path: &Path, before: &str, after: &str) -> Option<String> {
+    let file = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<UserConfig>(&file).ok()?;
+    let fields = |json: &str| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).ok();
+    let (mut file, before) = (fields(&file)?, fields(before)?);
+    file.extend(fields(after)?.into_iter().filter(|(name, value)| before.get(name) != Some(value)));
+    serde_json::to_string_pretty(&file).ok()
+}
+
 /// Keeps the configuration file up to date: it is rewritten when the
 /// configuration has changed, checked at most every [`CHECK_INTERVAL`].
 pub struct ConfigStore {
     path: Option<PathBuf>,
-    /// What the file currently contains.
+    /// The configuration as this window last read or wrote it.
     written: String,
     last_check: Instant,
 }
@@ -142,13 +154,20 @@ impl ConfigStore {
         now.saturating_duration_since(self.last_check) >= CHECK_INTERVAL
     }
 
+    /// Have the project written at the next save, even if it did not change.
+    pub fn forget_project(&mut self) {
+        let written = serde_json::from_str::<UserConfig>(&self.written).unwrap_or_default();
+        self.written = UserConfig { last_project: None, ..written }.to_json();
+    }
+
     /// Write `config` if it differs from the file. Returns whether it was written.
     pub fn save_if_changed(&mut self, config: &UserConfig, now: Instant) -> bool {
         self.last_check = now;
         let json = config.to_json();
         let Some(path) = self.path.as_deref().filter(|_| json != self.written) else { return false };
+        let contents = merged(path, &self.written, &json);
         // A failed write (read-only folder...) is retried at the next change.
-        if write_atomically(path, &json).is_err() {
+        if write_atomically(path, contents.as_ref().unwrap_or(&json)).is_err() {
             return false;
         }
         self.written = json;
@@ -230,6 +249,34 @@ mod tests {
         let (_, reloaded) = ConfigStore::open(Some(path.clone()), start);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
         assert_eq!(reloaded, config);
+    }
+
+    #[test]
+    fn a_window_leaves_what_another_one_saved() {
+        let path = temp_file("windows");
+        let now = Instant::now();
+        let [(mut store, mut first), (mut other_store, mut second)] =
+            [(); 2].map(|()| ConfigStore::open(Some(path.clone()), now));
+        first.shortcuts = sample().shortcuts;
+        first.saved_layouts = sample().saved_layouts;
+        assert!(store.save_if_changed(&first, now));
+        second.last_project = sample().last_project;
+        assert!(other_store.save_if_changed(&second, now));
+        assert_eq!(UserConfig::load(&path), UserConfig { last_project: sample().last_project, ..first.clone() });
+
+        // Back to the default ones: a change like any other.
+        first.shortcuts.clear();
+        assert!(store.save_if_changed(&first, now));
+        assert_eq!(UserConfig::load(&path), UserConfig { last_project: sample().last_project, ..first });
+
+        // Nothing to spare in a file that cannot be read.
+        for damaged in ["{ not json", r#"{ "explorer_view": "from the future" }"#] {
+            std::fs::write(&path, damaged).unwrap();
+            second.use_proxies = !second.use_proxies;
+            assert!(other_store.save_if_changed(&second, now));
+            assert_eq!(UserConfig::load(&path), second);
+        }
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
