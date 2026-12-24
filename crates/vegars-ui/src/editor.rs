@@ -56,6 +56,10 @@ pub struct Peek {
     pub time: Time,
 }
 
+/// Where a file goes once it is read: a time, and the track it was dropped on, if
+/// any. The track itself: it can be somewhere else in the list by then.
+type Place = (Time, Option<TrackId>);
+
 /// What the history calls a split.
 const SPLIT: &str = "Split";
 
@@ -94,10 +98,9 @@ pub struct Editor {
     /// The project as it was last saved, opened or created. `None` if it was
     /// never saved as it is: it comes from a backup.
     saved: Option<Project>,
-    /// Files being imported, and the time and the track to place each at on the
-    /// timeline (`None`: only add it to the project media). The track itself: it
-    /// can be somewhere else in the list once the file is read.
-    pending_imports: Vec<(PathBuf, Option<(Time, Option<TrackId>)>)>,
+    /// Files being imported, and where to place each on the timeline
+    /// (`None`: only add it to the project media).
+    pending_imports: Vec<(PathBuf, Option<Place>)>,
     /// Files being placed one after the other.
     pub(crate) sequence: Option<Sequence>,
     /// Pictures saved from the monitor (see [`crate::snapshot`]).
