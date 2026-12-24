@@ -156,10 +156,17 @@ pub(crate) fn with_whole_clips<T>(
         // with an event is a part of the same one.
         let along = || members.iter().filter(|other| other.id != event.id && start < other.end && other.start < end);
         let recording = || along().filter(|other| event.media.is_some() && other.media == event.media);
+        // Rather than with the next part of the recording, that its sound goes on
+        // under for a while.
+        let mostly = |other: &&Member| {
+            let shared = other.end.min(end) - other.start.max(start);
+            shared + shared > (end - start).min(other.end - other.start)
+        };
         let furthest = |deltas: &mut dyn Iterator<Item = Time>| deltas.max_by_key(|delta| delta.ticks().abs());
         // The other streams of its recording tell; without any, what starts
         // before all that moved, such as music under several clips, stays.
-        let delta = match furthest(&mut recording().map(|other| other.delta)) {
+        let streams = furthest(&mut recording().filter(mostly).map(|other| other.delta));
+        let delta = match streams.or_else(|| furthest(&mut recording().map(|other| other.delta))) {
             Some(delta) => delta,
             None if start < first => return None,
             None => furthest(&mut along().map(|other| other.delta))?,
@@ -976,6 +983,19 @@ mod tests {
             trim_group_end(&mut project, clip[0], secs(end + 10.0)).unwrap();
             assert_eq!(clip.map(|id| span(&project, id)), [(end + 1.0, end + 10.0); 2]);
         }
+    }
+
+    #[test]
+    fn a_sound_stays_with_its_own_part_of_a_recording() {
+        // The sound of the first part goes on for a second under the second one,
+        // and all of it is a single group.
+        let (mut project, video) = project_with_track();
+        let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 11.0)], [(10.0, 20.0), (11.0, 20.0)]]);
+        group_events(&mut project, &clips.concat()).unwrap();
+        project.auto_ripple = true;
+        insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
+        assert_eq!(clips[0].map(|id| span(&project, id)), [(0.0, 10.0), (0.0, 11.0)]);
+        assert_eq!(clips[1].map(|id| span(&project, id)), [(15.0, 25.0), (16.0, 25.0)]);
     }
 
     /// Clips of one recording, each a picture and its sound, grouped.
