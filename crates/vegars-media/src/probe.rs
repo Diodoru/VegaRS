@@ -126,9 +126,18 @@ fn told_length(input: &Input) -> Option<Time> {
     lengths.max()
 }
 
-/// Whether a file, just opened, holds a single packet.
+/// Whether a file, just opened, holds a single picture: one packet at most in
+/// each stream. Some photos have several, such as one for their opacity.
 fn is_single_picture(input: &mut Input) -> bool {
-    matches!(next_packet(input), Ok(Some(_))) && matches!(next_packet(input), Ok(None))
+    let mut seen = Vec::new();
+    while let Ok(packet) = next_packet(input) {
+        match packet.map(|packet| packet.stream()) {
+            Some(stream) if !seen.contains(&stream) => seen.push(stream),
+            Some(_) => return false,
+            None => return !seen.is_empty(),
+        }
+    }
+    false
 }
 
 /// How much of each end of a Matroska file is read to know its length. The
@@ -422,6 +431,15 @@ mod tests {
             let info = probe(&path);
             std::fs::remove_file(&path).unwrap();
             assert_eq!(info.unwrap().duration, Time::ZERO, "{name}");
+        }
+        // With its opacity, in a stream of its own. Not every FFmpeg makes them.
+        let source =
+            "color=red@0.5:size=64x48,format=yuva420p,split[a][b];[a]format=yuv420p[out0];[b]alphaextract[out1]";
+        let coding = ["-map", "0", "-frames:v", "1", "-c:v", "libaom-av1", "-cpu-used", "8"];
+        if let Some(path) = testutil::make_coded_video("logo.avif", source, &coding) {
+            let info = probe(&path);
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(info.unwrap().duration, Time::ZERO, "with opacity");
         }
         // Moving, or held as long as the file says.
         for (source, seconds) in [("testsrc=rate=10:duration=0.5", 0.5), ("testsrc=rate=1/4:duration=4", 4.0)] {
