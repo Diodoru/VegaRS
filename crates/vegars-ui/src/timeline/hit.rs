@@ -1,7 +1,7 @@
 //! Hit testing: which event, and which part of it, lies under the pointer.
 
 use egui::Pos2;
-use vegars_core::{Event, EventId, Project, Track};
+use vegars_core::{Event, EventId, Project, Time, Track};
 
 use super::envelope::{self, EnvelopeHit};
 use super::layout::Layout;
@@ -83,7 +83,10 @@ pub fn hit_test_with(
     let on_velocity = envelopes.then(|| velocity::hit(layout, view, event, rect, pos)).flatten();
 
     let zone = if pos.y <= rect.top() + FADE_STRIP_HEIGHT && to_fade_in.min(to_fade_out) <= HANDLE_PIXELS {
-        if to_fade_in <= to_fade_out {
+        // Both are at the start under a fade-out as long as the event: there is
+        // no fade-in to take back.
+        let only_out = event.fade_in.length == Time::ZERO && event.fade_out.length > Time::ZERO;
+        if to_fade_in < to_fade_out || (to_fade_in == to_fade_out && !only_out) {
             Zone::FadeIn
         } else {
             Zone::FadeOut
@@ -109,7 +112,7 @@ pub fn hit_test_with(
 #[cfg(test)]
 mod tests {
     use egui::{pos2, vec2, Rect};
-    use vegars_core::{EventSpec, Time, TrackKind};
+    use vegars_core::{EventSpec, TrackKind};
 
     use super::*;
 
@@ -162,6 +165,15 @@ mod tests {
         assert_eq!(zone_at(&project, &layout, &view, 150.0, 5.0), Some(Zone::FadeIn));
         // The corner itself is back to being a plain edge.
         assert_eq!(zone_at(&project, &layout, &view, 102.0, 5.0), Some(Zone::LeftEdge));
+
+        // As long as the event, both handles are in the same corner.
+        project.event_mut(id).unwrap().fade_in.length = Time::from_secs(20);
+        assert_eq!(zone_at(&project, &layout, &view, 297.0, 5.0), Some(Zone::FadeIn));
+        let event = project.event_mut(id).unwrap();
+        (event.fade_in.length, event.fade_out.length) = (Time::ZERO, Time::from_secs(20));
+        for x in [101.0, 104.0] {
+            assert_eq!(zone_at(&project, &layout, &view, x, 5.0), Some(Zone::FadeOut));
+        }
     }
 
     #[test]
