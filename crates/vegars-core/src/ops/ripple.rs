@@ -109,6 +109,7 @@ pub(crate) fn shift_after(
 /// An event of a group, where it was before a ripple moved it by `delta`.
 struct Member {
     id: EventId,
+    track: TrackId,
     media: Option<MediaId>,
     /// Whether it is footage on a video track.
     picture: bool,
@@ -150,37 +151,42 @@ pub(crate) fn with_whole_clips<T>(
             let Some(delta) = moved_by(event) else { continue };
             let picture = track.kind == TrackKind::Video && !event.content.is_generated();
             let (start, end) = (event.start - delta, event.end() - delta);
-            let member = Member { id: event.id, media: event.media, picture, start, end, delta };
+            let member = Member { id: event.id, track: track.id, media: event.media, picture, start, end, delta };
             clips.entry(group).or_default().push(member);
         }
     }
     // What is edited is where the edit leaves it.
     let edited: HashSet<EventId> = edited.iter().copied().collect();
     // The start of an event left behind, or that did not go as far as the rest.
-    let place = |kind: TrackKind, event: &Event| {
+    let place = |track: TrackId, kind: TrackKind, event: &Event| {
         let (members, own) = (clips.get(&event.group?)?, moved_by(event).filter(|_| !edited.contains(&event.id))?);
         let (start, end) = (event.start - own, event.end() - own);
         // A group may hold clips that are far apart: only what is played along
         // with an event is a part of the same one.
         let along = || members.iter().filter(|other| other.id != event.id && start < other.end && other.start < end);
         let recording = || along().filter(|other| event.media.is_some() && other.media == event.media);
-        // A sound can go on for a while under the next part of its recording: that
-        // is not the one it belongs to.
-        let mostly = |other: &&Member| {
-            let shared = other.end.min(end) - other.start.max(start);
-            shared + shared > (end - start).min(other.end - other.start)
-        };
+        let shared = |other: &Member| other.end.min(end) - other.start.max(start);
+        // A sound can go on for a while under the next part of its recording: on
+        // each track, the one it belongs to is the one it is played with the longest.
+        let mut streams: BTreeMap<TrackId, &Member> = BTreeMap::new();
+        for other in recording().filter(|other| other.track != track) {
+            let longest = streams.entry(other.track).or_insert(other);
+            if shared(other) > shared(longest) {
+                *longest = other;
+            }
+        }
         let furthest = |deltas: &mut dyn Iterator<Item = Time>| deltas.max_by_key(|delta| delta.ticks().abs());
         // The other streams of its recording tell. Without any, what starts
         // before all that moved, such as music under several clips, stays, but
         // for the sound of another device that starts a little before its picture.
-        let streams = furthest(&mut recording().filter(mostly).map(|other| other.delta));
-        let streams = streams.or_else(|| furthest(&mut recording().map(|other| other.delta)));
+        let streams = furthest(&mut streams.into_values().map(|other| other.delta));
         // Two sounds that were left behind together tell nothing to each other.
         let has_picture = kind == TrackKind::Video || recording().any(|other| other.picture);
         let delta = match streams.filter(|delta| has_picture || *delta != Time::ZERO) {
             Some(delta) => delta,
             None if start < first => {
+                let mostly =
+                    |other: &Member| shared(other) + shared(other) > (end - start).min(other.end - other.start);
                 let theirs = |other: &&Member| other.picture && mostly(other) && near(other.start, start);
                 let deltas = along().filter(|_| kind == TrackKind::Audio).filter(theirs).map(|other| other.delta);
                 deltas.min_by_key(|delta| delta.ticks().abs())?
@@ -190,11 +196,11 @@ pub(crate) fn with_whole_clips<T>(
         (own.ticks().abs() < delta.ticks().abs()).then_some(start + delta)
     };
     for track in &mut project.tracks {
-        let kind = track.kind;
-        if track.events.iter().any(|event| place(kind, event).is_some()) {
+        let (id, kind) = (track.id, track.kind);
+        if track.events.iter().any(|event| place(id, kind, event).is_some()) {
             let track = Arc::make_mut(track);
             for event in &mut track.events {
-                let Some(start) = place(kind, event) else { continue };
+                let Some(start) = place(id, kind, event) else { continue };
                 // A sound that would start before the timeline loses its
                 // beginning, to stay in time with its picture.
                 event.start = start;
@@ -1018,15 +1024,41 @@ mod tests {
 
     #[test]
     fn a_sound_stays_with_its_own_part_of_a_recording() {
-        // The sound of the first part goes on for a second under the second one,
-        // and all of it is a single group.
-        let (mut project, video) = project_with_track();
-        let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 11.0)], [(10.0, 20.0), (11.0, 20.0)]]);
-        group_events(&mut project, &clips.concat()).unwrap();
-        project.auto_ripple = true;
-        insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
-        assert_eq!(clips[0].map(|id| span(&project, id)), [(0.0, 10.0), (0.0, 11.0)]);
-        assert_eq!(clips[1].map(|id| span(&project, id)), [(15.0, 25.0), (16.0, 25.0)]);
+        use crate::ops::trim_group_end;
+        // The sound of the first part goes on for a while under the second one,
+        // which may be short, and all of it is a single group.
+        for (cut, end) in [(11.0, 20.0), (13.0, 14.0)] {
+            let (mut project, video) = project_with_track();
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, cut)], [(10.0, end), (cut, end)]]);
+            group_events(&mut project, &clips.concat()).unwrap();
+            project.auto_ripple = true;
+            let mut longer = project.clone();
+            trim_group_end(&mut longer, clips[0][0], secs(12.0)).unwrap();
+            insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
+            for (project, added) in [(&longer, 2.0), (&project, 5.0)] {
+                assert_eq!(clips[0].map(|id| span(project, id).0), [0.0; 2], "sound until {cut}");
+                assert_eq!(clips[1].map(|id| span(project, id).0), [10.0 + added, cut + added], "sound until {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_and_its_two_sounds_move_together() {
+        // The sounds start long before the picture, or one of them long after it.
+        for (sounds, edited) in [([(7.5, 11.5); 2], 0), ([(12.5, 16.0), (10.0, 15.0)], 1)] {
+            let (mut project, video) = project_with_track();
+            let [picture, sound] = recorded(&mut project, video, &[[(10.0, 14.0), sounds[0]]])[0];
+            let audio = project.add_track(TrackKind::Audio, "Audio 2");
+            let other = add(&mut project, audio, sounds[1].0, sounds[1].1 - sounds[1].0);
+            project.event_mut(other).unwrap().media = project.event(picture).unwrap().media;
+            let clip = [picture, sound, other];
+            group_events(&mut project, &clip).unwrap();
+            let starts = clip.map(|id| span(&project, id).0);
+            project.auto_ripple = true;
+            let track = project.find_event(clip[edited]).unwrap().0.id;
+            insert_event(&mut project, track, spec(starts[edited], 5.0)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id).0), starts.map(|start| start + 5.0));
+        }
     }
 
     #[test]
