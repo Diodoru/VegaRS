@@ -106,7 +106,10 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
             saves && shortcut.ctrl && !shortcut.alt
         });
     } else {
-        ctx.input_mut(|input| input.events.iter_mut().for_each(|event| read_digit(event, &bindings)));
+        ctx.input_mut(|input| {
+            let alt_gr = input.key_down(Key::AltRight) || input.key_released(Key::AltRight);
+            input.events.iter_mut().for_each(|event| read_french_key(event, alt_gr, &bindings));
+        });
         actions = clipboard_actions(ctx);
     }
     ctx.input_mut(|input| {
@@ -126,14 +129,20 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
 
 /// Take a key of the digit row for its digit, whatever it types: without Shift,
 /// a French keyboard has other characters there. Most are unknown to egui, which
-/// does this itself; two are not, and stay what they are for the commands of
-/// `bindings` they were given to.
-fn read_digit(event: &mut Event, bindings: &[(Shortcut, Action)]) {
+/// does this itself; two are not. And take the brackets for Alt+[ and Alt+]: they
+/// are typed with AltGr (`alt_gr` while it is held), and the window system does
+/// not tell of Alt then. All stay what they are for the commands of `bindings`
+/// they were given to.
+fn read_french_key(event: &mut Event, alt_gr: bool, bindings: &[(Shortcut, Action)]) {
     let Event::Key { key, physical_key: Some(physical), modifiers, .. } = event else { return };
-    let digit = matches!((*key, *physical), (Key::Quote, Key::Num4) | (Key::Minus, Key::Num6));
     let given = bindings.iter().any(|(shortcut, _)| *shortcut == Shortcut::new(*modifiers, *key));
-    if digit && modifiers.is_none() && !given {
-        *key = *physical;
+    if !modifiers.is_none() || given {
+        return;
+    }
+    match (*key, *physical) {
+        (Key::Quote, Key::Num4) | (Key::Minus, Key::Num6) => *key = *physical,
+        (Key::OpenBracket | Key::CloseBracket, _) if alt_gr => modifiers.alt = true,
+        _ => {}
     }
 }
 
@@ -319,6 +328,42 @@ mod tests {
             false,
         );
         assert_eq!(editor.project.markers.len(), 1);
+    }
+
+    #[test]
+    fn brackets_typed_with_alt_gr_trim_to_the_cursor() {
+        use egui::Modifiers;
+        let (start, cursor, end) = (Time::ZERO, Time::from_secs(2), Time::from_secs(6));
+        // The start and the end of a clip after `key` was pressed, with AltGr or not.
+        let trimmed = |alt_gr: bool, key, physical, modifiers, saved: &[(&str, &str)]| {
+            let mut editor = Editor::default();
+            editor.generate_test_clips();
+            let id = editor.project.tracks[0].events[0].id;
+            editor.select_only(id);
+            editor.cursor = cursor;
+            let saved = saved.iter().map(|(id, key)| ((*id).to_owned(), vec![(*key).to_owned()])).collect();
+            editor.keymap = crate::shortcut_keys::Keymap::from_saved(&saved);
+            let press = |key, physical, modifiers| {
+                let physical_key = Some(physical);
+                Event::Key { key, physical_key, pressed: true, repeat: false, modifiers }
+            };
+            // The window system tells of the key AltGr, but of no modifier.
+            let held = alt_gr.then(|| press(Key::AltRight, Key::AltRight, Modifiers::NONE));
+            let ctx = egui::Context::default();
+            frame(&ctx, &mut editor, held.into_iter().collect(), false);
+            frame(&ctx, &mut editor, vec![press(key, physical, modifiers)], false);
+            let event = editor.project.event(id).unwrap();
+            (event.start, event.end())
+        };
+        let none = Modifiers::NONE;
+        assert_eq!(trimmed(true, Key::OpenBracket, Key::Num5, none, &[]), (cursor, end));
+        assert_eq!(trimmed(true, Key::CloseBracket, Key::Minus, none, &[]), (start, cursor));
+        // "^" and "$" are where an American keyboard has its brackets.
+        assert_eq!(trimmed(false, Key::OpenBracket, Key::OpenBracket, Modifiers::ALT, &[]), (cursor, end));
+        assert_eq!(trimmed(false, Key::OpenBracket, Key::OpenBracket, none, &[]), (start, end));
+        // Another command was given the bracket alone.
+        let given = [("trim_end", "OpenBracket")];
+        assert_eq!(trimmed(true, Key::OpenBracket, Key::Num5, none, &given), (start, cursor));
     }
 
     #[test]
