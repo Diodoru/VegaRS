@@ -12,6 +12,8 @@ pub enum MediaError {
         #[source]
         source: ffmpeg_next::Error,
     },
+    #[error("cannot read {0}: its name is not valid Unicode")]
+    Name(PathBuf),
     /// The drive stopped answering: what was read is only a part of the file.
     #[error("cannot read {path} to its end: {source}")]
     Cut {

@@ -363,8 +363,7 @@ impl VideoReader {
     fn open_with(path: &Path, accelerated: bool, threads: usize) -> Result<Self, MediaError> {
         let accelerated = accelerated && hwaccel::is_enabled(std::env::var(hwaccel::HWACCEL_VARIABLE).ok().as_deref());
         probe::init();
-        let on_error = MediaError::ffmpeg(path);
-        let input = ffmpeg::format::input(path).map_err(&on_error)?;
+        let input = probe::open(path)?;
         let (stream, parameters, time_base, start, frame_rate, step, turns) = {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
             let average = stream.avg_frame_rate();
@@ -383,7 +382,7 @@ impl VideoReader {
         let (decoder, hardware) = match hardware.as_ref().map(|device| open_decoder(&parameters, Some(device), threads))
         {
             Some(Ok(decoder)) => (decoder, hardware),
-            _ => (open_decoder(&parameters, None, threads).map_err(&on_error)?, None),
+            _ => (open_decoder(&parameters, None, threads).map_err(MediaError::ffmpeg(path))?, None),
         };
         Ok(Self {
             path: path.to_owned(),
@@ -576,7 +575,7 @@ impl VideoReader {
 
     /// Read the file again from its beginning.
     fn start_over(&mut self) -> Result<(), MediaError> {
-        self.input = ffmpeg::format::input(&self.path).map_err(MediaError::ffmpeg(&self.path))?;
+        self.input = probe::open(&self.path)?;
         self.decoder.flush();
         self.draining = false;
         (self.last, self.next, self.sought) = (None, None, 0);
