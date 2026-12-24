@@ -7,8 +7,10 @@ use std::sync::Arc;
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventSpec};
 use crate::ids::{EventId, GroupId, MediaId, TrackId};
+use crate::ops::group_edges::near;
 use crate::project::{Project, RippleScope};
 use crate::time::Time;
+use crate::track::TrackKind;
 
 /// What a ripple edit moves.
 pub(crate) struct RippleTargets {
@@ -49,6 +51,29 @@ pub(crate) fn shift_after(
     delta: Time,
     exclude: &HashSet<EventId>,
 ) {
+    shift(project, targets, from, delta, exclude, false);
+}
+
+/// Like [`shift_after`], along with the events of `moved`: they are about to go as
+/// far on their own.
+pub(crate) fn slide_after(
+    project: &mut Project,
+    targets: &RippleTargets,
+    from: Time,
+    delta: Time,
+    moved: &HashSet<EventId>,
+) {
+    shift(project, targets, from, delta, moved, true);
+}
+
+fn shift(
+    project: &mut Project,
+    targets: &RippleTargets,
+    from: Time,
+    delta: Time,
+    exclude: &HashSet<EventId>,
+    exclude_moves: bool,
+) {
     if delta == Time::ZERO {
         return;
     }
@@ -66,6 +91,8 @@ pub(crate) fn shift_after(
             let held = staying.map(Event::end).max().unwrap_or(Time::ZERO);
             // Those left out are moved on their own, along with these.
             let first = track.events.iter().map(|event| event.start).filter(|start| *start >= from).min();
+            let is_over = |event: &Event| from <= event.start && event.start < held;
+            let over = track.events.iter().any(|e| is_over(e) && (exclude_moves || !exclude.contains(&e.id)));
             for event in track.events.iter_mut().filter(|e| moves(e.start, e.id)) {
                 event.start = (event.start + delta).max(Time::ZERO);
             }
@@ -81,8 +108,12 @@ pub(crate) fn shift_after(
                     let empty = (first - held).clamp(Time::ZERO, Time::ZERO - delta);
                     envelope.remove_range(first - empty, first);
                     envelope.shift_after(first - empty, delta + empty);
+                } else if over {
+                    // What moves was over what stays: no time is added between them,
+                    // and the automation has to be the same once it is back.
+                    envelope.shift_after(held, delta);
                 } else {
-                    envelope.shift_after(held.max(from), delta);
+                    envelope.insert_range(held.max(from), delta);
                 }
             }
         }
@@ -91,10 +122,15 @@ pub(crate) fn shift_after(
         for marker in project.markers.iter_mut().filter(|m| m.time >= from) {
             marker.time = (marker.time + delta).max(Time::ZERO);
         }
-        for region in project.regions.iter_mut().filter(|r| r.start >= from) {
-            let length = region.end - region.start;
-            region.start = (region.start + delta).max(Time::ZERO);
-            region.end = region.start + length;
+        for region in &mut project.regions {
+            if region.start >= from {
+                let length = region.end - region.start;
+                region.start = (region.start + delta).max(Time::ZERO);
+                region.end = region.start + length;
+            } else if region.end > from && region.end + delta > region.start {
+                // Its end is that of something that moves.
+                region.end += delta;
+            }
         }
     }
 }
@@ -102,7 +138,10 @@ pub(crate) fn shift_after(
 /// An event of a group, where it was before a ripple moved it by `delta`.
 struct Member {
     id: EventId,
+    track: TrackId,
     media: Option<MediaId>,
+    /// Whether it is footage on a video track.
+    picture: bool,
     start: Time,
     end: Time,
     delta: Time,
@@ -117,56 +156,88 @@ pub(crate) fn with_whole_clips<T>(
     ripple: impl FnOnce(&mut Project) -> T,
 ) -> T {
     let before = project.tracks.clone();
-    // Another clip of the group that is edited is what the edit makes of it.
-    let ours: HashSet<GroupId> = edited.iter().filter_map(|id| project.event(*id)?.group).collect();
     let done = ripple(project);
     if project.ignore_groups {
         return done;
     }
-    let starts: HashMap<EventId, Time> =
-        before.iter().flat_map(|track| &track.events).map(|event| (event.id, event.start)).collect();
-    // `None` for the parts that were made meanwhile: they are where they should.
-    let moved_by = |event: &Event| starts.get(&event.id).map(|start| event.start - *start);
-    // The events of the groups that something moved in, where they were.
-    let grouped = |event: &Event| event.group.filter(|group| !ours.contains(group));
+    let known: HashMap<EventId, &Event> =
+        before.iter().flat_map(|track| &track.events).map(|event| (event.id, event)).collect();
+    // `None` for the parts that were made meanwhile, and for what lost its
+    // beginning in a crossfade: they are where they should, and their new start
+    // does not tell how far they moved.
+    let moved_by = |event: &Event| {
+        let was = known.get(&event.id)?;
+        let skipped = event.source_time_at(event.start) - was.source_time_at(was.start);
+        // Up to a microsecond is only rounding.
+        (skipped.ticks().abs() < 1000).then(|| event.start - was.start)
+    };
     let mut first = Time::MAX;
     let mut moving: HashSet<GroupId> = HashSet::new();
     for event in project.tracks.iter().flat_map(|track| &track.events) {
         if let Some(delta) = moved_by(event).filter(|delta| *delta != Time::ZERO) {
             first = first.min(event.start - delta);
-            moving.extend(grouped(event));
+            moving.extend(event.group);
         }
     }
+    // The events of the groups that something moved in, where they were.
     let mut clips: HashMap<GroupId, Vec<Member>> = HashMap::new();
-    for event in project.tracks.iter().flat_map(|track| &track.events) {
-        if let (Some(group), Some(delta)) = (grouped(event).filter(|group| moving.contains(group)), moved_by(event)) {
+    for track in &project.tracks {
+        for event in &track.events {
+            let Some(group) = event.group.filter(|group| moving.contains(group)) else { continue };
+            let Some(delta) = moved_by(event) else { continue };
+            let picture = track.kind == TrackKind::Video && !event.content.is_generated();
             let (start, end) = (event.start - delta, event.end() - delta);
-            clips.entry(group).or_default().push(Member { id: event.id, media: event.media, start, end, delta });
+            let member = Member { id: event.id, track: track.id, media: event.media, picture, start, end, delta };
+            clips.entry(group).or_default().push(member);
         }
     }
+    // What is edited is where the edit leaves it.
+    let edited: HashSet<EventId> = edited.iter().copied().collect();
     // The start of an event left behind, or that did not go as far as the rest.
-    let place = |event: &Event| {
-        let (members, own) = (clips.get(&event.group?)?, moved_by(event)?);
+    let place = |track: TrackId, kind: TrackKind, event: &Event| {
+        let (members, own) = (clips.get(&event.group?)?, moved_by(event).filter(|_| !edited.contains(&event.id))?);
         let (start, end) = (event.start - own, event.end() - own);
         // A group may hold clips that are far apart: only what is played along
         // with an event is a part of the same one.
         let along = || members.iter().filter(|other| other.id != event.id && start < other.end && other.start < end);
         let recording = || along().filter(|other| event.media.is_some() && other.media == event.media);
+        let shared = |other: &Member| other.end.min(end) - other.start.max(start);
+        // A sound can go on for a while under the next part of its recording: on
+        // each track, the one it belongs to is the one it is played with the longest.
+        let mut streams: BTreeMap<TrackId, &Member> = BTreeMap::new();
+        for other in recording().filter(|other| other.track != track) {
+            let longest = streams.entry(other.track).or_insert(other);
+            if shared(other) > shared(longest) {
+                *longest = other;
+            }
+        }
         let furthest = |deltas: &mut dyn Iterator<Item = Time>| deltas.max_by_key(|delta| delta.ticks().abs());
-        // The other streams of its recording tell; without any, what starts
-        // before all that moved, such as music under several clips, stays.
-        let delta = match furthest(&mut recording().map(|other| other.delta)) {
+        // The other streams of its recording tell. Without any, what starts
+        // before all that moved, such as music under several clips, stays, but
+        // for the sound of another device: it starts a little before its picture,
+        // and lasts about as long.
+        let streams = furthest(&mut streams.into_values().map(|other| other.delta));
+        // Two sounds that were left behind together tell nothing to each other.
+        let has_picture = kind == TrackKind::Video || recording().any(|other| other.picture);
+        let delta = match streams.filter(|delta| has_picture || *delta != Time::ZERO) {
             Some(delta) => delta,
-            None if start < first => return None,
+            None if start < first => {
+                let mostly =
+                    |other: &Member| shared(other) + shared(other) > (end - start).max(other.end - other.start);
+                let theirs = |other: &&Member| other.picture && mostly(other) && near(other.start, start);
+                let deltas = along().filter(|_| kind == TrackKind::Audio).filter(theirs).map(|other| other.delta);
+                deltas.min_by_key(|delta| delta.ticks().abs())?
+            }
             None => furthest(&mut along().map(|other| other.delta))?,
         };
         (own.ticks().abs() < delta.ticks().abs()).then_some(start + delta)
     };
     for track in &mut project.tracks {
-        if track.events.iter().any(|event| place(event).is_some()) {
+        let (id, kind) = (track.id, track.kind);
+        if track.events.iter().any(|event| place(id, kind, event).is_some()) {
             let track = Arc::make_mut(track);
             for event in &mut track.events {
-                let Some(start) = place(event) else { continue };
+                let Some(start) = place(id, kind, event) else { continue };
                 // A sound that would start before the timeline loses its
                 // beginning, to stay in time with its picture.
                 event.start = start;
@@ -337,7 +408,27 @@ fn follow_edge_on_tracks(project: &mut Project, ends: &[(TrackId, Time)], delta:
         for (track, start, _) in spans {
             from.entry(track).and_modify(|from| *from = (*from).min(start)).or_insert(start);
         }
+        let starts = edited.iter().map(|id| project.event(*id).map_or(Time::MAX, |event| event.start));
+        let edges: Vec<(TrackId, Time, Time)> =
+            starts.zip(ends).map(|(start, (track, end))| (*track, start, *end)).collect();
+        let ours: HashSet<Option<GroupId>> = gaps.iter().map(|gap| gap.group).filter(Option::is_some).collect();
         for (track, from) in from {
+            // What fades in over an edge comes after it as well, unless it is
+            // grouped with it. The rest of what starts before the edge stays.
+            let over = |event: &&Event| {
+                let fades_in = |(on, start, end): &(TrackId, Time, Time)| {
+                    *on == track && *start < event.start && event.start < *end && *end < event.end()
+                };
+                !exclude.contains(&event.id) && !ours.contains(&event.group) && edges.iter().any(fades_in)
+            };
+            let events = project.track(track).into_iter().flat_map(|track| &track.events);
+            let fading: Vec<EventId> = events.filter(over).map(|event| event.id).collect();
+            for id in &fading {
+                let Ok(track) = project.track_mut(track) else { continue };
+                track.events.iter_mut().filter(|event| event.id == *id).for_each(|event| event.start += delta);
+                track.sort_events();
+            }
+            let exclude = exclude.iter().copied().chain(fading).collect();
             shift_after(project, &RippleTargets { tracks: vec![track], markers: false }, from, delta, &exclude);
         }
         return;
@@ -768,6 +859,30 @@ mod tests {
     }
 
     #[test]
+    fn a_region_covers_what_is_added_in_it() {
+        use crate::ops::marker::add_region;
+        use crate::ops::move_events;
+        let (mut project, track) = project_with_track();
+        let clips = [0.0, 10.0, 20.0].map(|start| add(&mut project, track, start, 10.0));
+        for (start, end) in [(0.0, 10.0), (2.0, 30.0), (10.0, 20.0)] {
+            add_region(&mut project, secs(start), secs(end), "").unwrap();
+        }
+        (project.auto_ripple, project.ripple_scope) = (true, RippleScope::AllTracks);
+        let before = project.clone();
+        let regions = |project: &Project| -> Vec<_> {
+            project.regions.iter().map(|region| (region.start.as_secs_f64(), region.end.as_secs_f64())).collect()
+        };
+        let added = insert_event(&mut project, track, spec(10.0, 5.0)).unwrap();
+        assert_eq!(regions(&project), [(0.0, 10.0), (2.0, 35.0), (15.0, 25.0)]);
+        delete_events(&mut project, &[added]).unwrap();
+        assert_eq!(project.regions, before.regions);
+        move_events(&mut project, &clips[1..2], secs(3.0), 0).unwrap();
+        assert_eq!(regions(&project), [(0.0, 10.0), (2.0, 33.0), (13.0, 23.0)]);
+        move_events(&mut project, &clips[1..2], secs(-3.0), 0).unwrap();
+        assert_eq!(project.regions, before.regions);
+    }
+
+    #[test]
     fn a_title_alone_never_moves_the_footage() {
         use crate::event::EventContent;
         use crate::ops::{insert_generated, move_events, stretch_group, trim_group_end, Edge};
@@ -842,6 +957,38 @@ mod tests {
     }
 
     #[test]
+    fn music_that_stays_keeps_its_fade_out() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::fade::FadeCurve;
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Musique");
+        add(&mut project, audio, 0.0, 60.0);
+        let next = add(&mut project, audio, 60.0, 10.0);
+        let envelope = project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume);
+        for (time, value) in [(55.0, 1.0), (60.0, 0.0), (65.0, 0.8)] {
+            envelope.set_point(EnvelopePoint { time: secs(time), value, curve: FadeCurve::Linear });
+        }
+        let level = |project: &Project, time: f64| project.track(audio).unwrap().level_at(secs(time));
+        project.auto_ripple = true;
+        // Under the music, or right after it on its own track.
+        for (scope, track, at) in [(RippleScope::AllTracks, video, 20.0), (RippleScope::AffectedTracks, audio, 60.0)] {
+            let mut project = project.clone();
+            project.ripple_scope = scope;
+            let before = project.clone();
+            let inserted = insert_event(&mut project, track, spec(at, 10.0)).unwrap();
+            assert_eq!(span(&project, next).0, 70.0);
+            for (time, moved) in [(30.0, 0.0), (56.0, 0.0), (59.9, 0.0), (61.0, 10.0), (64.0, 10.0)] {
+                let (expected, found) = (level(&before, time), level(&project, time + moved));
+                assert!((expected - found).abs() < 1e-4, "{scope:?} at {time}: {found}, not {expected}");
+            }
+            if track == audio {
+                delete_events(&mut project, &[inserted]).unwrap();
+                assert_eq!(project.tracks, before.tracks);
+            }
+        }
+    }
+
+    #[test]
     fn a_title_under_the_cursor_is_trimmed_without_moving_the_others() {
         use crate::event::EventContent;
         use crate::ops::insert_generated;
@@ -896,6 +1043,127 @@ mod tests {
             let spans: Vec<_> = next.iter().map(|id| span(&trimmed, *id)).collect();
             assert_eq!(spans, [(10.0 + moved, 20.0 + moved), (14.0 + moved, 20.0 + moved)], "to {end}");
         }
+    }
+
+    #[test]
+    fn the_next_clip_of_an_edited_group_keeps_its_sound() {
+        use crate::ops::{trim_group_end, trim_group_start};
+        // A photo, then a clip and its sound, all in one group.
+        let (mut project, video) = project_with_track();
+        let photo = add(&mut project, video, 0.0, 5.0);
+        let clip = recorded(&mut project, video, &[[(5.0, 20.0), (5.0, 20.0)]])[0];
+        group_events(&mut project, &[photo, clip[0], clip[1]]).unwrap();
+        project.auto_ripple = true;
+        for end in [7.0, 3.0] {
+            let mut project = project.clone();
+            trim_group_end(&mut project, photo, secs(end)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id)), [(end, end + 15.0); 2]);
+            // What is edited stays where the edit leaves it.
+            trim_group_start(&mut project, clip[0], secs(end + 1.0)).unwrap();
+            trim_group_end(&mut project, clip[0], secs(end + 10.0)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id)), [(end + 1.0, end + 10.0); 2]);
+        }
+    }
+
+    #[test]
+    fn a_sound_stays_with_its_own_part_of_a_recording() {
+        use crate::ops::trim_group_end;
+        // The sound of the first part goes on for a while under the second one,
+        // which may be short, and all of it is a single group.
+        for (cut, end) in [(11.0, 20.0), (13.0, 14.0)] {
+            let (mut project, video) = project_with_track();
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, cut)], [(10.0, end), (cut, end)]]);
+            group_events(&mut project, &clips.concat()).unwrap();
+            project.auto_ripple = true;
+            let mut longer = project.clone();
+            trim_group_end(&mut longer, clips[0][0], secs(12.0)).unwrap();
+            insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
+            for (project, added) in [(&longer, 2.0), (&project, 5.0)] {
+                assert_eq!(clips[0].map(|id| span(project, id).0), [0.0; 2], "sound until {cut}");
+                assert_eq!(clips[1].map(|id| span(project, id).0), [10.0 + added, cut + added], "sound until {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_picture_and_its_two_sounds_move_together() {
+        // The sounds start long before the picture, or one of them long after it.
+        for (sounds, edited) in [([(7.5, 11.5); 2], 0), ([(12.5, 16.0), (10.0, 15.0)], 1)] {
+            let (mut project, video) = project_with_track();
+            let [picture, sound] = recorded(&mut project, video, &[[(10.0, 14.0), sounds[0]]])[0];
+            let audio = project.add_track(TrackKind::Audio, "Audio 2");
+            let other = add(&mut project, audio, sounds[1].0, sounds[1].1 - sounds[1].0);
+            project.event_mut(other).unwrap().media = project.event(picture).unwrap().media;
+            let clip = [picture, sound, other];
+            group_events(&mut project, &clip).unwrap();
+            let starts = clip.map(|id| span(&project, id).0);
+            project.auto_ripple = true;
+            let track = project.find_event(clip[edited]).unwrap().0.id;
+            insert_event(&mut project, track, spec(starts[edited], 5.0)).unwrap();
+            assert_eq!(clip.map(|id| span(&project, id).0), starts.map(|start| start + 5.0));
+        }
+    }
+
+    #[test]
+    fn the_sound_of_a_recorder_follows_its_picture() {
+        use crate::ops::trim_group_end;
+        let (mut project, video) = project_with_track();
+        let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 10.0)], [(10.0, 50.0), (10.0, 50.0)]]);
+        // Two sounds of another device, that was started half a second earlier,
+        // and music that began long before.
+        let recorder = project.add_media("recorder.wav", secs(60.0), None, None);
+        let ids = [(9.5, 50.0), (9.5, 50.0), (4.0, 60.0)].map(|(start, end)| {
+            let track = project.add_track(TrackKind::Audio, "Audio");
+            let id = add(&mut project, track, start, end - start);
+            project.event_mut(id).unwrap().media = Some(recorder);
+            id
+        });
+        project.event_mut(ids[2]).unwrap().media = None;
+        group_events(&mut project, &[clips[1].as_slice(), &ids].concat()).unwrap();
+        project.auto_ripple = true;
+        let mut longer = project.clone();
+        trim_group_end(&mut longer, clips[0][0], secs(12.0)).unwrap();
+        insert_event(&mut project, video, spec(10.0, 2.0)).unwrap();
+        for project in [&longer, &project] {
+            assert_eq!(clips[1].map(|id| span(project, id).0), [12.0; 2]);
+            assert_eq!(ids.map(|id| span(project, id).0), [11.5, 11.5, 4.0]);
+        }
+    }
+
+    #[test]
+    fn a_longer_clip_leaves_no_hole_after_what_fades_in_over_its_end() {
+        use crate::ops::trim_group_end;
+        for scope in [RippleScope::AffectedTracks, RippleScope::AllTracks] {
+            let (mut project, video) = project_with_track();
+            let clips = recorded(&mut project, video, &[[(0.0, 10.0), (0.0, 10.0)], [(14.0, 30.0), (14.0, 30.0)]]);
+            let titles = project.add_track(TrackKind::Video, "Titres");
+            // A photo that dissolves over the first clip; a title over its end.
+            let ids = [add(&mut project, video, 9.0, 5.0), add(&mut project, titles, 9.0, 2.0)];
+            (project.auto_ripple, project.ripple_scope) = (true, scope);
+            trim_group_end(&mut project, clips[0][1], secs(12.0)).unwrap();
+            assert_eq!(clips[1].map(|id| span(&project, id)), [(16.0, 32.0); 2], "{scope:?}");
+            assert_eq!(ids.map(|id| span(&project, id)), [(11.0, 16.0), (9.0, 11.0)], "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_longer_clip_leaves_the_effects_before_its_end_in_place() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        let (mut project, video) = project_with_track();
+        let clip = recorded(&mut project, video, &[[(0.0, 30.0), (0.0, 30.0)]])[0];
+        // Music fades in over the voice on its track, where there are effects too.
+        let audio = project.find_event(clip[1]).unwrap().0.id;
+        let ids =
+            [(10.0, 50.0), (12.0, 1.0), (20.0, 1.0)].map(|(start, length)| add(&mut project, audio, start, length));
+        for (time, value) in [(5.0, 1.0), (25.0, 0.0)] {
+            let point = EnvelopePoint { time: secs(time), value, curve: Default::default() };
+            project.track_mut(audio).unwrap().envelope_mut(EnvelopeKind::Volume).set_point(point);
+        }
+        let before = project.track(audio).unwrap().envelopes.clone();
+        project.auto_ripple = true;
+        crate::ops::trim_group_end(&mut project, clip[0], secs(31.0)).unwrap();
+        assert_eq!(ids.map(|id| span(&project, id).0), [11.0, 12.0, 20.0]);
+        assert_eq!(project.track(audio).unwrap().envelopes, before);
     }
 
     /// Clips of one recording, each a picture and its sound, grouped.
@@ -981,6 +1249,35 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_moved_frame_by_frame_and_back_leaves_the_automation_alone() {
+        use crate::envelope::{EnvelopeKind, EnvelopePoint};
+        use crate::ops::move_events;
+        // It comes right after another clip, or dissolves over it, in a fade.
+        for start in [10.0, 8.0] {
+            let (mut project, track) = project_with_track();
+            add(&mut project, track, 0.0, 10.0);
+            let next = add(&mut project, track, start, 12.0);
+            for (time, value) in [(5.0, 1.0), (15.0, 0.0)] {
+                let point = EnvelopePoint { time: secs(time), value, curve: Default::default() };
+                project.track_mut(track).unwrap().envelope_mut(EnvelopeKind::Opacity).set_point(point);
+            }
+            project.auto_ripple = true;
+            for frame in [0.04, -0.04] {
+                let mut moved = project.clone();
+                for step in [frame, -frame] {
+                    (0..50).for_each(|_| move_events(&mut moved, &[next], secs(step), 0).unwrap());
+                    assert!(moved.track(track).unwrap().envelopes[0].points().len() <= 4);
+                }
+                for time in 0..20 {
+                    let [before, after] =
+                        [&project, &moved].map(|p| p.track(track).unwrap().level_at(secs(f64::from(time))));
+                    assert!((before - after).abs() < 1e-3, "from {start} by {frame}, at {time}: {after}, not {before}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_clip_that_follows_keeps_all_its_sounds() {
         // A photo, then a recording with two sounds, then what was before it all
         // along on another track.
@@ -1041,6 +1338,18 @@ mod tests {
         insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
         assert_eq!(clips.map(|id| span(&project, id).0), [0.0, 15.0]);
         assert_eq!(span(&project, music), (0.0, 20.0));
+
+        // Music that starts under a photo and goes on under several clips, together
+        // with the first one.
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Musique");
+        let [photo, clip, _] =
+            [(0.0, 3.0), (3.0, 10.0), (13.0, 40.0)].map(|(start, length)| add(&mut project, video, start, length));
+        let music = add(&mut project, audio, 1.5, 50.0);
+        group_events(&mut project, &[clip, music]).unwrap();
+        project.auto_ripple = true;
+        delete_events(&mut project, &[photo]).unwrap();
+        assert_eq!([clip, music].map(|id| span(&project, id)), [(0.0, 10.0), (1.5, 51.5)]);
     }
 
     #[test]

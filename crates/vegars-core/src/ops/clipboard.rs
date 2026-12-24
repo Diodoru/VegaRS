@@ -290,7 +290,7 @@ pub fn paste_attributes(
             changed = true;
         }
     }
-    play_as_one(project, &clips, &given);
+    play_as_one(project, &clips, &given, |event, model| event.rate = model.rate);
     if !changed {
         return Err(EditError::NothingToDo("no attribute to paste on these events"));
     }

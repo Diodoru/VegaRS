@@ -23,7 +23,7 @@ use crate::media::MediaSource;
 use crate::ops::{self, Edge};
 use crate::project::{Project, ProjectSettings};
 use crate::time::Time;
-use crate::track::TrackKind;
+use crate::track::{Track, TrackKind};
 use crate::transform::{Transform2D, TransformKey};
 use crate::transition::{BlendMode, Transition};
 
@@ -668,12 +668,18 @@ impl Command for FnCommand {
     }
 }
 
+/// A command, and how many events it keeps a copy of: those of the tracks it
+/// changed.
+type Step = (Box<dyn Command>, usize);
+
 /// Undo and redo stacks.
 #[derive(Debug)]
 pub struct History {
-    undo: VecDeque<Box<dyn Command>>,
-    redo: Vec<Box<dyn Command>>,
+    undo: VecDeque<Step>,
+    redo: Vec<Step>,
     limit: usize,
+    /// How many events all the steps may keep a copy of.
+    max_events: usize,
     /// Key of the continuous gesture the last command belongs to, if any.
     merge_key: Option<u64>,
 }
@@ -685,20 +691,27 @@ impl Default for History {
 }
 
 impl History {
-    /// A history remembering at most `limit` commands (at least one).
+    /// A history remembering at most `limit` commands (at least one). It forgets
+    /// the oldest ones sooner when they change thousands of events each: its copies
+    /// never take much more than 500 MB.
     pub fn with_limit(limit: usize) -> Self {
-        Self { undo: VecDeque::new(), redo: Vec::new(), limit: limit.max(1), merge_key: None }
+        let (undo, redo) = (VecDeque::new(), Vec::new());
+        Self { undo, redo, limit: limit.max(1), max_events: 1_000_000, merge_key: None }
     }
 
     /// Apply a command and record it. Recording a new command discards the
     /// redo stack. A failed command is not recorded.
     pub fn execute(&mut self, mut command: Box<dyn Command>, project: &mut Project) -> EditResult<()> {
         self.merge_key = None;
+        let before = project.tracks.clone();
         command.apply(project)?;
         self.redo.clear();
-        self.undo.push_back(command);
-        if self.undo.len() > self.limit {
-            self.undo.pop_front();
+        let changed = |track: &&Arc<Track>| !project.tracks.iter().any(|now| Arc::ptr_eq(now, track));
+        let events = before.iter().filter(changed).map(|track| track.events.len()).sum();
+        self.undo.push_back((command, events));
+        let mut kept: usize = self.undo.iter().map(|(_, events)| events).sum();
+        while self.undo.len() > self.limit || kept > self.max_events && self.undo.len() > 1 {
+            kept -= self.undo.pop_front().map_or(0, |(_, events)| events);
         }
         Ok(())
     }
@@ -742,20 +755,20 @@ impl History {
     /// Undo the last command (`Ctrl+Z`). Returns its label.
     pub fn undo(&mut self, project: &mut Project) -> EditResult<String> {
         self.merge_key = None;
-        let mut command = self.undo.pop_back().ok_or(EditError::NothingToDo("nothing to undo"))?;
+        let (mut command, events) = self.undo.pop_back().ok_or(EditError::NothingToDo("nothing to undo"))?;
         command.undo(project);
         let label = command.label();
-        self.redo.push(command);
+        self.redo.push((command, events));
         Ok(label)
     }
 
     /// Redo the last undone command (`Ctrl+Shift+Z`). Returns its label.
     pub fn redo(&mut self, project: &mut Project) -> EditResult<String> {
         self.merge_key = None;
-        let mut command = self.redo.pop().ok_or(EditError::NothingToDo("nothing to redo"))?;
+        let (mut command, events) = self.redo.pop().ok_or(EditError::NothingToDo("nothing to redo"))?;
         command.redo(project);
         let label = command.label();
-        self.undo.push_back(command);
+        self.undo.push_back((command, events));
         Ok(label)
     }
 
@@ -768,11 +781,11 @@ impl History {
     }
 
     pub fn undo_label(&self) -> Option<String> {
-        self.undo.back().map(|c| c.label())
+        self.undo.back().map(|(command, _)| command.label())
     }
 
     pub fn redo_label(&self) -> Option<String> {
-        self.redo.last().map(|c| c.label())
+        self.redo.last().map(|(command, _)| command.label())
     }
 
     pub fn clear(&mut self) {
@@ -947,6 +960,27 @@ mod tests {
 
         assert_eq!(undone, 3);
         assert_eq!(span(&project, event).0, 2.0);
+    }
+
+    #[test]
+    fn long_projects_are_remembered_for_fewer_steps() {
+        let (mut project, track) = project_with_track();
+        let other = project.add_track(TrackKind::Audio, "Audio 1");
+        let events = [0.0, 20.0, 40.0].map(|start| add(&mut project, track, start, 10.0));
+        let sound = add(&mut project, other, 0.0, 10.0);
+        let mut history = History { max_events: 7, ..History::default() };
+        let mut undone = |id: EventId, history: &mut History| {
+            for step in 1..=20 {
+                history.apply(&mut project, Edit::SetFadeIn { id, length: secs(f64::from(step) / 10.0) }).unwrap();
+            }
+            std::iter::from_fn(|| history.undo(&mut project).ok()).count()
+        };
+        // Each step keeps the three events of the track, or the one of the other.
+        assert_eq!(undone(events[1], &mut history), 2);
+        assert_eq!(undone(sound, &mut history), 7);
+        // The last step can always be undone.
+        history.max_events = 1;
+        assert_eq!(undone(events[1], &mut history), 1);
     }
 
     #[test]

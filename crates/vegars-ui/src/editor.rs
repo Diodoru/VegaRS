@@ -400,7 +400,9 @@ impl Editor {
     pub fn split(&mut self, now: Instant) {
         let at = self.quantize(self.playhead(now));
         let selection = self.selection_at(at);
-        let cut = self.cut_by(at, &selection);
+        let mut cut = self.cut_by(at, &selection);
+        // Inside a crossfade, they only become shorter.
+        cut.retain(|id| ops::covered_part(&self.project, *id, at).is_none());
         let known: HashSet<EventId> = self.project.all_events().map(|event| event.id).collect();
         // What was undone before is gone for good, and its identifiers with it.
         let undone = |(_, right): &(EventId, EventId)| !known.contains(right);
@@ -1149,11 +1151,12 @@ fn label_fr(label: &str) -> &str {
 }
 
 /// French description of an edit error for the status bar.
-fn describe(error: &EditError) -> String {
+pub(crate) fn describe(error: &EditError) -> String {
     match error {
         EditError::MediaKindMismatch => "ce fichier n'a ni l'image ni le son du média à remplacer".to_owned(),
         EditError::MediaInUse(_) => "un événement utilise encore ce média".to_owned(),
         EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
+        EditError::DuckedFromOutside => "sélectionnez aussi la voix dont dépend le ducking d'une piste".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
         EditError::InvalidLength => "longueur invalide".to_owned(),
@@ -1584,12 +1587,35 @@ mod tests {
     #[test]
     fn a_split_never_selects_a_neighbour() {
         // The second take starts where the first one is cut.
-        let (mut editor, ids) = editor_with_takes(&[(0.0, 10.0), (5.0, 7.0)]);
+        let (mut editor, ids) = editor_with_takes(&[(0.0, 10.0), (5.0, 3.0)]);
         editor.select_only(ids[0]);
         editor.cursor = secs(5.0);
         editor.split(Instant::now());
         let selected = editor.project.event(editor.selection()[0]).unwrap();
         assert!(selected.id != ids[1] && selected.end() == secs(10.0));
+    }
+
+    #[test]
+    fn splitting_inside_a_crossfade_keeps_the_selection_on_its_clips() {
+        let (mut editor, ids) = editor_with_takes(&[(0.0, 10.0), (8.0, 10.0)]);
+        let title = editor.project.add_track(TrackKind::Video, "Titre");
+        let spec = EventSpec {
+            name: "titre".into(),
+            media: None,
+            start: secs(0.0),
+            length: secs(20.0),
+            source_offset: Time::ZERO,
+        };
+        let title = editor.project.add_event(title, spec).unwrap();
+        editor.select_all();
+        editor.cursor = secs(9.0);
+        editor.split(Instant::now());
+        // Only the title has a right part.
+        assert!(editor.selection().contains(&ids[0]) && editor.selection().contains(&ids[1]));
+        assert!(!editor.selection().contains(&title));
+        assert_eq!(editor.project.all_events().count(), 4);
+        editor.undo();
+        assert!(editor.selection().contains(&title));
     }
 
     #[test]
