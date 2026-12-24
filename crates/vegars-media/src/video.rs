@@ -321,7 +321,8 @@ fn as_f64(rational: Rational) -> f64 {
 /// `finest` is one that tells their times apart. It does not when it is a clock,
 /// when it is that of the first frames and others come faster later, or when it
 /// is an average too, which gives rates that no camera has. [`FINEST_RATE`] is
-/// used then.
+/// used then, but for constant rates that are rare, such as 47.952: their frames
+/// would fall between its indices.
 fn index_rate(average: Rational, finest: Rational) -> Rational {
     let [slow, fast] = [average, finest].map(as_f64);
     let fine = Rational::new(FINEST_RATE, 1);
@@ -329,6 +330,9 @@ fn index_rate(average: Rational, finest: Rational) -> Rational {
         let slow_motion = rate >= 100.0;
         slow_motion || FrameRate::STANDARD.iter().any(|usual| (usual.as_f64() / rate - 1.0).abs() < 0.001)
     };
+    let is_whole = |number: f64| (number - number.round()).abs() < 0.001;
+    let is_constant = (slow / fast - 1.0).abs() < 0.001 && (is_whole(fast) || is_whole(fast * 1.001));
+    let is_rare = is_constant && !is_whole(as_f64(fine) / fast);
     match (slow > 0.0, fast > 0.0) {
         (true, true) if fast < slow * 0.99 || fast > slow.max(as_f64(fine)) * 1.01 => {
             if slow > as_f64(fine) {
@@ -337,7 +341,7 @@ fn index_rate(average: Rational, finest: Rational) -> Rational {
                 fine
             }
         }
-        (true, true) if is_usual(fast) => finest,
+        (true, true) if is_usual(fast) || is_rare => finest,
         (true, false) if is_usual(slow) => average,
         (false, false) => Rational::new(25, 1),
         _ => fine,
@@ -670,8 +674,10 @@ impl VideoReader {
                 if self.step > 1 && self.frame_rate == Rational::new(FINEST_RATE, 1) {
                     // Its start can fall between two indices. That is where a
                     // project looks for it, or was cut: it takes the first one,
-                    // give or take the rounding of its clock.
-                    (at + 0.1).floor() as i64
+                    // give or take the rounding of its clock. One slower than a
+                    // thousand per second counts the frames, and rounds nothing.
+                    let rounding = 0.5 * self.time_base * self.frame_rate();
+                    (at + rounding.min(0.12)).floor() as i64
                 } else {
                     at.round() as i64
                 }
@@ -974,44 +980,62 @@ mod tests {
         assert_eq!(rate((4500, 169), (24, 1)), (240, 1));
         assert_eq!(rate((4500, 169), (4500, 169)), (240, 1));
         assert_eq!([rate((15, 1), (15, 1)), rate((0, 0), (30, 1))], [(240, 1); 2]);
+        // Constant ones that few videos have, also as copied to MKV.
+        for rare in [(48_000, 1001), (7001, 146), (90_000, 1001), (55, 1)] {
+            assert_eq!(rate(rare, rare), rare);
+        }
     }
 
     #[test]
-    fn frames_that_come_faster_later_are_all_shown() {
-        // Two seconds at a rate, then two at another, as phones do when the light
-        // changes. Each picture is a grey that tells its number, modulo 8.
-        for (first, second) in [(24, 30), (30, 60), (25, 50)] {
-            let slow = 2 * first;
-            let source = format!(
-                "color=black:size=160x120:rate=30:duration=8,format=yuv420p,\
-                 geq=lum='40+20*mod(N,8)':cb=128:cr=128,trim=end_frame={},settb=1/90000,\
-                 setpts='90000*if(lt(N,{slow}),N/{first},2+(N-{slow})/{second})'",
-                slow + 2 * second
+    fn every_frame_is_shown_at_its_time() {
+        // Four seconds at a rate, then two at another, as phones do when the light
+        // changes; then rare rates. Each picture is a grey that tells its number,
+        // modulo 8.
+        for (name, first, second, per) in [
+            ("faster.mp4", 24, 30, 1),
+            ("faster.mp4", 30, 60, 1),
+            ("faster.mp4", 25, 50, 1),
+            ("faster.mp4", 30_000, 60_000, 1001),
+            ("rare.mp4", 48_000, 48_000, 1001),
+            ("rare.mkv", 48_000, 48_000, 1001),
+            ("rare.avi", 15, 15, 1),
+        ] {
+            let slow = 4 * first / per;
+            let mut source = format!(
+                "color=black:size=160x120:rate={second}/{per}:duration=8,format=yuv420p,\
+                 geq=lum='40+20*mod(N,8)':cb=128:cr=128,trim=end_frame={}",
+                slow + 2 * second / per
             );
-            let coding = ["-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-c:v", "libx264"];
-            let Some(path) = testutil::make_coded_video("faster.mp4", &source, &coding) else {
+            let mut coding = vec!["-c:v", "libx264", "-bf", "0"];
+            if first != second {
+                let seconds = format!("if(lt(N,{slow}),N/{first},{slow}/{first}+(N-{slow})/{second})");
+                source += &format!(",settb=1/240000,setpts='240000*{per}*{seconds}+0.5'");
+                coding.extend(["-fps_mode", "passthrough", "-enc_time_base", "1:240000"]);
+            }
+            let Some(path) = testutil::make_coded_video(name, &source, &coding) else {
                 eprintln!("ffmpeg executable not found: skipped");
                 return;
             };
             let mut reader = VideoReader::open(&path).unwrap();
             // At each picture of a project that has the second rate.
+            let faster = slow * second / first;
             let number = |picture: i32| {
-                if picture < 2 * second {
+                if picture < faster {
                     picture * first / second
                 } else {
-                    picture - 2 * (second - first)
+                    picture - faster + slow
                 }
             };
+            let project = FrameRate::new(second as u32, per as u32);
             let mut is_wrong = |picture: &i32| {
-                let index =
-                    reader.frame_index_at(Time::from_frames(i64::from(*picture), FrameRate::new(second as u32, 1)));
+                let index = reader.frame_index_at(Time::from_frames(i64::from(*picture), project));
                 let grey = reader.frame_at(index).unwrap().unwrap().planes[0][60 * 160 + 80];
                 (i32::from(grey) - 40 - 20 * (number(*picture) % 8)).abs() > 8
             };
-            let wrong: Vec<i32> = (0..4 * second).filter(|picture| is_wrong(picture)).collect();
+            let wrong: Vec<i32> = (0..faster + 2 * second / per).filter(|picture| is_wrong(picture)).collect();
             drop(reader);
             std::fs::remove_file(&path).unwrap();
-            assert!(wrong.is_empty(), "from {first} to {second} per second: {wrong:?}");
+            assert!(wrong.is_empty(), "{name}, from {first} to {second} per {per} seconds: {wrong:?}");
         }
     }
 
