@@ -1,11 +1,12 @@
 //! Cutting stretches of time out of the timeline, such as the silences of a
 //! recording.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::ids::{EventId, TrackId};
+use crate::ops::edit::resize_end;
 use crate::ops::ripple::{merge_spans, remove_time_from_marks, with_whole_clips};
 use crate::ops::split::split_at;
 use crate::project::{Project, RippleScope};
@@ -38,6 +39,15 @@ pub fn cut_ranges(
             project.tracks.iter().filter(holds).map(|track| track.id).collect()
         }
     };
+    // How long each event fades in over the one before it.
+    let mut fades: HashMap<EventId, Time> = HashMap::new();
+    for events in project.tracks.iter().filter(|track| moved.contains(&track.id)).map(|track| &track.events) {
+        for (event, next) in events.iter().zip(events.iter().skip(1)) {
+            if event.end() <= next.end() {
+                fades.insert(next.id, (event.end() - next.start).max(Time::ZERO));
+            }
+        }
+    }
     with_whole_clips(project, &[], |project| {
         // From the last one to the first: what is left to cut does not move.
         for (from, to) in ranges.into_iter().rev() {
@@ -45,7 +55,17 @@ pub fn cut_ranges(
             close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
         }
         Ok(())
-    })
+    })?;
+    // The picture over what was cut may be that of the next clip. It came along
+    // with its own sound, over the end of the picture before, which gives way.
+    let mut ends = Vec::new();
+    for events in project.tracks.iter().filter(|track| moved.contains(&track.id)).map(|track| &track.events) {
+        for (event, next) in events.iter().zip(events.iter().skip(1)) {
+            let end = fades.get(&next.id).map(|fade| next.start + *fade);
+            ends.extend(end.filter(|end| event.start < *end && *end < event.end()).map(|end| (event.id, end)));
+        }
+    }
+    ends.into_iter().try_for_each(|(id, end)| resize_end(project, id, end, false))
 }
 
 /// Remove what every track shows between two instants. With `close`, all that
@@ -231,6 +251,36 @@ mod tests {
         }
         remove_range(&mut project, secs(9.0), secs(19.0), false).unwrap();
         assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (19.0, 28.0, 1.0)]);
+    }
+
+    #[test]
+    fn a_silence_next_to_a_cut_leaves_the_pictures_joined_as_they_were() {
+        // The sound of the first clip goes on under the next one, or that of the
+        // next one starts early; the pictures are cut straight, or dissolve.
+        for (cut, silence) in [(12.0, 10.5), (8.0, 8.5)] {
+            for dissolve in [0.0, 0.4] {
+                let (mut project, video) = project_with_track();
+                let voice = project.add_track(TrackKind::Audio, "Voix");
+                let media = project.add_media("prise.mkv", secs(60.0), None, None);
+                for [picture, sound] in [[(0.0, 10.0), (0.0, cut)], [(10.0 - dissolve, 20.0), (cut, 20.0)]] {
+                    let ids = [(video, picture), (voice, sound)].map(|(track, (start, end))| {
+                        let id = add(&mut project, track, start, end - start);
+                        let event = project.event_mut(id).unwrap();
+                        (event.media, event.source_offset) = (Some(media), secs(start));
+                        id
+                    });
+                    group_events(&mut project, &ids).unwrap();
+                }
+                // Another silence before it cuts the first picture in two.
+                let ranges = [(4.0, 5.0), (silence, silence + 1.0)].map(|(from, to)| (secs(from), secs(to)));
+                cut_ranges(&mut project, voice, &ranges, RippleScope::AffectedTracks).unwrap();
+                let next = 8.0 - dissolve;
+                let pictures: Vec<_> = parts(&project, video).iter().map(|(start, end, _)| (*start, *end)).collect();
+                assert_eq!(pictures, [(0.0, 4.0), (4.0, 8.0), (next, 18.0)], "sound until {cut}");
+                let shown = |track| project.track(track).unwrap().events.last().unwrap().source_time_at(secs(15.0));
+                assert_eq!([video, voice].map(shown), [secs(17.0); 2]);
+            }
+        }
     }
 
     #[test]
