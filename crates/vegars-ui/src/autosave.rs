@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use vegars_core::persist::{self, PROJECT_EXTENSION};
+use vegars_core::persist::{self, PersistError, PROJECT_EXTENSION};
 use vegars_core::Project;
 
 use crate::editor::{same_content, Editor};
@@ -155,16 +155,18 @@ impl Autosave {
             (None, Some(file)) => file.clone(),
             (None, None) => free_backup_path(&editor.project.name, fallback_dir?),
         };
-        // Serialising is quick (and needs the project); the disk is not ours to wait for.
-        let json = persist::to_json(&editor.project).ok()?;
         self.backed_up = Some(editor.project.clone());
         self.file = Some(path.clone());
-        let target = path.clone();
+        let (target, project) = (path.clone(), editor.project.clone());
+        // The disk is not ours to wait for, nor those of the media.
         self.writer = Some(thread::spawn(move || {
             if let Some(folder) = target.parent() {
                 std::fs::create_dir_all(folder)?;
             }
-            persist::write_durably(&target, &json)
+            persist::save(&project, &target).map_err(|error| match error {
+                PersistError::Io(error) => error,
+                other => io::Error::other(other),
+            })
         }));
         Some(path)
     }
@@ -309,6 +311,26 @@ mod tests {
         assert_eq!(path, dir.join("film.vrs.bak"));
         assert_eq!(wait_for(&path).tracks.len(), 3);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_backup_moved_with_its_project_finds_the_media() {
+        let dir = temp_dir("moved");
+        let (before, after) = (dir.join("avant"), dir.join("apres"));
+        std::fs::create_dir_all(&before).unwrap();
+        std::fs::write(before.join("rush.mp4"), "a video").unwrap();
+        let mut editor = Editor::default();
+        editor.project.add_media(before.join("rush.mp4"), vegars_core::Time::from_secs(5), None, []);
+        editor.project_path = Some(before.join("film.vrs"));
+        let mut autosave = Autosave::new(Duration::ZERO, Instant::now());
+        autosave.back_up(&editor, None).unwrap();
+        autosave.wait();
+        assert_eq!(autosave.problem(), None);
+        // The drive comes back under another letter.
+        std::fs::rename(&before, &after).unwrap();
+        let restored = persist::load(backup_of(&after.join("film.vrs"))).unwrap();
+        assert!(restored.files().iter().all(|file| file.is_file()), "{:?}", restored.files());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
