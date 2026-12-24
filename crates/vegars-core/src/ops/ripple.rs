@@ -214,7 +214,8 @@ pub(crate) fn with_whole_clips<T>(
         let furthest = |deltas: &mut dyn Iterator<Item = Time>| deltas.max_by_key(|delta| delta.ticks().abs());
         // The other streams of its recording tell. Without any, what starts
         // before all that moved, such as music under several clips, stays, but
-        // for the sound of another device that starts a little before its picture.
+        // for the sound of another device: it starts a little before its picture,
+        // and lasts about as long.
         let streams = furthest(&mut streams.into_values().map(|other| other.delta));
         // Two sounds that were left behind together tell nothing to each other.
         let has_picture = kind == TrackKind::Video || recording().any(|other| other.picture);
@@ -222,7 +223,7 @@ pub(crate) fn with_whole_clips<T>(
             Some(delta) => delta,
             None if start < first => {
                 let mostly =
-                    |other: &Member| shared(other) + shared(other) > (end - start).min(other.end - other.start);
+                    |other: &Member| shared(other) + shared(other) > (end - start).max(other.end - other.start);
                 let theirs = |other: &&Member| other.picture && mostly(other) && near(other.start, start);
                 let deltas = along().filter(|_| kind == TrackKind::Audio).filter(theirs).map(|other| other.delta);
                 deltas.min_by_key(|delta| delta.ticks().abs())?
@@ -1337,6 +1338,18 @@ mod tests {
         insert_event(&mut project, video, spec(10.0, 5.0)).unwrap();
         assert_eq!(clips.map(|id| span(&project, id).0), [0.0, 15.0]);
         assert_eq!(span(&project, music), (0.0, 20.0));
+
+        // Music that starts under a photo and goes on under several clips, together
+        // with the first one.
+        let (mut project, video) = project_with_track();
+        let audio = project.add_track(TrackKind::Audio, "Musique");
+        let [photo, clip, _] =
+            [(0.0, 3.0), (3.0, 10.0), (13.0, 40.0)].map(|(start, length)| add(&mut project, video, start, length));
+        let music = add(&mut project, audio, 1.5, 50.0);
+        group_events(&mut project, &[clip, music]).unwrap();
+        project.auto_ripple = true;
+        delete_events(&mut project, &[photo]).unwrap();
+        assert_eq!([clip, music].map(|id| span(&project, id)), [(0.0, 10.0), (1.5, 51.5)]);
     }
 
     #[test]
