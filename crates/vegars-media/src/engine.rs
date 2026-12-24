@@ -24,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{ErrorKind, FromSample, SampleFormat, SizedSample};
-use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use serde::{Deserialize, Serialize};
 use vegars_core::{AudioSource, Project, Time};
 
@@ -39,6 +39,8 @@ const BLOCK_FRAMES: usize = 256;
 const RING_SECONDS: f64 = 0.08;
 /// How long the mixer waits for the callback to acknowledge a new epoch.
 const EPOCH_TIMEOUT: Duration = Duration::from_millis(250);
+/// All the timeline: what is stretched in advance.
+const WHOLE: (Time, Time) = (Time::ZERO, Time::MAX);
 
 /// State shared between the mixer thread, the callback and the controller.
 #[derive(Default)]
@@ -140,6 +142,13 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 Err(TryRecvError::Empty) => None,
                 Err(TryRecvError::Disconnected) => Some(Command::Shutdown),
             }
+        } else if stretched.is_busy() {
+            // Come back soon to stretch what is left.
+            match commands.recv_timeout(Duration::from_millis(5)) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => Some(Command::Shutdown),
+            }
         } else {
             Some(commands.recv().unwrap_or(Command::Shutdown))
         };
@@ -148,10 +157,6 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 project = Some(new_project);
                 stores = new_stores;
                 sources = stores.iter().map(|(source, store)| (*source, store.snapshot())).collect();
-                // Start stretching right away, playing or not.
-                if let Some(project) = project.as_deref() {
-                    stretched.prepare(project, &sources, false);
-                }
             }
             Some(Command::Play { epoch, from, speed }) => {
                 shared.epoch.store(epoch, Ordering::Release);
@@ -176,6 +181,9 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
         let (Some((from, step, mixed)), Some(project)) = (playing.as_mut(), project.as_deref()) else {
             if playing.is_some() {
                 thread::sleep(Duration::from_millis(2));
+            } else if let Some(project) = project.as_deref() {
+                // Stretch without waiting for playback.
+                stretched.prepare(project, &sources, WHOLE);
             }
             continue;
         };
@@ -189,7 +197,7 @@ fn run_mixer(commands: Receiver<Command>, mut producer: rtrb::Producer<f32>, sha
                 sources.insert(*source, store.snapshot());
             }
         }
-        stretched.prepare(project, &sources, false);
+        stretched.prepare(project, &sources, WHOLE);
         let position = *from + *step * *mixed as f64;
         mixer.mix(project, &sources, Some(&stretched), position, *step, &mut block);
         if let Ok(mut chunk) = producer.write_chunk(block.len()) {

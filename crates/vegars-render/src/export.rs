@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use vegars_core::{AudioSource, FrameRate, MediaId, Project, Time};
 use vegars_media::mixer::{Mixer, Sources, StretchCache};
@@ -285,7 +286,14 @@ fn render_to_file(
     let sources: Sources = request.audio.iter().map(|(source, store)| (*source, store.snapshot())).collect();
     // The export waits for every stretched sound: nothing is approximated.
     let mut stretched = StretchCache::default();
-    stretched.prepare(&request.project, &sources, true);
+    // The limiter listens a little further than the range.
+    let margin = Time::from_secs(1);
+    let heard = (request.range.0 - margin, request.range.1 + margin);
+    stretched.prepare(&request.project, &sources, heard);
+    while stretched.is_busy() {
+        thread::sleep(Duration::from_millis(5));
+        stretched.prepare(&request.project, &sources, heard);
+    }
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
     let sound_start = loudness::whole_sample(start);
@@ -410,7 +418,7 @@ impl Drop for ExportJob {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use vegars_core::{ops, Channels, EventContent, EventSpec, TrackKind};
     use vegars_media::encoders::FALLBACK;
