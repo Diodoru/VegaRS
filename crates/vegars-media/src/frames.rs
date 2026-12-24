@@ -31,6 +31,8 @@ const AHEAD: i64 = 12;
 /// In reverse, how far back a refill decodes: going back means decoding a
 /// whole run of frames forward from a key frame, so it is done in batches.
 const REVERSE_BATCH: i64 = 48;
+/// Videos that can be on screen together with their frames all kept ready.
+const SHARE: usize = 2;
 /// How far from the requested frame a substitute may be, in frames.
 const NEAREST: i64 = 6;
 /// Default memory budget of the cache.
@@ -119,6 +121,22 @@ impl Store {
         let closest = before.into_iter().chain(after).min_by_key(|(distance, _)| *distance);
         let (_, start) = closest.filter(|(distance, _)| *distance <= reach)?;
         self.get(path, start)
+    }
+
+    /// The first index from `first` to `last` whose frame is not there. Those that
+    /// are will soon be needed: they are the last to leave, the closest one last
+    /// of all.
+    fn first_missing(&mut self, path: &Arc<Path>, first: i64, last: i64) -> Option<i64> {
+        let mut found = Vec::new();
+        let mut index = first;
+        while let Some(frame) = self.peek(path, index).filter(|_| index <= last) {
+            found.push(frame.index);
+            index = frame.end;
+        }
+        for start in found.into_iter().rev() {
+            self.touch(&(Arc::clone(path), start));
+        }
+        (index <= last).then_some(index)
     }
 
     fn remove(&mut self, (path, index): &Key) {
@@ -394,15 +412,8 @@ fn decode_loop(
     wake_ui();
 
     let key_path: Arc<Path> = Arc::from(path);
-    // The first index from `first` to `last` whose frame is not there.
-    let missing = |first: i64, last: i64| {
-        let store = lock(&shared.store);
-        let mut index = first;
-        while let Some(frame) = store.peek(&key_path, index).filter(|_| index <= last) {
-            index = frame.end;
-        }
-        (index <= last).then_some(index)
-    };
+    // The last frame decoded, for its size.
+    let mut frame_bytes = 0;
     let mut seen = 0;
 
     loop {
@@ -420,7 +431,11 @@ fn decode_loop(
         };
 
         let (first, last, refill_from) = window(target, reverse, stream.step);
-        let Some(first_missing) = missing(first, last) else { continue };
+        // No more than what the store can hold along with other videos.
+        let room = lock(&shared.store).budget.checked_div(frame_bytes * SHARE).map_or(AHEAD, |frames| frames as i64);
+        let ahead = room.clamp(2, AHEAD) * stream.step;
+        let (first, last) = if reverse { (first.max(target - ahead), last) } else { (first, last.min(target + ahead)) };
+        let Some(first_missing) = lock(&shared.store).first_missing(&key_path, first, last) else { continue };
         let mut index = if reverse { refill_from.min(first_missing) } else { first_missing };
         while index <= last {
             let mut store_frame = |frame: &Arc<VideoFrame>| {
@@ -428,6 +443,7 @@ fn decode_loop(
             };
             let reached = match reader.read_to(index, &mut store_frame) {
                 Ok(Some(frame)) => {
+                    frame_bytes = frame.byte_size();
                     lock(&shared.store).restore(&key_path, &frame);
                     frame.end
                 }
@@ -639,6 +655,21 @@ mod tests {
         // A frame larger than the whole budget still gets in, alone.
         store.insert(&path, &blank(9, 1000));
         assert_eq!((store.frames[&path].len(), store.bytes), (1, 1000));
+    }
+
+    #[test]
+    fn frames_decoded_ahead_are_still_there_when_they_are_shown() {
+        // Two videos in 4K: 43 of their frames fit.
+        let paths = ["a.mp4", "b.mp4"].map(|name| Arc::<Path>::from(Path::new(name)));
+        let mut store = Store::new(4300);
+        for target in 0..300 {
+            for path in &paths {
+                assert!(target == 0 || store.get(path, target).is_some(), "frame {target}");
+                while let Some(missing) = store.first_missing(path, target, target + AHEAD) {
+                    store.insert(path, &blank(missing, 100));
+                }
+            }
+        }
     }
 
     #[test]

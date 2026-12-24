@@ -597,3 +597,19 @@ fn the_picture_of_another_file_does_not_stand_in() {
     assert!(close(shown(&source("b/plan.mp4"), &[]), [0.0; 3]));
     assert!(close(shown(&first, &[]), [0.0; 3]), "it is gone for good");
 }
+
+#[test]
+fn memory_does_not_grow_with_the_number_of_media() {
+    let Some((device, queue)) = device() else { return };
+    let mut compositor = Compositor::new(device, queue);
+    compositor.resize(16, 16);
+    // Photos of 64 MB each.
+    let photos: Vec<_> =
+        (0..12).map(|_| frame(4096, 4096, PixelLayout::Rgba, vec![vec![0; 4096 * 4096 * 4]])).collect();
+    for (index, photo) in photos.iter().enumerate() {
+        let mut frames = Frames(HashMap::from([(MediaId(index as u64), Arc::clone(photo))]));
+        compositor.render(&Scene { tracks: vec![track(vec![media(index as u64)])] }, &mut frames, 1.0);
+    }
+    let kept = photos.iter().filter(|photo| Arc::strong_count(photo) > 1).count();
+    assert!((1..=8).contains(&kept), "{kept} photos kept");
+}

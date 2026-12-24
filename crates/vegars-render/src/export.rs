@@ -90,8 +90,11 @@ pub struct ExportRequest {
 impl ExportRequest {
     /// Number of video frames the export will write.
     pub fn frame_count(&self) -> u64 {
-        let seconds = (self.range.1 - self.range.0).as_secs_f64().max(0.0);
-        (seconds * self.settings.frame_rate.as_f64()).ceil() as u64
+        // In whole numbers: one more would show what comes after the range.
+        let length = (self.range.1 - self.range.0).max(Time::ZERO);
+        let whole = length.to_frames(self.settings.frame_rate);
+        let covers_all = Time::from_frames(whole, self.settings.frame_rate) >= length;
+        (whole + i64::from(!covers_all)).max(0) as u64
     }
 }
 
@@ -459,6 +462,27 @@ mod tests {
         let failed = guarded::<()>(|| panic!("la carte {}", "graphique"));
         assert_eq!(failed, Err("erreur inattendue : la carte graphique".to_owned()));
         assert_eq!(guarded::<()>(|| panic!("simple")), Err("erreur inattendue : simple".to_owned()));
+    }
+
+    #[test]
+    fn a_range_of_whole_frames_gives_as_many() {
+        let mut request = request("count.mp4");
+        for rate in FrameRate::STANDARD {
+            request.settings.frame_rate = rate;
+            for start in [Time::ZERO, Time::from_frames(1234, rate)] {
+                for count in 0..3000 {
+                    request.range = (start, start + Time::from_frames(count, rate));
+                    // From one frame to another, wherever they are.
+                    let to = Time::from_frames(start.to_frames(rate) + count, rate);
+                    assert_eq!(request.frame_count(), count as u64, "{count} at {rate:?}");
+                    request.range = (start, to);
+                    assert_eq!(request.frame_count(), count as u64, "{count} at {rate:?} from {start:?}");
+                }
+            }
+            // A part of a frame needs one.
+            request.range = (Time::ZERO, Time::from_frames(10, rate) + Time::from_millis(5));
+            assert_eq!(request.frame_count(), 11);
+        }
     }
 
     #[test]

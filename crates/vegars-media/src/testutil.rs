@@ -264,3 +264,13 @@ pub fn make_test_video(name: &str, seconds: f64) -> Option<PathBuf> {
         .ok()?;
     status.success().then_some(path)
 }
+
+/// A picture of the `source` filter, in the pixel format `format`.
+pub fn make_picture(name: &str, source: &str, format: &str) -> Option<PathBuf> {
+    run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-frames:v", "1", "-pix_fmt", format])
+}
+
+/// A video of the `source` filter, encoded with the arguments `coding`.
+pub fn make_coded_video(name: &str, source: &str, coding: &[&str]) -> Option<PathBuf> {
+    run_ffmpeg(name, &[&["-f", "lavfi", "-i", source], coding].concat())
+}

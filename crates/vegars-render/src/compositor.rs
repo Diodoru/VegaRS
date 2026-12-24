@@ -43,6 +43,21 @@ const LUMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::R8Unorm;
 const CHROMA_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg8Unorm;
 /// Uploaded frames kept on the GPU, most recently used last.
 const FRAME_TEXTURES: usize = 16;
+/// Memory these frames can take, in bytes. The last one is always kept.
+const FRAME_BYTES: usize = 512 * 1024 * 1024;
+/// Memory for the last frame of each media, in bytes.
+const LAST_BYTES: usize = 256 * 1024 * 1024;
+
+/// Take out the first of `frames` until they fit in `budget`, or one is left.
+fn trim_to<T>(frames: &mut Vec<T>, budget: usize, frame: impl Fn(&T) -> &Arc<VideoFrame>) {
+    let mut bytes: usize = frames.iter().map(|entry| frame(entry).byte_size()).sum();
+    let mut extra = 0;
+    while bytes > budget && extra + 1 < frames.len() {
+        bytes -= frame(&frames[extra]).byte_size();
+        extra += 1;
+    }
+    frames.drain(..extra);
+}
 /// Rasterised titles kept on the GPU.
 const TEXT_TEXTURES: usize = 8;
 /// Taps on each side of the centre in the blur shader.
@@ -196,8 +211,9 @@ pub struct Compositor {
     /// Uploaded frames, keyed by the address of the frame they hold alive.
     frames: Vec<(Arc<VideoFrame>, Arc<Picture>)>,
     texts: Vec<(TextSpec, Arc<Picture>)>,
-    /// Last frame drawn for each media, shown while the next one is decoding.
-    last: HashMap<MediaId, Arc<VideoFrame>>,
+    /// Last frame drawn for each media, shown while the next one is decoding;
+    /// most recently used last.
+    last: Vec<(MediaId, Arc<VideoFrame>)>,
     /// The media these frames are from.
     media: Vec<Arc<MediaSource>>,
 }
@@ -344,7 +360,7 @@ impl Compositor {
             targets: None,
             frames: Vec::new(),
             texts: Vec::new(),
-            last: HashMap::new(),
+            last: Vec::new(),
             media: Vec::new(),
         };
         compositor.resize(16, 16);
@@ -482,6 +498,7 @@ impl Compositor {
         if self.frames.len() > FRAME_TEXTURES {
             self.frames.remove(0);
         }
+        trim_to(&mut self.frames, FRAME_BYTES, |(frame, _)| frame);
         picture
     }
 
@@ -623,7 +640,7 @@ impl Compositor {
         }
         let known = &self.media;
         let path = |media: &[Arc<MediaSource>], id| media.iter().find(|m| m.id == id).map(|m| m.path.clone());
-        self.last.retain(|id, _| path(media, *id).is_some_and(|new| path(known, *id) == Some(new)));
+        self.last.retain(|(id, _)| path(media, *id).is_some_and(|new| path(known, *id) == Some(new)));
         self.media = media.to_vec();
     }
 
@@ -657,10 +674,12 @@ impl Compositor {
             LayerContent::Media { media, source, reversed, turns } => {
                 let frame = match frames.frame(*media, *source, *reversed) {
                     Some(frame) => {
-                        self.last.insert(*media, Arc::clone(&frame));
+                        self.last.retain(|(id, _)| id != media);
+                        self.last.push((*media, Arc::clone(&frame)));
+                        trim_to(&mut self.last, LAST_BYTES, |(_, frame)| frame);
                         frame
                     }
-                    None => self.last.get(media).cloned()?,
+                    None => self.last.iter().find(|(id, _)| id == media).map(|(_, frame)| Arc::clone(frame))?,
                 };
                 let picture = self.frame_picture(&frame);
                 params.row0[3] = picture.mode;
