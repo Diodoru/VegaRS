@@ -1015,8 +1015,28 @@ mod tests {
     }
 
     #[test]
+    fn a_level_of_a_wheel_keeps_its_tint() {
+        let mut tab = Driven::new(|event| event.fx.wheels.gain = [1.2, 1.1, 1.0]);
+        let is_tinted = |tab: &Driven| {
+            let [red, green, blue] = tab.event().fx.wheels.gain;
+            (red - green - 0.1).abs() < 1e-3 && (green - blue - 0.1).abs() < 1e-3
+        };
+        tab.write(tab.numbers[13].center(), "0,95");
+        assert!(is_tinted(&tab) && (tab.event().fx.wheels.gain[1] - 0.95).abs() < 1e-3);
+        // To the end and back.
+        let [start, middle] = [0.0, 0.5].map(|x| tab.rails[13].lerp_inside(vec2(x, 0.5)));
+        tab.button(middle, true);
+        tab.frame(vec![Input::PointerMoved(start)]);
+        assert!(!is_tinted(&tab));
+        tab.button(middle, false);
+        assert!(is_tinted(&tab));
+        assert_eq!(tab.steps(), 2);
+    }
+
+    #[test]
     fn a_number_is_an_undo_step_once_it_is_typed() {
-        let mut tab = Driven::new(|_| {});
+        // Balances whose level is not exactly the number shown.
+        let mut tab = Driven::new(|event| event.fx.wheels.gain = [1.2, 1.1, 1.0]);
         for (index, (name, get)) in SLIDERS.iter().enumerate() {
             let before = tab.editor.project.clone();
             tab.click(tab.numbers[index].center());
