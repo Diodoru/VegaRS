@@ -348,6 +348,14 @@ fn index_rate(average: Rational, finest: Rational) -> Rational {
     }
 }
 
+/// The usual rate that `rate` stands for. Matroska gives 19001/317 for 59.94: too
+/// fast by a hair, which adds up along a recording.
+fn exact_rate(rate: Rational) -> Rational {
+    let is_exact = |usual: &&FrameRate| (usual.as_f64() / as_f64(rate) - 1.0).abs() < 1e-7;
+    let exact = FrameRate::STANDARD.iter().find(is_exact);
+    exact.map_or(rate, |usual| Rational::new(usual.num as i32, usual.den as i32))
+}
+
 /// Index of the frame shown at `time`, for frames numbered at `frame_rate`.
 pub(crate) fn index_at(time: Time, frame_rate: f64, still: bool) -> i64 {
     if still {
@@ -386,7 +394,7 @@ impl VideoReader {
         let (stream, parameters, time_base, start, frame_rate, step, turns) = {
             let stream = input.streams().best(Type::Video).ok_or_else(|| MediaError::NoVideo(path.to_owned()))?;
             let average = stream.avg_frame_rate();
-            let rate = index_rate(average, stream.rate());
+            let rate = exact_rate(index_rate(average, stream.rate()));
             // Without an average, as browsers record, that of most videos.
             let usual = if as_f64(average) > 0.0 { as_f64(average) } else { as_f64(rate).min(30.0) };
             let step = (as_f64(rate) / usual).round().clamp(1.0, f64::from(FINEST_RATE)) as i64;
@@ -987,6 +995,15 @@ mod tests {
         // Constant ones that few videos have, also as copied to MKV.
         for rare in [(48_000, 1001), (7001, 146), (90_000, 1001), (55, 1)] {
             assert_eq!(rate(rare, rare), rare);
+        }
+    }
+
+    #[test]
+    fn a_rate_rounded_by_its_container_is_the_usual_one() {
+        let exact = |num, den| exact_rate(Rational::new(num, den));
+        assert_eq!(exact(19_001, 317), Rational::new(60_000, 1001));
+        for (num, den) in [(60_000, 1001), (30_000, 1001), (25, 1), (240, 1), (7001, 146), (2997, 100)] {
+            assert_eq!(exact(num, den), Rational::new(num, den));
         }
     }
 
