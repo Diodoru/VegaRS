@@ -95,10 +95,11 @@ impl Time {
         self.0 as f64 / TICKS_PER_SECOND as f64
     }
 
-    /// Start time of frame number `frames` at `rate`.
+    /// Start time of frame number `frames` at `rate`: the first tick that is in
+    /// this frame, at the rates whose frames are not a whole number of ticks.
     pub fn from_frames(frames: i64, rate: FrameRate) -> Self {
         let (mul, div) = rate.ticks_per_frame_terms();
-        Self((i128::from(frames) * mul).div_euclid(div) as i64)
+        Self(-(i128::from(-frames) * mul).div_euclid(div) as i64)
     }
 
     /// Index of the frame containing this time (floor).
@@ -197,6 +198,24 @@ mod tests {
         }
         // 30000 frames at 29.97 fps last exactly 1001 seconds.
         assert_eq!(Time::from_frames(30_000, rate), Time::from_secs(1001));
+    }
+
+    #[test]
+    fn a_frame_starts_inside_itself_at_any_rate() {
+        for (num, den) in [(283, 10), (45_123, 1000), (27, 1), (165, 1), (2997, 100), (25, 1), (60_000, 1001)] {
+            let rate = FrameRate::new(num, den);
+            for frame in -200..2000 {
+                let time = Time::from_frames(frame, rate);
+                assert_eq!(time.to_frames(rate), frame, "at {rate:?}");
+                assert_eq!((time - Time::from_ticks(1)).to_frames(rate), frame - 1, "at {rate:?}");
+                assert_eq!(time.snap_to_frame(rate), time, "at {rate:?}");
+                // The frames of a range, counted from its start.
+                for start in [1000, 1001, 1234] {
+                    let inside = Time::from_frames(start, rate) + time;
+                    assert_eq!(inside.to_frames(rate), start + frame, "from {start} at {rate:?}");
+                }
+            }
+        }
     }
 
     #[test]
