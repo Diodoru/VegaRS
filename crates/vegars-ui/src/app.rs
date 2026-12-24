@@ -1,5 +1,6 @@
 //! The application: menu bar, toolbar, docked workspace and status bar.
 
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,7 @@ use crate::config::{self, ConfigStore, UserConfig, LAYOUT_SLOTS};
 use crate::dock::{self, Panels, Tab};
 use crate::editor::{Editor, Leave};
 use crate::import::{MediaDrag, Part};
+use crate::imports::is_project;
 use crate::logs;
 use crate::panels::explorer::ExplorerState;
 use crate::preview_gpu::PreviewRenderer;
@@ -72,6 +74,8 @@ pub struct VegarsApp {
     collecting: bool,
     /// The question about the backups left by a crash.
     recovery: RecoveryDialog,
+    /// Files VegaRS was started with, until the work left by a crash is dealt with.
+    to_open: Vec<PathBuf>,
     /// The audio outputs, listed when their menu opens.
     outputs: Option<Vec<OutputDevice>>,
     /// Tells other VegaRS windows that this one is running.
@@ -79,7 +83,8 @@ pub struct VegarsApp {
 }
 
 impl VegarsApp {
-    pub fn new(creation: &eframe::CreationContext<'_>) -> Self {
+    /// The window, to be shown with `to_open` in it.
+    pub fn new(creation: &eframe::CreationContext<'_>, to_open: Vec<PathBuf>) -> Self {
         theme::apply(&creation.egui_ctx);
         let mut editor = Editor::default();
         if let Some(dir) = config::cache_dir() {
@@ -126,7 +131,11 @@ impl VegarsApp {
         let instance = recovery::lock_instance(config_dir.as_deref());
         let mut recovery = RecoveryDialog::default();
         if instance.is_some() {
-            recovery.ask(recovery::left_behind(config.last_project.as_deref(), config_dir.as_deref()));
+            // The backup of the last project is offered when that one is opened
+            // again: another may be wanted now.
+            let given = to_open.iter().any(|file| is_project(file) && file.is_file());
+            let last = config.last_project.as_deref().filter(|_| !given);
+            recovery.ask(recovery::left_behind(last, config_dir.as_deref()));
         }
         // Restore the panels as they were left, if that layout is still valid.
         let layout = config.layout.as_deref().and_then(dock::layout_from_text);
@@ -147,6 +156,7 @@ impl VegarsApp {
             allow_close: false,
             properties: ProjectDialog::default(),
             recovery,
+            to_open,
             collector: Collector::default(),
             collecting: false,
             outputs: None,
@@ -286,6 +296,8 @@ impl VegarsApp {
     /// Ask about the backups left by a crash, and act on the answer.
     fn recover(&mut self, ctx: &egui::Context, now: Instant) {
         let Some((backup, choice)) = self.recovery.ui(ctx) else { return };
+        // What waited for the answer goes on.
+        ctx.request_repaint();
         match choice {
             Choice::Restore => {
                 if self.editor.restore_backup(&backup.file, backup.project, now) {
@@ -626,23 +638,10 @@ impl VegarsApp {
         }
     }
 
-    /// Files dropped on the window from the system: a project file is
-    /// opened, media files are imported and placed from the cursor on.
+    /// Files dropped on the window from the system.
     fn handle_dropped_files(&mut self, ctx: &egui::Context) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        let mut media = Vec::new();
-        for path in dropped.iter().map(|file| file.path().to_owned()) {
-            if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION)) {
-                self.editor.leave_request = Some(Leave::Open(path));
-            } else if crate::subtitles::is_subtitles(&path) {
-                self.editor.import_subtitles(&path);
-            } else {
-                media.push(path);
-            }
-        }
-        if !media.is_empty() {
-            self.editor.import_in_sequence(media, self.editor.cursor);
-        }
+        self.editor.open_files(dropped.iter().map(|file| file.path().to_owned()).collect());
     }
 
     /// Name of the media file being dragged, next to the pointer.
@@ -765,6 +764,9 @@ impl eframe::App for VegarsApp {
                 self.file_action(action);
             }
             self.handle_dropped_files(&ctx);
+            if !self.to_open.is_empty() {
+                self.editor.open_files(std::mem::take(&mut self.to_open));
+            }
         }
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, now));
@@ -845,8 +847,8 @@ impl VegarsApp {
     }
 }
 
-/// Open the VegaRS window and run until it is closed.
-pub fn run() -> Result<(), String> {
+/// Open the VegaRS window, with `files` in it, and run until it is closed.
+pub fn run(files: Vec<PathBuf>) -> Result<(), String> {
     logs::start(config::log_dir());
     let options = eframe::NativeOptions {
         // The preview monitor will sample a wgpu texture directly (phase 4).
@@ -857,7 +859,7 @@ pub fn run() -> Result<(), String> {
             .with_min_inner_size([960.0, 600.0]),
         ..Default::default()
     };
-    eframe::run_native("VegaRS", options, Box::new(|creation| Ok(Box::new(VegarsApp::new(creation)))))
+    eframe::run_native("VegaRS", options, Box::new(|creation| Ok(Box::new(VegarsApp::new(creation, files)))))
         .map_err(|error| error.to_string())
 }
 
