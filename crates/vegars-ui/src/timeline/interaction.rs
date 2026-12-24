@@ -7,7 +7,7 @@
 
 use std::collections::HashSet;
 
-use egui::{Modifiers, Pos2};
+use egui::{Modifiers, Pos2, Vec2};
 use vegars_core::{Edit, EditError, EnvelopePoint, Event, EventId, Project, Time, TrackKind};
 
 use super::envelope::{self, EnvelopeHit};
@@ -17,7 +17,7 @@ use super::layout::Layout;
 use super::markers::{self, MarkHit, Part};
 use super::track_envelope;
 use super::velocity;
-use crate::editor::{Editor, Peek};
+use crate::editor::{same_content, Editor, Peek};
 use crate::snap;
 
 #[derive(Clone, Debug)]
@@ -51,7 +51,9 @@ enum Drag {
     },
     /// Rubber-band selection of every event the rectangle touches.
     Marquee {
-        origin: Pos2,
+        /// Time and height in the list of tracks where it starts: the view can
+        /// scroll meanwhile.
+        origin: (Time, f32),
         /// Selection to extend (`Ctrl` held when the drag started).
         base: Vec<EventId>,
     },
@@ -59,7 +61,8 @@ enum Drag {
     Level {
         id: EventId,
         track_index: usize,
-        /// Level under the pointer when the drag started.
+        /// Level under the pointer when the drag started. The line can be a few
+        /// pixels away.
         grab_level: f32,
     },
     /// Dragging a keyframe of the level envelope.
@@ -75,6 +78,8 @@ enum Drag {
         part: EnvelopeHit,
         /// Velocity under the pointer when the drag started.
         grab_value: f32,
+        /// Height from a constant velocity to the pointer when the drag started.
+        grab_offset: f32,
     },
     /// Dragging the envelope of a track, or one of its points.
     TrackEnvelope {
@@ -92,9 +97,53 @@ enum Drag {
     },
 }
 
+impl Drag {
+    /// Whether it only selects events or a time: it edits nothing.
+    fn only_selects(&self) -> bool {
+        matches!(self, Drag::Marquee { .. } | Drag::TimeSelect { .. })
+    }
+
+    /// Whether what is held is the same, at the same place, in both projects.
+    fn holds_the_same(&self, before: &Project, now: &Project) -> bool {
+        let ids = match self {
+            Drag::Move { moving, .. } => moving.clone(),
+            Drag::Slip { ids, .. } => ids.iter().copied().collect(),
+            Drag::Edge { id, .. }
+            | Drag::Fade { id, .. }
+            | Drag::Level { id, .. }
+            | Drag::EnvelopePoint { id, .. }
+            | Drag::Velocity { id, .. } => HashSet::from([*id]),
+            Drag::TrackEnvelope { hit, .. } => {
+                let [before, now] = [before, now].map(|project| {
+                    let envelope = project.track(hit.track).and_then(|track| track.envelope(hit.kind));
+                    (project.track_index(hit.track), envelope)
+                });
+                return before == now;
+            }
+            Drag::Mark { hit, .. } => return hit.mark.span(before) == hit.mark.span(now),
+            Drag::Marquee { .. } | Drag::TimeSelect { .. } => return true,
+        };
+        placed_events(before, &ids).eq(placed_events(now, &ids))
+    }
+}
+
+/// The events of `ids`, each with the position of its track.
+fn placed_events<'a>(project: &'a Project, ids: &'a HashSet<EventId>) -> impl Iterator<Item = (usize, &'a Event)> + 'a {
+    let events =
+        project.tracks.iter().enumerate().flat_map(|(index, track)| track.events.iter().map(move |e| (index, e)));
+    events.filter(|(_, event)| ids.contains(&event.id))
+}
+
 #[derive(Default)]
 pub struct Interaction {
     drag: Option<Drag>,
+    /// The project as it was when the drag began.
+    began_on: Option<Project>,
+    /// Where the button was pressed, until the pointer moves.
+    pressed_at: Option<Pos2>,
+    /// From the keyframe being dragged to the pointer. It is kept: a keyframe
+    /// grabbed beside its centre must not jump.
+    keyframe_offset: Vec2,
     /// Edit that will be committed if the drag ends now.
     pending: Option<Edit>,
     /// Project with the pending edit applied, for painting.
@@ -177,6 +226,8 @@ impl Interaction {
     /// - on an event: move, trim, fade or level, depending on the zone.
     pub fn begin(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         self.cancel();
+        self.began_on = Some(editor.project.clone());
+        self.pressed_at = Some(pos);
         if let Some(hit) = markers::hit(&editor.project, layout, &editor.view, pos) {
             let Some((start, end)) = hit.mark.span(&editor.project) else { return };
             let grabbed = if hit.part == Part::End { end } else { start };
@@ -193,14 +244,18 @@ impl Interaction {
         let envelope = track_envelope::hit(&editor.project, layout, &editor.view, pos);
         if let Some(hit) = envelope.filter(|_| editor.show_envelopes && !modifiers.shift) {
             let grab_value = track_envelope::value_under(editor, layout, hit.track, hit.kind, pos.y).unwrap_or(0.0);
+            let keyframe = track_envelope::point_position(editor, layout, hit);
+            self.keyframe_offset = keyframe.map_or(Vec2::ZERO, |at| pos - at);
             self.drag = Some(Drag::TrackEnvelope { hit, grab_value });
             return;
         }
+        let grab_time = layout.x_to_time(&editor.view, pos.x);
         let hit = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes);
         let Some(hit) = hit.filter(|_| !modifiers.shift) else {
             let base = if modifiers.command { editor.selection().to_vec() } else { Vec::new() };
             editor.set_selection(base.clone());
-            self.drag = Some(Drag::Marquee { origin: pos, base });
+            let origin = (grab_time, pos.y - layout.tracks.top() + editor.view.scroll_y);
+            self.drag = Some(Drag::Marquee { origin, base });
             return;
         };
         let Some(event) = editor.project.event(hit.event) else { return };
@@ -217,7 +272,6 @@ impl Interaction {
                 // The one that is held first: it tells which tracks are for it.
                 let others = editor.selection().iter().copied().filter(|id| *id != hit.event);
                 let ids: Vec<EventId> = std::iter::once(hit.event).chain(others).collect();
-                let grab_time = layout.x_to_time(&editor.view, pos.x);
                 if modifiers.alt {
                     Drag::Slip { ids, grab_time }
                 } else {
@@ -236,15 +290,25 @@ impl Interaction {
             Zone::RightEdge => Drag::Edge { id: hit.event, left: false },
             Zone::FadeIn => Drag::Fade { id: hit.event, fade_in: true },
             Zone::FadeOut => Drag::Fade { id: hit.event, fade_in: false },
-            Zone::EnvelopePoint(index) => Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index },
+            Zone::EnvelopePoint(index) => {
+                let Some((area, max_level, event)) = plot(editor, layout, hit.event, hit.track_index) else { return };
+                let keyframes = envelope::point_positions(layout, &editor.view, event, area, max_level);
+                self.keyframe_offset = keyframes.get(index).map_or(Vec2::ZERO, |at| pos - *at);
+                Drag::EnvelopePoint { id: hit.event, track_index: hit.track_index, index }
+            }
             Zone::Velocity(part) => {
-                let grab_value = plot(editor, layout, hit.event, hit.track_index)
-                    .map_or(1.0, |(area, ..)| velocity::y_to_value(area, pos.y));
-                Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value }
+                let Some((area, _, event)) = plot(editor, layout, hit.event, hit.track_index) else { return };
+                let grab_value = velocity::y_to_value(area, pos.y);
+                let line = event.velocity.first().map_or(pos.y, |first| velocity::value_to_y(area, first.value));
+                let grab_offset = pos.y - line;
+                let keyframe = velocity::points(layout, &editor.view, event, area)
+                    .find(|(index, _)| part == EnvelopeHit::Point(*index));
+                self.keyframe_offset = keyframe.map_or(Vec2::ZERO, |(_, at)| pos - at);
+                Drag::Velocity { id: hit.event, track_index: hit.track_index, part, grab_value, grab_offset }
             }
             Zone::EnvelopeLine => {
                 let grab_level = plot(editor, layout, hit.event, hit.track_index)
-                    .map_or(1.0, |(area, max_level, _)| envelope::y_to_level(area, pos.y, max_level));
+                    .map_or(1.0, |(area, max_level, _)| envelope::unclamped_level(area, pos.y, max_level));
                 Drag::Level { id: hit.event, track_index: hit.track_index, grab_level }
             }
         });
@@ -253,6 +317,17 @@ impl Interaction {
     /// Follow the pointer during a drag.
     pub fn update(&mut self, editor: &mut Editor, layout: &Layout, pos: Pos2, modifiers: Modifiers) {
         let Some(drag) = self.drag.clone() else { return };
+        if self.is_outdated(&drag, editor) {
+            self.cancel();
+            return;
+        }
+        // A long press is a drag for egui, even if the pointer does not move:
+        // what was pressed a few pixels off its line or its edge must not jump.
+        if self.pressed_at == Some(pos) && !drag.only_selects() {
+            return;
+        }
+        self.pressed_at = None;
+        let pos = pos - self.keyframe_offset;
         let pointer_time = layout.x_to_time(&editor.view, pos.x);
         self.snap_line = None;
         self.level_readout = None;
@@ -260,13 +335,15 @@ impl Interaction {
         let edit = match drag {
             Drag::Level { id, track_index, grab_level } => {
                 let Some((area, max_level, event)) = plot(editor, layout, id, track_index) else { return };
-                let level = envelope::y_to_level(area, pos.y, max_level);
-                let kind = editor.project.tracks[track_index].kind;
+                let level = envelope::unclamped_level(area, pos.y, max_level);
                 if event.envelope.is_empty() {
-                    self.level_readout = Some(format_level(kind, level));
-                    Edit::SetEventGain { ids: vec![id], gain: level }
+                    // The line stays as far from the pointer as it was grabbed.
+                    let gain = (event.gain + (level - grab_level)).clamp(0.0, max_level);
+                    self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, gain));
+                    Edit::SetEventGain { ids: vec![id], gain }
                 } else {
-                    Edit::OffsetEnvelope { id, delta: level - grab_level }
+                    let delta = level.clamp(0.0, max_level) - grab_level.clamp(0.0, max_level);
+                    Edit::OffsetEnvelope { id, delta }
                 }
             }
             Drag::EnvelopePoint { id, track_index, index } => {
@@ -277,7 +354,7 @@ impl Interaction {
                 self.level_readout = Some(format_level(editor.project.tracks[track_index].kind, value));
                 Edit::SetEnvelopePoint { id, index: Some(index), point: EnvelopePoint { time, value, curve } }
             }
-            Drag::Velocity { id, track_index, part, grab_value } => {
+            Drag::Velocity { id, track_index, part, grab_value, grab_offset } => {
                 let Some((area, _, event)) = plot(editor, layout, id, track_index) else { return };
                 let value = velocity::y_to_value(area, pos.y);
                 match part {
@@ -289,7 +366,9 @@ impl Interaction {
                     }
                     EnvelopeHit::Line => {
                         let delta = if let [only] = event.velocity.as_slice() {
-                            // A constant speed goes right under the pointer.
+                            // A constant speed stays as far from the pointer as it
+                            // was grabbed, and goes to the remarkable ones.
+                            let value = velocity::y_to_value(area, pos.y - grab_offset);
                             self.level_readout = Some(velocity::value_text(value));
                             value - only.value
                         } else {
@@ -327,14 +406,21 @@ impl Interaction {
                 let rate = editor.project.settings.frame_rate;
                 Edit::Slip { ids, delta: (pointer_time - grab_time).snap_to_frame(rate) }
             }
-            Drag::Marquee { origin, base } => {
-                let rect = egui::Rect::from_two_pos(origin, pos);
+            Drag::Marquee { origin: (time, height), base } => {
+                let origin = Pos2::new(
+                    layout.time_to_x(&editor.view, time),
+                    layout.tracks.top() - editor.view.scroll_y + height,
+                );
+                // Nothing behind the headers or the ruler: it could not be seen.
+                let rect = egui::Rect::from_two_pos(origin, layout.tracks.clamp(pos));
                 self.marquee = Some(rect.intersect(layout.tracks));
-                let mut selected = base;
+                // An undo may have taken away some of those selected before.
+                let mut others: HashSet<EventId> = editor.project.all_events().map(|event| event.id).collect();
+                let mut selected: Vec<EventId> = base.into_iter().filter(|id| others.remove(id)).collect();
                 for (index, track) in editor.project.tracks.iter().enumerate() {
                     for event in &track.events {
                         let touched = layout.event_rect(&editor.view, index, event).intersects(rect);
-                        if touched && !selected.contains(&event.id) {
+                        if touched && others.contains(&event.id) {
                             selected.push(event.id);
                         }
                     }
@@ -448,6 +534,16 @@ impl Interaction {
         }
     }
 
+    /// Whether the project changed under the drag, which must be given up: what
+    /// it holds is no longer where it was, or an undo was made that its own edit
+    /// would keep from being redone. The rest can change meanwhile: files are
+    /// imported, markers are added...
+    fn is_outdated(&self, drag: &Drag, editor: &Editor) -> bool {
+        let changed = self.began_on.as_ref().filter(|before| !same_content(before, &editor.project));
+        let Some(before) = changed.filter(|_| !drag.only_selects()) else { return false };
+        editor.redo_label().is_some() || !drag.holds_the_same(before, &editor.project)
+    }
+
     /// Where something of `length` dragged to `desired` starts: whichever of
     /// its ends is the closest to a target sticks to it.
     fn snap_start(&mut self, editor: &Editor, desired: Time, length: Time, targets: &[Time]) -> Time {
@@ -522,16 +618,14 @@ mod tests {
         (editor, layout)
     }
 
+    fn spec(start: f64, length: f64) -> EventSpec {
+        let (start, length) = (secs(start), secs(length));
+        EventSpec { name: "clip".into(), media: None, start, length, source_offset: Time::ZERO }
+    }
+
     fn add(editor: &mut Editor, track_index: usize, start: f64, length: f64) -> EventId {
         let track = editor.project.tracks[track_index].id;
-        let spec = EventSpec {
-            name: "clip".into(),
-            media: None,
-            start: secs(start),
-            length: secs(length),
-            source_offset: Time::ZERO,
-        };
-        editor.project.add_event(track, spec).unwrap()
+        editor.project.add_event(track, spec(start, length)).unwrap()
     }
 
     /// Screen position of a time (seconds) on a track, `y` pixels into its lane.
@@ -605,6 +699,110 @@ mod tests {
 
         assert_eq!(span(interaction.project(&editor), id), (10.0, 20.0));
         assert_eq!(editor.undo_label(), None);
+    }
+
+    #[test]
+    fn a_drag_is_given_up_when_what_it_holds_changes() {
+        use vegars_core::{Envelope, EnvelopeKind};
+        let shift = |id| Edit::MoveEvents { ids: vec![id], delta: secs(10.0), track_delta: 0 };
+        type Change<'a> = &'a dyn Fn(&mut Editor, EventId);
+        let on_clip = (23.0, 0, 50.0);
+        let cases: [(Spot, Change); 7] = [
+            (on_clip, &|editor, _| (0..2).for_each(|_| editor.undo())),
+            // About another clip, but it can be redone.
+            (on_clip, &|editor, _| editor.undo()),
+            // An import can push what follows.
+            (on_clip, &|editor, id| _ = editor.apply(shift(id))),
+            ((20.2, 0, 50.0), &|editor, id| _ = editor.apply(Edit::DeleteEvents { ids: vec![id] })),
+            // The second keyframe is now the first one.
+            ((25.0, 0, 19.0), &|editor, id| _ = editor.apply(Edit::RemoveEnvelopePoint { id, index: 0 })),
+            // The sound track goes down, with the envelope that is held.
+            ((25.0, 2, 38.0), &|editor, _| editor.add_track(TrackKind::Video)),
+            // In the marker bar.
+            ((50.5, 0, -32.0), &|editor, _| {
+                editor.apply(Edit::MoveMarker { id: editor.project.markers[0].id, time: secs(70.0) });
+            }),
+        ];
+        for (case, (spot, change)) in cases.into_iter().enumerate() {
+            let (mut editor, layout) = fixture();
+            editor.snapping = false;
+            let [id, other] = [0, 1].map(|track| add(&mut editor, track, 10.0, 10.0));
+            let point = |at: f64| EnvelopePoint { time: secs(at), value: 1.0, curve: Default::default() };
+            editor.project.event_mut(id).unwrap().envelope = vec![point(1.5), point(5.0), point(9.0)];
+            vegars_core::ops::add_marker(&mut editor.project, secs(50.0), "").unwrap();
+            let mut volume = Envelope::new(EnvelopeKind::Volume);
+            volume.set_point(point(25.0));
+            let sound = editor.project.tracks[2].id;
+            editor.project.track_mut(sound).unwrap().envelopes = vec![volume];
+            editor.apply(shift(id));
+            editor.apply(shift(other));
+            let mut interaction = Interaction::default();
+            let further = |seconds: f64| (spot.0 + seconds, spot.1, spot.2);
+            begin(&mut interaction, &mut editor, &layout, spot, NONE);
+            update(&mut interaction, &mut editor, &layout, further(1.0), NONE);
+            assert!(*interaction.project(&editor) != editor.project, "case {case}");
+
+            change(&mut editor, id);
+            let (changed, redo) = (editor.project.clone(), editor.redo_label());
+            update(&mut interaction, &mut editor, &layout, further(2.0), NONE);
+            assert!(*interaction.project(&editor) == changed, "case {case}");
+            update(&mut interaction, &mut editor, &layout, further(3.0), NONE);
+            interaction.finish(&mut editor);
+            assert!(editor.project == changed && editor.redo_label() == redo, "case {case}");
+        }
+    }
+
+    #[test]
+    fn a_drag_goes_on_while_the_rest_of_the_project_changes() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (15.0, 0, 50.0), NONE);
+        let changes: [fn(&mut Editor); 6] = [
+            |editor| editor.project.name = "Film".to_owned(),
+            // A file is imported, then another one is placed.
+            |editor| {
+                editor.apply_with("Importer un média", |project| {
+                    project.add_media("a.wav", secs(5.0), None, None);
+                    Ok(())
+                });
+            },
+            |editor| _ = add(editor, 0, 100.0, 10.0),
+            |editor| editor.add_marker(std::time::Instant::now()),
+            |editor| {
+                let track = editor.project.tracks[0].id;
+                editor.apply_live(Edit::SetTrackLevel { track, level: 0.5 }, 1);
+            },
+            |editor| {
+                let track = editor.project.tracks[0].id;
+                editor.project.track_mut(track).unwrap().set_height(150.0);
+            },
+        ];
+        for (step, change) in changes.into_iter().enumerate() {
+            change(&mut editor);
+            let moved = 1.0 + step as f64;
+            update(&mut interaction, &mut editor, &layout, (15.0 + moved, 0, 50.0), NONE);
+            assert_eq!(span(interaction.project(&editor), id), (10.0 + moved, 20.0 + moved), "change {step}");
+        }
+        interaction.finish(&mut editor);
+        assert_eq!(span(&editor.project, id), (16.0, 26.0));
+        assert_eq!((editor.project.markers.len(), editor.project.tracks[0].events.len()), (1, 2));
+    }
+
+    #[test]
+    fn a_rectangle_does_not_select_what_an_undo_took_away() {
+        let (mut editor, layout) = fixture();
+        let [kept, swept] = [10.0, 30.0].map(|start| add(&mut editor, 0, start, 5.0));
+        let track = editor.project.tracks[0].id;
+        editor.apply_with("Couper", move |project| project.add_event(track, spec(50.0, 5.0)).map(|_| ()));
+        editor.select_all();
+        editor.toggle_selected(swept);
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (28.0, 0, 30.0), Modifiers::COMMAND);
+        editor.undo();
+        update(&mut interaction, &mut editor, &layout, (32.0, 0, 50.0), Modifiers::COMMAND);
+        assert_eq!(editor.selection(), [kept, swept]);
     }
 
     #[test]
@@ -973,6 +1171,63 @@ mod tests {
     }
 
     #[test]
+    fn a_line_grabbed_beside_it_keeps_its_value_until_it_is_dragged_up_or_down() {
+        let (mut editor, layout) = fixture();
+        let [picture, slowed, sound] = [0, 1, 2].map(|track| add(&mut editor, track, 10.0, 20.0));
+        let normal = EnvelopePoint { time: Time::ZERO, value: 1.0, curve: Default::default() };
+        editor.project.event_mut(slowed).unwrap().velocity = vec![normal];
+        editor.project.event_mut(picture).unwrap().gain = 0.5;
+        let value = |editor: &Editor, id: EventId| {
+            let event = editor.project.event(id).unwrap();
+            event.velocity.first().map_or(event.gain, |only| only.value)
+        };
+        for (track, id, low, high) in [(0, picture, 0.0, 1.0), (1, slowed, -1.0, 3.0), (2, sound, 0.0, 2.0)] {
+            let before = value(&editor, id);
+            // The three lines are half-way up their plot area.
+            for from in [42.0, 48.0] {
+                let drag = |editor: &mut Editor, seconds: f64, y: f32| {
+                    let mut interaction = Interaction::default();
+                    begin(&mut interaction, editor, &layout, (20.0, track, from), NONE);
+                    update(&mut interaction, editor, &layout, (seconds, track, y), NONE);
+                    interaction.finish(editor);
+                };
+                drag(&mut editor, 26.0, from);
+                assert_eq!((value(&editor, id), editor.undo_label()), (before, None));
+                for (y, end) in [(500.0, low), (-500.0, high)] {
+                    drag(&mut editor, 20.0, y);
+                    assert_eq!(value(&editor, id), end);
+                    editor.undo();
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_long_press_without_a_move_edits_nothing() {
+        let (mut editor, layout) = fixture();
+        let point = EnvelopePoint { time: secs(5.0), value: 0.5, curve: Default::default() };
+        let id = add(&mut editor, 0, 10.0, 10.0);
+        editor.project.event_mut(id).unwrap().envelope = vec![point];
+        // Close enough to stick to it.
+        add(&mut editor, 1, 20.5, 10.0);
+        let before = editor.project.clone();
+        // An edge, a fade, a keyframe and the event, a few pixels off.
+        for (seconds, y) in [(10.5, 60.0), (10.5, 5.0), (15.4, 48.0), (17.0, 60.0)] {
+            let mut interaction = Interaction::default();
+            begin(&mut interaction, &mut editor, &layout, (seconds, 0, y), NONE);
+            update(&mut interaction, &mut editor, &layout, (seconds, 0, y), NONE);
+            interaction.finish(&mut editor);
+            assert!(editor.project == before && editor.undo_label().is_none(), "at {seconds} s, {y} px");
+        }
+        // On the ruler, it goes there as a click does.
+        let mut interaction = Interaction::default();
+        let pos = pos2(layout.time_to_x(&editor.view, secs(40.0)), layout.ruler.center().y);
+        interaction.begin(&mut editor, &layout, pos, NONE);
+        interaction.update(&mut editor, &layout, pos, NONE);
+        assert_eq!(editor.cursor, secs(40.0));
+    }
+
+    #[test]
     fn keyframes_are_dragged_in_time_and_level() {
         let (mut editor, layout) = fixture();
         editor.snapping = false;
@@ -991,6 +1246,50 @@ mod tests {
         update(&mut interaction, &mut editor, &layout, (19.0, 0, 32.0), NONE);
         interaction.finish(&mut editor);
         assert_eq!(editor.project.event(id).unwrap().envelope, vec![point(4.0, 0.0), point(8.0, 0.75)]);
+    }
+
+    #[test]
+    fn a_keyframe_grabbed_beside_its_centre_does_not_jump() {
+        use vegars_core::{Envelope, EnvelopeKind};
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let [level, speed, _] = [0, 1, 2].map(|track| add(&mut editor, track, 10.0, 20.0));
+        let kind = EnvelopeKind::Volume;
+        // Each one is half-way up its plot area, 20 s from the start.
+        let point = |at: f64, value| EnvelopePoint { time: secs(at), value, curve: Default::default() };
+        editor.project.event_mut(level).unwrap().envelope = vec![point(10.0, 0.5)];
+        editor.project.event_mut(speed).unwrap().velocity = vec![point(10.0, 1.0)];
+        let track = editor.project.tracks[2].id;
+        let mut volume = Envelope::new(kind);
+        volume.set_point(point(20.0, 1.0));
+        editor.project.track_mut(track).unwrap().envelopes = vec![volume];
+        let keyframe = |editor: &Editor, index: usize| {
+            let point = match index {
+                0 => editor.project.event(level).unwrap().envelope[0],
+                1 => editor.project.event(speed).unwrap().velocity[0],
+                _ => editor.project.track(track).unwrap().envelope(kind).unwrap().points()[0],
+            };
+            // In thousandths: heights are not exact.
+            (point.time, (point.value * 1000.0).round())
+        };
+        for (index, middle) in [(0, 45.0), (1, 45.0), (2, 38.0)] {
+            let (time, value) = keyframe(&editor, index);
+            for (x, y) in [(0.3, 4.0), (-0.3, -4.0)] {
+                let from = (20.0 + x, index, middle + y);
+                let drag = |editor: &mut Editor, seconds: f64, pixels: f32| {
+                    let mut interaction = Interaction::default();
+                    begin(&mut interaction, editor, &layout, from, NONE);
+                    update(&mut interaction, editor, &layout, (from.0 + seconds, index, from.2 + pixels), NONE);
+                    interaction.finish(editor);
+                    let moved = keyframe(editor, index);
+                    editor.undo();
+                    moved
+                };
+                assert_eq!(drag(&mut editor, 5.0, 0.0), (time + secs(5.0), value), "sideways, {index}");
+                let (same_time, lower) = drag(&mut editor, 0.0, 13.0);
+                assert!(same_time == time && lower < value, "down, {index}");
+            }
+        }
     }
 
     #[test]
@@ -1053,6 +1352,34 @@ mod tests {
         assert_eq!(editor.selection(), [a, b, sound]);
         assert!(!editor.is_selected(far));
         assert_eq!(span(&editor.project, sound), (11.0, 16.0));
+    }
+
+    #[test]
+    fn the_rectangle_takes_what_it_covers_and_nothing_out_of_sight() {
+        let (mut editor, layout) = fixture();
+        let ids = [0, 10, 20, 30, 40, 50].map(|start| add(&mut editor, 0, f64::from(start), 5.0));
+        let mut interaction = Interaction::default();
+        editor.view.scroll = 38.0;
+        // To the left from after the clip at 40 s, and on over the headers.
+        begin(&mut interaction, &mut editor, &layout, (48.0, 0, 20.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (22.0, 0, 50.0), NONE);
+        assert_eq!(editor.selection(), [ids[4]]);
+        // The view goes on under the pointer: what was swept is still taken.
+        let pointer = at(&layout, &editor, 38.0, 0, 50.0);
+        editor.view.scroll = 8.0;
+        interaction.update(&mut editor, &layout, pointer, NONE);
+        assert_eq!(editor.selection(), &ids[1..5]);
+        interaction.finish(&mut editor);
+
+        // Down the list of tracks too.
+        let below = add(&mut editor, 1, 10.0, 5.0);
+        begin(&mut interaction, &mut editor, &layout, (8.5, 0, 20.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (12.0, 0, 50.0), NONE);
+        assert_eq!(editor.selection(), [ids[1]]);
+        let pointer = at(&layout, &editor, 12.0, 0, 50.0);
+        editor.view.scroll_y = 60.0;
+        interaction.update(&mut editor, &layout, pointer, NONE);
+        assert_eq!(editor.selection(), [ids[1], below]);
     }
 
     #[test]

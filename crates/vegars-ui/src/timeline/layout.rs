@@ -121,8 +121,12 @@ impl Layout {
         )
     }
 
-    /// Index of the track whose lane contains the vertical position `y`.
+    /// Index of the track whose lane contains the vertical position `y`. None
+    /// outside of the lanes: those that are scrolled there are out of sight.
     pub fn track_at(&self, view: &TimelineView, y: f32) -> Option<usize> {
+        if !self.tracks.y_range().contains(y) {
+            return None;
+        }
         (0..self.lanes.len()).find(|index| {
             let (top, bottom) = self.lane_span(view, *index);
             top <= y && y < bottom + TRACK_GAP
@@ -203,5 +207,9 @@ mod tests {
 
         let scrolled = TimelineView { scroll_y: 52.0, ..view };
         assert_eq!(layout.track_at(&scrolled, top + 10.0), Some(1));
+        // The first one is behind the ruler.
+        assert_eq!(layout.track_at(&scrolled, top - 5.0), None);
+        let long = self::layout(&[300.0, 300.0]);
+        assert_eq!(long.track_at(&view, long.scrollbar.center().y), None);
     }
 }

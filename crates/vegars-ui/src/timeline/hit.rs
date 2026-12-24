@@ -1,7 +1,7 @@
 //! Hit testing: which event, and which part of it, lies under the pointer.
 
 use egui::Pos2;
-use vegars_core::{Event, EventId, Project, Track};
+use vegars_core::{Event, EventId, Project, Time, Track};
 
 use super::envelope::{self, EnvelopeHit};
 use super::layout::Layout;
@@ -75,6 +75,7 @@ pub fn hit_test_with(
     let fade_in_x = layout.time_to_x(view, event.start + event.fade_in.length);
     let fade_out_x = layout.time_to_x(view, event.end() - event.fade_out.length);
     let (to_fade_in, to_fade_out) = ((pos.x - fade_in_x).abs(), (pos.x - fade_out_x).abs());
+    let envelopes = envelopes && envelope::is_drawn(rect);
     let edge = EDGE_PIXELS.min(rect.width() / 4.0);
     let on_envelope = envelopes
         .then(|| envelope::hit(layout, view, event, envelope::area(rect), track.kind.max_level(), pos))
@@ -83,7 +84,10 @@ pub fn hit_test_with(
     let on_velocity = envelopes.then(|| velocity::hit(layout, view, event, rect, pos)).flatten();
 
     let zone = if pos.y <= rect.top() + FADE_STRIP_HEIGHT && to_fade_in.min(to_fade_out) <= HANDLE_PIXELS {
-        if to_fade_in <= to_fade_out {
+        // Both are at the start under a fade-out as long as the event: there is
+        // no fade-in to take back.
+        let only_out = event.fade_in.length == Time::ZERO && event.fade_out.length > Time::ZERO;
+        if to_fade_in < to_fade_out || (to_fade_in == to_fade_out && !only_out) {
             Zone::FadeIn
         } else {
             Zone::FadeOut
@@ -109,7 +113,7 @@ pub fn hit_test_with(
 #[cfg(test)]
 mod tests {
     use egui::{pos2, vec2, Rect};
-    use vegars_core::{EventSpec, Time, TrackKind};
+    use vegars_core::{EventSpec, TrackKind};
 
     use super::*;
 
@@ -162,6 +166,15 @@ mod tests {
         assert_eq!(zone_at(&project, &layout, &view, 150.0, 5.0), Some(Zone::FadeIn));
         // The corner itself is back to being a plain edge.
         assert_eq!(zone_at(&project, &layout, &view, 102.0, 5.0), Some(Zone::LeftEdge));
+
+        // As long as the event, both handles are in the same corner.
+        project.event_mut(id).unwrap().fade_in.length = Time::from_secs(20);
+        assert_eq!(zone_at(&project, &layout, &view, 297.0, 5.0), Some(Zone::FadeIn));
+        let event = project.event_mut(id).unwrap();
+        (event.fade_in.length, event.fade_out.length) = (Time::ZERO, Time::from_secs(20));
+        for x in [101.0, 104.0] {
+            assert_eq!(zone_at(&project, &layout, &view, x, 5.0), Some(Zone::FadeOut));
+        }
     }
 
     #[test]
@@ -178,6 +191,32 @@ mod tests {
         let point = EnvelopePoint { time: Time::from_secs(10), value: 1.0, curve: Default::default() };
         project.event_mut(id).unwrap().envelope = vec![point];
         assert_eq!(hit_test_with(&project, &layout, &view, on_line, true).unwrap().zone, Zone::EnvelopePoint(0));
+    }
+
+    #[test]
+    fn an_envelope_that_is_not_drawn_is_not_grabbed() {
+        use vegars_core::{ops, EnvelopePoint, FadeCurve};
+        let (mut project, layout, mut view) = fixture();
+        let id = add(&mut project, 0, 60);
+        let origin = layout.tracks.min;
+        let zone = |project: &Project, view: &TimelineView, x: f32, y: f32| {
+            hit_test_with(project, &layout, view, origin + vec2(x, y), true).unwrap().zone
+        };
+        // The end of a curve that was cut stays outside of the event. The lane is
+        // 76 px high, and its level 0 is 5 px above the bottom.
+        let point = |time, value| EnvelopePoint { time: Time::from_secs(time), value, curve: FadeCurve::Smooth };
+        project.event_mut(id).unwrap().envelope = vec![point(0, 1.0), point(60, 0.0)];
+        let right = ops::split_event(&mut project, id, Time::from_millis(59_500)).unwrap();
+        ops::delete_events(&mut project, &[right]).unwrap();
+        assert_eq!(project.event(id).unwrap().envelope[1].time, Time::from_secs(60));
+        assert_eq!(zone(&project, &view, 594.5, 69.0), Zone::RightEdge);
+
+        // Nor is there room for a line in three pixels.
+        project.event_mut(id).unwrap().envelope.clear();
+        for (pixels_per_second, expected) in [(0.05, Zone::Body), (0.1, Zone::EnvelopeLine)] {
+            view.pixels_per_second = pixels_per_second;
+            assert_eq!(zone(&project, &view, 30.0 * pixels_per_second as f32, 20.0), expected);
+        }
     }
 
     #[test]
