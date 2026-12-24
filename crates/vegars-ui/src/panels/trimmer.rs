@@ -87,7 +87,8 @@ fn drag_picture(ui: &Ui, trimmer: &Trimmer, monitor: Rect) {
 /// The media from end to end, or the part of it the user zoomed on: its
 /// waveform, the in and out points and the cursor.
 fn show_strip(ui: &mut Ui, trimmer: &mut Trimmer, rect: Rect, now: Instant) {
-    if !rect.is_positive() {
+    // Too narrow, there is no place for the lines of the in and out points.
+    if rect.width() < 4.0 || rect.height() <= 0.0 {
         return;
     }
     let duration = trimmer.editor.project.duration();
