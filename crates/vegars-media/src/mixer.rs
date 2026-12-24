@@ -74,8 +74,11 @@ struct Stretched {
 
 type StretchResult = (StretchKey, StretchMap, PcmSnapshot);
 
-/// Parts prepared at the same time.
-const STRETCH_WORKERS: usize = 2;
+/// Parts prepared at the same time: half of the processor is left to playback
+/// and to the pictures.
+fn stretch_workers() -> usize {
+    thread::available_parallelism().map_or(2, |count| (count.get() / 2).max(2))
+}
 
 /// Pitch-preserved versions of the stretched events' audio.
 ///
@@ -136,7 +139,7 @@ impl StretchCache {
             if known >= looks_at.end || source.frames() <= known || self.pending.contains(&key) {
                 continue;
             }
-            if self.pending.len() == STRETCH_WORKERS {
+            if self.pending.len() >= stretch_workers() {
                 self.waiting = true;
                 break;
             }
@@ -1074,7 +1077,7 @@ mod tests {
         for step in 1..=8 {
             fixture.project.event_mut(event).unwrap().rate = 1.0 + 0.05 * f64::from(step);
             cache.prepare(&fixture.project, &fixture.sources, (Time::ZERO, Time::MAX));
-            assert!(cache.pending.len() <= STRETCH_WORKERS && cache.is_busy());
+            assert!(cache.pending.len() <= stretch_workers() && cache.is_busy());
         }
         while cache.is_busy() {
             thread::sleep(Duration::from_millis(1));
