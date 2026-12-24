@@ -705,7 +705,8 @@ mod tests {
         assert_eq!(choose_lane(&[lane(42, 3), lane(9000, 2)], 3, 9001), Some(1));
         // The very same frame twice in a picture is read once.
         assert_eq!(choose_lane(&[lane(42, 3)], 3, 42), Some(0));
-        // So does each part of a split screen. There is a limit: past it they are shared.
+        // The parts of a split screen have one each, up to a limit: past it they
+        // are shared.
         let busy: Vec<Lane> = (0..9).map(|part| lane(part * 100, 5)).collect();
         assert_eq!(choose_lane(&busy[..8], 5, 190), None);
         assert_eq!(choose_lane(&busy, 5, 190), Some(2));

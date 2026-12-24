@@ -668,8 +668,9 @@ impl VideoReader {
             Some(timestamp) => {
                 let at = (timestamp - self.start) as f64 * self.time_base * self.frame_rate();
                 if self.step > 1 && self.frame_rate == Rational::new(FINEST_RATE, 1) {
-                    // Its start can fall between two indices, and is where a
-                    // project looks for it, or was cut: the one before is taken.
+                    // Its start can fall between two indices. That is where a
+                    // project looks for it, or was cut: it takes the first one,
+                    // give or take the rounding of its clock.
                     (at + 0.1).floor() as i64
                 } else {
                     at.round() as i64
