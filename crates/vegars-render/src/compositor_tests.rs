@@ -748,15 +748,30 @@ fn blend_modes_match_the_cpu_reference() {
             }
         }
     }
-    // Over nothing, a track shows as it is, whatever its mode. An adjustment,
-    // with a mask or not, does not make something of nothing.
-    let alone = || TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
-    assert!(close(render(&Scene { tracks: vec![alone()] }).unwrap().centre(), ORANGE));
+    // Over nothing, a track shows as it is, whatever its mode.
+    let alone = TrackScene { blend: BlendMode::Multiply, ..track(vec![solid(ORANGE, 1.0)]) };
+    assert!(close(render(&Scene { tracks: vec![alone] }).unwrap().centre(), ORANGE));
+}
+
+#[test]
+fn a_fade_under_an_adjustment_stays_dark_under_the_blend_modes() {
+    // The end of a fade out, with the blacks lifted, everywhere or in a mask.
+    let wheels = Wheels { lift: [0.1; 3], ..Default::default() };
     for shape in [MaskShape::None, MaskShape::Ellipse] {
-        let fx = VideoFx { mask: Mask { shape, ..Default::default() }, ..Default::default() };
+        let fx = VideoFx { wheels, mask: Mask { shape, ..Default::default() }, ..Default::default() };
         let adjustments = vec![Adjustment { fx, lut: None, amount: 1.0 }];
-        let neutral = TrackScene { level: 1.0, adjustments, ..Default::default() };
-        assert!(close(render(&Scene { tracks: vec![neutral, alone()] }).unwrap().centre(), ORANGE), "{shape:?}");
+        let adjusted = TrackScene { level: 1.0, adjustments, ..Default::default() };
+        let mut tracks = vec![track(vec![solid(ORANGE, 0.1)]), adjusted];
+        let Some(expected) = render(&Scene { tracks: tracks.clone() }) else { return };
+        // White multiplied and black added change nothing.
+        for (blend, color) in
+            [(BlendMode::Multiply, [1.0; 3]), (BlendMode::Add, [0.0; 3]), (BlendMode::Screen, [0.0; 3])]
+        {
+            tracks.truncate(2);
+            tracks.push(TrackScene { blend, ..track(vec![solid(color, 1.0)]) });
+            let picture = render(&Scene { tracks: tracks.clone() }).unwrap();
+            assert!(close(picture.centre(), expected.centre()), "{blend:?}, {shape:?}: {:?}", picture.centre());
+        }
     }
 }
 

@@ -405,21 +405,21 @@ fn fs_blend(in: VertexOutput) -> @location(0) vec4<f32> {
     return vec4<f32>(rgb, coverage + below.a * (1.0 - coverage));
 }
 
-// An adjustment event: grade what is below, seen over black. Where there is
-// nothing, there still is nothing for the blend modes above.
+// An adjustment event: grade what is below, seen over black. That black is part
+// of the result: a clip that fades out stays dark under the blend modes above.
 @fragment
 fn fs_adjust(in: VertexOutput) -> @location(0) vec4<f32> {
-    let below = textureSample(tex0, samp, in.uv);
-    return vec4<f32>(mix(below.rgb, grade(below.rgb), params.misc.y), below.a);
+    let below = textureSample(tex0, samp, in.uv).rgb;
+    return vec4<f32>(mix(below, grade(below), params.misc.y), 1.0);
 }
 
 // An adjustment event with a mask: from what is below (tex0) to the same
 // graded and blurred (tex1).
 @fragment
 fn fs_masked(in: VertexOutput) -> @location(0) vec4<f32> {
-    let below = textureSample(tex0, samp, in.uv);
-    let adjusted = textureSample(tex1, samp, in.uv);
-    return mix(below, adjusted, params.misc.y * mask_coverage(in.uv));
+    let below = textureSample(tex0, samp, in.uv).rgb;
+    let adjusted = textureSample(tex1, samp, in.uv).rgb;
+    return vec4<f32>(mix(below, adjusted, params.misc.y * mask_coverage(in.uv)), 1.0);
 }
 
 // The finished composite over black, opaque.
