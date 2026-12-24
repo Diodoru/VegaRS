@@ -127,8 +127,14 @@ impl Search<'_> {
 /// Where a window of the sound played `rate` times faster would go, were it not
 /// lined up with the others.
 fn ideal(window: usize, rate: f64) -> i64 {
+    if window == 0 {
+        // The sound starts with its start.
+        return 0;
+    }
+    // Its middle, where it is heard the most, is what has to be at its place.
     // The speed may come from a damaged project.
-    ((window * HOP) as f64 * rate.clamp(0.05, 20.0)).round() as i64
+    let middle = ((window + 1) * HOP) as f64 * rate.clamp(0.05, 20.0);
+    (middle.round() as i64 - HOP as i64).max(0)
 }
 
 /// The positions of some windows, each one lined up with the one before it, and
@@ -345,6 +351,29 @@ mod tests {
         }
         assert_eq!(map.frame(&whole, -1), [0.0; 2]);
         assert_eq!(map.frame(&whole, end + 48_000), [0.0; 2]);
+    }
+
+    #[test]
+    fn a_slowed_sound_stays_with_its_picture() {
+        // Beeps of 30 ms every half second, over something quiet.
+        let beep = |t: f64| if t % 0.5 < 0.03 { 0.5 * (t * 6283.0).sin() } else { 0.02 * (t * 817.0).sin() };
+        let input: Vec<i16> =
+            (0..96_000).flat_map(|n| [(beep(f64::from(n) / RATE + 0.25) * 32_767.0) as i16; 2]).collect();
+        for rate in [0.25, 0.5, 2.0] {
+            let output = time_stretch(&input, rate);
+            for shown in [0.265, 0.765, 1.265] {
+                let middle = shown / rate * RATE;
+                let around = (middle - 0.2 / rate * RATE) as usize..(middle + 0.2 / rate * RATE) as usize;
+                let (mut energy, mut moment) = (0.0, 0.0);
+                for frame in around.filter(|frame| output[frame * 2].abs() > 3000) {
+                    let power = f64::from(output[frame * 2]).powi(2);
+                    (energy, moment) = (energy + power, moment + power * frame as f64);
+                }
+                // Seconds of the source. A window can be moved by 8 ms to line up.
+                let late = (moment / energy - middle) / RATE * rate;
+                assert!(late.abs() < 0.009, "{late} s late at {rate}x");
+            }
+        }
     }
 
     #[test]
