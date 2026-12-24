@@ -4,6 +4,7 @@ use crate::envelope::{self, EnvelopePoint};
 use crate::error::{EditError, EditResult};
 use crate::event::{Event, EventContent};
 use crate::ids::EventId;
+use crate::ops::edit::are_in_time;
 use crate::project::Project;
 use crate::time::{Time, TICKS_PER_SECOND};
 use crate::track::TrackKind;
@@ -99,8 +100,25 @@ pub fn add_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
     })
 }
 
+/// Take their velocity envelope away from events. A picture grouped with its sound,
+/// that went on at a constant speed, is in time with it again.
 pub fn clear_velocity(project: &mut Project, ids: &[EventId]) -> EditResult<()> {
-    for_each_picture(project, ids, |event| event.velocity.clear())
+    let has_sound = |id: &EventId| {
+        let Some(picture) = project.event(*id).filter(|event| event.group.is_some()) else { return false };
+        let sounds = project.tracks.iter().filter(|track| track.kind == TrackKind::Audio);
+        sounds.flat_map(|track| &track.events).any(|sound| sound.group == picture.group && are_in_time(picture, sound))
+    };
+    let with_sound: Vec<EventId> = ids.iter().copied().filter(|id| !project.ignore_groups && has_sound(id)).collect();
+    for_each_picture(project, ids, |event| {
+        let first = event.velocity.first().map_or(Time::ZERO, |point| point.time);
+        if first < Time::ZERO && with_sound.contains(&event.id) {
+            // The part that a cut left out changed where the picture is as well.
+            let forward = Time::from_secs_f64(velocity::travelled(&event.velocity, first, Time::ZERO));
+            let late = (-first - forward).scale(event.rate);
+            event.source_offset += if event.reversed { -late } else { late };
+        }
+        event.velocity.clear();
+    })
 }
 
 /// The event `id`, which must have a velocity envelope.
@@ -346,6 +364,39 @@ mod tests {
                 assert!((source_at(&longer, id, 10.0 + 16.0 * part) - expected).abs() < 1e-6);
                 assert!((source_at(&earlier, id, 5.0 + 15.0 * part) - expected).abs() < 1e-6);
             }
+        }
+    }
+
+    #[test]
+    fn a_picture_is_in_time_with_its_sound_once_its_velocity_is_gone() {
+        for reversed in [false, true] {
+            let (mut project, id) = fixture(reversed);
+            let audio = project.add_track(TrackKind::Audio, "Audio 1");
+            let sound = add(&mut project, audio, 10.0, 10.0);
+            let picture = project.event(id).unwrap().clone();
+            let event = project.event_mut(sound).unwrap();
+            // Moved a little on purpose.
+            (event.media, event.source_offset) = (picture.media, picture.source_offset + secs(0.2));
+            (event.rate, event.reversed) = (picture.rate, picture.reversed);
+            let alone = project.clone();
+            crate::ops::group_events(&mut project, &[id, sound]).unwrap();
+            // After a freeze, then whole.
+            for cut in [15.0, 10.0] {
+                let mut project = project.clone();
+                let parts = crate::ops::split_at(&mut project, secs(cut), &[id]).unwrap_or(vec![id, sound]);
+                clear_velocity(&mut project, &parts).unwrap();
+                let [picture, sound] = [0, 1].map(|part| source_at(&project, parts[part], 17.0));
+                assert!(
+                    (sound - picture - 0.2).abs() < 1e-6,
+                    "cut at {cut}, reversed {reversed}: {picture} and {sound}"
+                );
+            }
+            // Without a sound, it goes on from what it shows.
+            let mut project = alone;
+            let part = split_event(&mut project, id, secs(15.0)).unwrap();
+            let offset = project.event(part).unwrap().source_offset;
+            clear_velocity(&mut project, &[part]).unwrap();
+            assert_eq!(project.event(part).unwrap().source_offset, offset);
         }
     }
 
