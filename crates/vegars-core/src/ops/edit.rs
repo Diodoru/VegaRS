@@ -296,7 +296,8 @@ pub(crate) fn are_in_time(a: &Event, b: &Event) -> bool {
 /// first event keep the part of the source they show, and so does the first event
 /// of a clip that has none there. The others go with the one they are played along
 /// with: they keep the lead or the delay they had on it, even when they do not
-/// start or end together.
+/// start or end together. What is from another file, such as a jingle, keeps the
+/// part it shows when its file does not go that far.
 pub(crate) fn play_as_one(
     project: &mut Project,
     clips: &[Vec<(TrackId, Event)>],
@@ -304,20 +305,23 @@ pub(crate) fn play_as_one(
     follow: impl Fn(&mut Event, &Event),
 ) {
     for clip in clips {
-        let Some(((track, first), others)) = clip.split_first() else { continue };
-        let Some(model) = project.event(first.id).cloned() else { continue };
-        let (leading, following): (Vec<_>, Vec<_>) = others.iter().partition(|(other, _)| other == track);
+        let Some((first, others)) = clip.split_first() else { continue };
+        let Some(model) = project.event(first.1.id).cloned() else { continue };
+        let (mut leading, following): (Vec<_>, Vec<_>) = others.iter().partition(|(track, _)| *track == first.0);
         for (_, other) in &leading {
             if let Some(event) = project.event_mut(other.id).ok().filter(|_| !ids.contains(&other.id)) {
                 follow(event, &model);
             }
         }
-        let mut leading: Vec<&Event> = std::iter::once(first).chain(leading.iter().map(|(_, event)| event)).collect();
-        for (_, other) in following {
-            let played = leading.iter().filter(|leader| are_in_time(leader, other));
-            let leader = played.max_by_key(|leader| shared(leader, other));
-            let changed = leader.and_then(|leader| Some((*leader, project.event(leader.id)?.clone())));
-            leading.push(other);
+        leading.insert(0, first);
+        for placed in following {
+            let (track, other) = placed;
+            // What overlaps on a track is not played as one.
+            let played = leading.iter().filter(|(on, leader)| on != track && are_in_time(leader, other));
+            let leader = played.map(|(_, leader)| leader).max_by_key(|leader| shared(leader, other));
+            let changed = leader.and_then(|leader| Some((leader, project.event(leader.id)?.clone())));
+            leading.push(placed);
+            let duration = other.media.and_then(|media| project.media(media)).map_or(Time::MAX, |media| media.duration);
             let Ok(event) = project.event_mut(other.id) else { continue };
             let Some((before, after)) = changed else {
                 if !ids.contains(&other.id) {
@@ -326,7 +330,11 @@ pub(crate) fn play_as_one(
                 continue;
             };
             (event.rate, event.reversed) = (after.rate, after.reversed);
-            event.source_offset += anchor(&after) - anchor(event) + anchor(other) - anchor(before);
+            let offset = event.source_offset + anchor(&after) - anchor(event) + anchor(other) - anchor(before);
+            let is_in_file = offset >= Time::ZERO && offset + event.source_reach() <= duration;
+            if event.media == before.media || is_in_file {
+                event.source_offset = offset;
+            }
         }
     }
 }
@@ -942,6 +950,39 @@ mod tests {
             reverse_events(&mut project, selected).unwrap();
             assert!((lead(&project, ids[0], ids[1], 20.0) - before).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn a_jingle_grouped_with_a_clip_is_played_whole() {
+        // A little shorter than the clip, at its end or at its start.
+        for (start, end) in [(11.0, 20.0), (10.0, 19.0)] {
+            let (mut project, ids) = group_of([(0, 0, 10.0, 20.0, 100.0), (1, 1, start, end, 0.0)]);
+            let jingle = project.add_media("jingle.wav", secs(9.0), None, None);
+            project.event_mut(ids[1]).unwrap().media = Some(jingle);
+            for (edit, rate) in [(reverse_events as fn(&mut Project, &[EventId]) -> _, 1.0), (reset_rate, 0.5)] {
+                let mut project = project.clone();
+                for id in ids {
+                    project.event_mut(id).unwrap().rate = rate;
+                }
+                edit(&mut project, &ids[..1]).unwrap();
+                assert_eq!(project.event(ids[1]).unwrap().source_offset, Time::ZERO, "until {end}");
+            }
+        }
+    }
+
+    #[test]
+    fn sounds_that_overlap_on_a_track_keep_their_parts() {
+        // Two pictures, and three parts of a voice that go over their cut.
+        let (mut project, ids) = group_of([
+            (0, 0, 0.0, 10.0, 0.0),
+            (0, 0, 10.0, 20.0, 50.0),
+            (1, 1, 0.0, 6.0, 100.0),
+            (1, 1, 5.8, 13.0, 110.0),
+            (1, 1, 12.8, 20.0, 120.0),
+        ]);
+        reverse_events(&mut project, &ids[..1]).unwrap();
+        let offsets = [2, 3, 4].map(|index| project.event(ids[index]).unwrap().source_offset);
+        assert_eq!(offsets, [secs(100.0), secs(110.0), secs(120.0)]);
     }
 
     #[test]
