@@ -255,13 +255,19 @@ impl Editor {
     /// Open a `.vrs` project file. Its media are imported again in the
     /// background (the audio and the waveforms are not stored in the project).
     pub fn open_project(&mut self, path: &Path, now: Instant) -> bool {
-        let project = match persist::load(path) {
+        let mut project = match persist::load(path) {
             Ok(project) => project,
             Err(error) => {
                 self.status = format!("Ouverture impossible : {error}");
                 return false;
             }
         };
+        // The file may have been copied or renamed since it was saved. A backup has
+        // the name of its project in it.
+        let is_project = path.extension().is_some_and(|name| name.eq_ignore_ascii_case(persist::PROJECT_EXTENSION));
+        if let Some(stem) = path.file_stem().filter(|_| is_project) {
+            project.name = stem.to_string_lossy().into_owned();
+        }
         self.clock.stop(now);
         self.saved = Some(project.clone());
         self.project = project;
@@ -1343,6 +1349,23 @@ mod tests {
         assert!(editor.selection().is_empty());
         assert_eq!(editor.cursor, Time::ZERO);
         assert!(editor.status.starts_with("Projet ouvert"));
+    }
+
+    #[test]
+    fn a_project_copied_or_renamed_has_the_name_of_its_file() {
+        let dir = std::env::temp_dir().join(format!("vegars-renamed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut editor = Editor::default();
+        assert!(editor.save_project(dir.join("film.vrs")));
+        for copy in ["film court.VRS", "film.vrs.bak"] {
+            std::fs::copy(dir.join("film.vrs"), dir.join(copy)).unwrap();
+        }
+        let mut name_of = |file: &str| {
+            assert!(editor.open_project(&dir.join(file), Instant::now()) && !editor.is_dirty());
+            editor.project.name.clone()
+        };
+        assert_eq!([name_of("film court.VRS"), name_of("film.vrs.bak")], ["film court", "film"]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
