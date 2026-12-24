@@ -141,6 +141,12 @@ impl Autosave {
             self.discard();
             return None;
         }
+        self.back_up(editor, fallback_dir)
+    }
+
+    /// Back the project up now, unless its last backup is up to date. It must
+    /// have unsaved changes.
+    pub fn back_up(&mut self, editor: &Editor, fallback_dir: Option<&Path>) -> Option<PathBuf> {
         if self.backed_up.as_ref().is_some_and(|backed_up| same_content(backed_up, &editor.project)) {
             return None;
         }
@@ -354,6 +360,21 @@ mod tests {
         assert!(!file.exists());
         assert!(autosave.tick(&editor, Some(&dir), start).is_some());
         autosave.wait();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_backup_can_be_made_without_waiting_for_its_time() {
+        let dir = temp_dir("now");
+        let start = Instant::now();
+        let mut editor = Editor::default();
+        editor.add_track(vegars_core::TrackKind::Audio);
+        let mut autosave = Autosave::new(AUTOSAVE_INTERVAL, start);
+        assert_eq!(autosave.tick(&editor, Some(&dir), start), None);
+        let backup = autosave.back_up(&editor, Some(&dir)).unwrap();
+        autosave.wait();
+        assert_eq!(persist::load(&backup).unwrap(), editor.project);
+        assert_eq!(autosave.back_up(&editor, Some(&dir)), None, "it is up to date");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

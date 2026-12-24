@@ -510,7 +510,7 @@ fn generated_properties(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], conte
             ui.separator();
             Grid::new("title_properties").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Texte");
-                finished |= ui.add(TextEdit::multiline(text).desired_rows(2)).lost_focus();
+                finished |= ui.add(TextEdit::multiline(text).id_salt(("title", id)).desired_rows(2)).lost_focus();
                 ui.end_row();
                 ui.label("Police");
                 font_picker(ui, &mut style.font);
@@ -801,6 +801,10 @@ mod tests {
         let typed = vec![vec![Input::Text("0.25".to_owned())], key(Key::Enter), vec![]];
         drive(&mut value, [click.to_vec(), typed].concat());
         assert_eq!(value, 0.25, "typed");
+        // As people type it in French, one key after the other.
+        let letters = ["0", ",", "3", "1"].map(|letter| vec![Input::Text(letter.to_owned())]);
+        drive(&mut value, [click.to_vec(), letters.to_vec(), vec![key(Key::Enter), vec![]]].concat());
+        assert_eq!(value, 0.31, "typed with a comma");
         let drag = vec![
             vec![],
             button(rail, true),

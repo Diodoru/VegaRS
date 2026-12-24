@@ -177,6 +177,12 @@ pub fn export(device: wgpu::Device, queue: wgpu::Queue, request: &ExportRequest,
     if total == 0 {
         return Outcome::Failed("rien à rendre : la plage est vide".to_owned());
     }
+    // To be known now rather than once everything is rendered. Giving a file the
+    // name it has does nothing, and fails if it could not be replaced.
+    if request.path.exists() && std::fs::rename(&request.path, &request.path).is_err() {
+        let name = request.path.file_name().unwrap_or_default().to_string_lossy();
+        return Outcome::Failed(format!("{name} est ouvert, ici ou dans une autre application : changez de nom"));
+    }
     let unfinished = unfinished_path(&request.path);
     let outcome = match guarded(|| render_to_file(device, queue, request, &unfinished, progress, total)) {
         Ok(true) => Outcome::Finished,
@@ -637,6 +643,24 @@ mod tests {
         std::fs::remove_file(&request.path).ok();
         let loudness = meter.integrated().unwrap();
         assert!((loudness + 20.0).abs() < 0.5, "{loudness} LUFS");
+    }
+
+    /// As FFmpeg opens the videos that are shown.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_in_use_is_refused_before_the_render() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some((device, queue)) = device() else { return };
+        let request = request("in-use.mp4");
+        std::fs::write(&request.path, "the previous render").unwrap();
+        let open = std::fs::OpenOptions::new().read(true).share_mode(3).open(&request.path).unwrap();
+        let progress = Progress::default();
+        let outcome = export(device.clone(), queue.clone(), &request, &progress);
+        assert!(matches!(outcome, Outcome::Failed(error) if error.contains("est ouvert")));
+        assert_eq!(progress.frames().0, 0);
+        drop(open);
+        assert_eq!(export(device, queue, &request, &progress), Outcome::Finished);
+        std::fs::remove_file(&request.path).unwrap();
     }
 
     #[test]

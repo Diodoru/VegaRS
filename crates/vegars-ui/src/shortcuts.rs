@@ -3,7 +3,7 @@
 use std::time::Instant;
 
 use egui::text_selection::LabelSelectionState;
-use egui::Event;
+use egui::{Event, Key};
 use vegars_core::Time;
 
 use crate::editor::Editor;
@@ -97,6 +97,7 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
         return Vec::new();
     }
     let bindings = editor.keymap.bindings();
+    ctx.input_mut(|input| input.events.iter_mut().for_each(read_digit));
     let mut actions = clipboard_actions(ctx);
     ctx.input_mut(|input| {
         let pressed = bindings.iter().filter(|(shortcut, _)| input.consume_key(shortcut.modifiers(), shortcut.key));
@@ -111,6 +112,18 @@ pub fn handle(ctx: &egui::Context, editor: &mut Editor, trimmer: &mut Trimmer, n
         }
     }
     file_actions
+}
+
+/// Take a key of the digit row for its digit, whatever it types: without Shift,
+/// a French keyboard has other characters there.
+fn read_digit(event: &mut Event) {
+    const DIGITS: [Key; 10] =
+        [Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4, Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9];
+    if let Event::Key { key, physical_key: Some(physical), modifiers, .. } = event {
+        if modifiers.is_none() && DIGITS.contains(physical) {
+            *key = *physical;
+        }
+    }
 }
 
 /// Cut, copy and paste. The window system turns their shortcuts into events of
@@ -240,6 +253,23 @@ mod tests {
         assert!(text.contains("whatever"), "{text}");
         frame(&ctx, &mut editor, vec![Event::Cut], true);
         assert_eq!(count(&editor), 16);
+    }
+
+    #[test]
+    fn the_digit_row_gives_digits_on_a_french_keyboard() {
+        use egui::Modifiers;
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut press = |key, physical, modifiers| {
+            let physical_key = Some(physical);
+            editor.status.clear();
+            let event = Event::Key { key, physical_key, pressed: true, repeat: false, modifiers };
+            frame(&ctx, &mut editor, vec![event], false);
+            editor.status.clone()
+        };
+        assert_eq!(press(Key::Quote, Key::Num4, Modifiers::NONE), "Pas de marqueur 4");
+        assert_eq!(press(Key::Minus, Key::Num6, Modifiers::NONE), "Pas de marqueur 6");
+        assert_eq!(press(Key::Minus, Key::Num6, Modifiers::COMMAND), "");
     }
 
     #[test]

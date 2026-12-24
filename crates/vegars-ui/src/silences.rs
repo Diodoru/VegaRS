@@ -6,6 +6,7 @@ use vegars_core::{ops, Channels, Event, RippleScope, Time, Track, TrackId, Track
 use vegars_media::{peaks::BASE_FRAMES_PER_PEAK, PCM_RATE};
 
 use crate::editor::Editor;
+use crate::panels::parse_number;
 use crate::theme;
 
 /// What counts as a silence.
@@ -168,11 +169,22 @@ impl SilencesDialog {
             ui.add(Slider::new(&mut self.settings.threshold, -70.0..=-10.0).suffix(" dB").max_decimals(0));
             ui.end_row();
             ui.label("Pendant au moins");
-            ui.add(Slider::new(&mut self.settings.shortest, 0.1..=5.0).suffix(" s").max_decimals(2).logarithmic(true));
+            ui.add(
+                Slider::new(&mut self.settings.shortest, 0.1..=5.0)
+                    .suffix(" s")
+                    .max_decimals(2)
+                    .custom_parser(parse_number)
+                    .logarithmic(true),
+            );
             ui.end_row();
             ui.label("Marge gardée");
-            ui.add(Slider::new(&mut self.settings.margin, 0.0..=1.0).suffix(" s").max_decimals(2))
-                .on_hover_text("Ce qui reste du silence avant et après chaque son");
+            ui.add(
+                Slider::new(&mut self.settings.margin, 0.0..=1.0)
+                    .suffix(" s")
+                    .max_decimals(2)
+                    .custom_parser(parse_number),
+            )
+            .on_hover_text("Ce qui reste du silence avant et après chaque son");
             ui.end_row();
 
             ui.label("Refermer les trous sur");

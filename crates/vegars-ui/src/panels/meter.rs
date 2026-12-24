@@ -7,6 +7,7 @@ use egui::{pos2, Align2, FontId, Rect, Stroke, Ui};
 use vegars_core::{Edit, MasterBus, MasterLimiter};
 
 use crate::editor::Editor;
+use crate::panels::parse_number;
 use crate::theme;
 
 /// Bottom of the meter scale, in decibels.
@@ -84,6 +85,7 @@ fn master_settings(ui: &mut Ui, editor: &mut Editor) {
             .range(low..=high)
             .speed(0.05)
             .fixed_decimals(1)
+            .custom_parser(parse_number)
             .suffix(" dB");
         let response = ui.add_enabled(master.limiter.enabled, ceiling).on_hover_text("Plafond (crête réelle)");
         if response.drag_stopped() || response.lost_focus() {
@@ -98,7 +100,12 @@ fn master_settings(ui: &mut Ui, editor: &mut Editor) {
         );
         let mut target = master.loudness.unwrap_or(MasterBus::STREAMING_LOUDNESS);
         let (low, high) = MasterBus::LOUDNESSES;
-        let value = egui::DragValue::new(&mut target).range(low..=high).speed(0.05).fixed_decimals(1).suffix(" LUFS");
+        let value = egui::DragValue::new(&mut target)
+            .range(low..=high)
+            .speed(0.05)
+            .fixed_decimals(1)
+            .custom_parser(parse_number)
+            .suffix(" LUFS");
         let response = ui.add_enabled(normalise, value);
         if response.drag_stopped() || response.lost_focus() {
             editor.end_live();

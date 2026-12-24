@@ -19,6 +19,16 @@ pub fn is_project(file: &Path) -> bool {
         || recovery::protected_project(file, None).is_some()
 }
 
+/// The file to write when the user chose `chosen`: the same with `extension`. An
+/// error, in words, if that is another file they were not asked about.
+pub fn renamed(chosen: &Path, extension: &str) -> Result<PathBuf, String> {
+    let file = chosen.with_extension(extension);
+    if file != chosen && file.exists() {
+        return Err(format!("{} existe déjà : choisissez-le dans la fenêtre pour le remplacer", file.display()));
+    }
+    Ok(file)
+}
+
 /// Files being placed one after the other. How long one lasts is only known
 /// once it was read: the next one waits for it.
 pub struct Sequence {
@@ -157,5 +167,19 @@ mod tests {
         let events = &editor.project.tracks[1].events;
         let placed: Vec<_> = events.iter().map(|event| (event.name.as_str(), event.start.as_secs_f64())).collect();
         assert_eq!(placed, [("a", 10.0), ("C", 12.0), ("d", 13.0)]);
+    }
+
+    #[test]
+    fn a_file_the_user_did_not_choose_is_not_replaced() {
+        let folder = std::env::temp_dir().join(format!("vegars-renamed-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = |name: &str| folder.join(name);
+        assert_eq!(renamed(&file("film"), "vrs"), Ok(file("film.vrs")));
+        std::fs::write(file("film.vrs"), "a project").unwrap();
+        assert_eq!(renamed(&file("film.vrs"), "vrs"), Ok(file("film.vrs")), "they were asked about it");
+        for other in ["film.mp4", "film.bak", "film"] {
+            assert!(renamed(&file(other), "vrs").unwrap_err().contains("existe déjà"), "{other}");
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 }

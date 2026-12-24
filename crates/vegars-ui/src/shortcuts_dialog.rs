@@ -4,7 +4,7 @@
 use egui::{Event, Key, RichText, Ui};
 
 use crate::editor::Editor;
-use crate::shortcut_keys::{fixed, Keymap, Shortcut, COMMANDS, FIXED};
+use crate::shortcut_keys::{fixed, is_modifier, Keymap, Shortcut, COMMANDS, FIXED};
 use crate::theme;
 
 /// What the window is waiting for.
@@ -29,8 +29,13 @@ pub struct ShortcutsDialog {
 fn pressed(ctx: &egui::Context) -> Option<Shortcut> {
     ctx.input_mut(|input| {
         let position = input.events.iter().position(|event| {
-            // The window system announces these in its own way.
-            matches!(event, Event::Key { pressed: true, .. } | Event::Copy | Event::Cut | Event::Paste(_))
+            match event {
+                // Held for the key to come.
+                Event::Key { key, pressed, .. } => *pressed && !is_modifier(*key),
+                // The window system announces these in its own way.
+                Event::Copy | Event::Cut | Event::Paste(_) => true,
+                _ => false,
+            }
         })?;
         Some(match input.events.remove(position) {
             Event::Key { key, modifiers, .. } => Shortcut::new(modifiers, key),
@@ -194,6 +199,9 @@ mod tests {
         dialog.show_window();
         dialog.step = Some(Step::Keys(split));
         frame(&ctx, &mut dialog, &mut editor, vec![]);
+        assert!(editor.choosing_shortcut);
+        // Ctrl goes down first: it is not the shortcut yet.
+        frame(&ctx, &mut dialog, &mut editor, press(Key::ControlLeft, Modifiers::COMMAND));
         assert!(editor.choosing_shortcut);
         frame(&ctx, &mut dialog, &mut editor, press(Key::B, Modifiers::COMMAND));
         assert_eq!(editor.keymap.text(Action::Split), "Ctrl+B");
