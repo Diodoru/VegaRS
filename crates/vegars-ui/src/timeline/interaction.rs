@@ -51,7 +51,9 @@ enum Drag {
     },
     /// Rubber-band selection of every event the rectangle touches.
     Marquee {
-        origin: Pos2,
+        /// Time and height in the list of tracks where it starts: the view can
+        /// scroll meanwhile.
+        origin: (Time, f32),
         /// Selection to extend (`Ctrl` held when the drag started).
         base: Vec<EventId>,
     },
@@ -196,11 +198,13 @@ impl Interaction {
             self.drag = Some(Drag::TrackEnvelope { hit, grab_value });
             return;
         }
+        let grab_time = layout.x_to_time(&editor.view, pos.x);
         let hit = hit_test_with(&editor.project, layout, &editor.view, pos, editor.show_envelopes);
         let Some(hit) = hit.filter(|_| !modifiers.shift) else {
             let base = if modifiers.command { editor.selection().to_vec() } else { Vec::new() };
             editor.set_selection(base.clone());
-            self.drag = Some(Drag::Marquee { origin: pos, base });
+            let origin = (grab_time, pos.y - layout.tracks.top() + editor.view.scroll_y);
+            self.drag = Some(Drag::Marquee { origin, base });
             return;
         };
         let Some(event) = editor.project.event(hit.event) else { return };
@@ -217,7 +221,6 @@ impl Interaction {
                 // The one that is held first: it tells which tracks are for it.
                 let others = editor.selection().iter().copied().filter(|id| *id != hit.event);
                 let ids: Vec<EventId> = std::iter::once(hit.event).chain(others).collect();
-                let grab_time = layout.x_to_time(&editor.view, pos.x);
                 if modifiers.alt {
                     Drag::Slip { ids, grab_time }
                 } else {
@@ -327,8 +330,13 @@ impl Interaction {
                 let rate = editor.project.settings.frame_rate;
                 Edit::Slip { ids, delta: (pointer_time - grab_time).snap_to_frame(rate) }
             }
-            Drag::Marquee { origin, base } => {
-                let rect = egui::Rect::from_two_pos(origin, pos);
+            Drag::Marquee { origin: (time, height), base } => {
+                let origin = Pos2::new(
+                    layout.time_to_x(&editor.view, time),
+                    layout.tracks.top() - editor.view.scroll_y + height,
+                );
+                // Nothing behind the headers or the ruler: it could not be seen.
+                let rect = egui::Rect::from_two_pos(origin, layout.tracks.clamp(pos));
                 self.marquee = Some(rect.intersect(layout.tracks));
                 let mut selected = base;
                 for (index, track) in editor.project.tracks.iter().enumerate() {
@@ -1053,6 +1061,34 @@ mod tests {
         assert_eq!(editor.selection(), [a, b, sound]);
         assert!(!editor.is_selected(far));
         assert_eq!(span(&editor.project, sound), (11.0, 16.0));
+    }
+
+    #[test]
+    fn the_rectangle_takes_what_it_covers_and_nothing_out_of_sight() {
+        let (mut editor, layout) = fixture();
+        let ids = [0, 10, 20, 30, 40, 50].map(|start| add(&mut editor, 0, f64::from(start), 5.0));
+        let mut interaction = Interaction::default();
+        editor.view.scroll = 38.0;
+        // To the left from after the clip at 40 s, and on over the headers.
+        begin(&mut interaction, &mut editor, &layout, (48.0, 0, 20.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (22.0, 0, 50.0), NONE);
+        assert_eq!(editor.selection(), [ids[4]]);
+        // The view goes on under the pointer: what was swept is still taken.
+        let pointer = at(&layout, &editor, 38.0, 0, 50.0);
+        editor.view.scroll = 8.0;
+        interaction.update(&mut editor, &layout, pointer, NONE);
+        assert_eq!(editor.selection(), &ids[1..5]);
+        interaction.finish(&mut editor);
+
+        // Down the list of tracks too.
+        let below = add(&mut editor, 1, 10.0, 5.0);
+        begin(&mut interaction, &mut editor, &layout, (8.5, 0, 20.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (12.0, 0, 50.0), NONE);
+        assert_eq!(editor.selection(), [ids[1]]);
+        let pointer = at(&layout, &editor, 12.0, 0, 50.0);
+        editor.view.scroll_y = 60.0;
+        interaction.update(&mut editor, &layout, pointer, NONE);
+        assert_eq!(editor.selection(), [ids[1], below]);
     }
 
     #[test]
