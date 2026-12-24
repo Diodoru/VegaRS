@@ -428,6 +428,7 @@ impl Event {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::time::FrameRate;
 
     fn event(start: i64, length: i64) -> Event {
         Event::new(
@@ -466,6 +467,26 @@ mod tests {
         assert_eq!(e.source_time_at(Time::from_secs(10)), Time::from_secs(8));
         assert_eq!(e.source_time_at(Time::from_secs(14)), Time::from_secs(4));
         assert_eq!(e.source_span(), Time::from_secs(5));
+    }
+
+    #[test]
+    fn a_clip_shows_the_same_frames_backwards() {
+        for rate in FrameRate::STANDARD {
+            let frames = |event: &Event| -> Vec<i64> {
+                let picture = |index| event.picture_time_at(Time::from_frames(index, rate)).as_secs_f64();
+                // As the videos are read.
+                (0..50).map(|index| (picture(index) * rate.as_f64() + 1e-6).floor() as i64).collect()
+            };
+            let mut e = event(0, 1);
+            (e.length, e.source_offset) = (Time::from_frames(50, rate), Time::from_frames(100, rate));
+            assert_eq!(frames(&e), (100..150).collect::<Vec<_>>());
+            e.reversed = true;
+            assert_eq!(frames(&e), (100..150).rev().collect::<Vec<_>>(), "at {rate:?}");
+            // By its velocity, from the end of the same part.
+            (e.reversed, e.source_offset) = (false, Time::from_frames(150, rate));
+            e.velocity = vec![EnvelopePoint { time: Time::ZERO, value: -1.0, curve: Default::default() }];
+            assert_eq!(frames(&e), (100..150).rev().collect::<Vec<_>>(), "at {rate:?}");
+        }
     }
 
     #[test]
