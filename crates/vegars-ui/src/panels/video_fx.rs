@@ -235,6 +235,7 @@ fn pan_crop(ui: &mut Ui, editor: &mut Editor, ids: &[EventId], event: &Event, no
                 let edit = if keys.is_empty() {
                     Edit::ChangeEventTransform { ids: ids.to_vec(), from: current, to: transform }
                 } else {
+                    editor.hold_still();
                     Edit::SetTransformKey { id: first_id, key: key(transform, cursor.interpolation) }
                 };
                 editor.apply_live(edit, gesture_key(control.label, first_id));

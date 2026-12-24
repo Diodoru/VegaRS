@@ -22,8 +22,11 @@ pub fn is_project(file: &Path) -> bool {
 /// The file to write when the user chose `chosen`: the same with `extension`. An
 /// error, in words, if that is another file they were not asked about.
 pub fn renamed(chosen: &Path, extension: &str) -> Result<PathBuf, String> {
+    if chosen.extension().is_some_and(|known| known.eq_ignore_ascii_case(extension)) {
+        return Ok(chosen.to_owned());
+    }
     let file = chosen.with_extension(extension);
-    if file != chosen && file.exists() {
+    if file.exists() {
         return Err(format!("{} existe déjà : choisissez-le dans la fenêtre pour le remplacer", file.display()));
     }
     Ok(file)
@@ -177,6 +180,7 @@ mod tests {
         assert_eq!(renamed(&file("film"), "vrs"), Ok(file("film.vrs")));
         std::fs::write(file("film.vrs"), "a project").unwrap();
         assert_eq!(renamed(&file("film.vrs"), "vrs"), Ok(file("film.vrs")), "they were asked about it");
+        assert_eq!(renamed(&file("FILM.VRS"), "vrs"), Ok(file("FILM.VRS")), "as it is written");
         for other in ["film.mp4", "film.bak", "film"] {
             assert!(renamed(&file(other), "vrs").unwrap_err().contains("existe déjà"), "{other}");
         }

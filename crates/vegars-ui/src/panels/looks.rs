@@ -56,6 +56,7 @@ impl Grading {
         let edit = if self.keys.is_empty() {
             Edit::ChangeEventFx { ids: self.ids.clone(), from: Box::new(self.current), to: Box::new(fx) }
         } else {
+            editor.hold_still();
             Edit::SetFxKey { id, key: self.key(fx) }
         };
         editor.apply_live(edit, gesture_key(control, id));

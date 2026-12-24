@@ -342,7 +342,8 @@ impl VegarsApp {
             FileAction::ImportSubtitles => self.editor.ask_subtitles_to_import(),
             FileAction::ExportSubtitles => self.editor.ask_where_to_export_subtitles(),
             FileAction::Save | FileAction::SaveAs => {
-                let is_ours = |path: &PathBuf| path.extension().is_some_and(|name| name == PROJECT_EXTENSION);
+                let is_ours =
+                    |path: &PathBuf| path.extension().is_some_and(|name| name.eq_ignore_ascii_case(PROJECT_EXTENSION));
                 let known = self.editor.project_path.clone().filter(|path| action == FileAction::Save && is_ours(path));
                 let chosen = known.or_else(|| {
                     let suggested = format!("{}.{PROJECT_EXTENSION}", self.editor.project.name);

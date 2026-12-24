@@ -319,15 +319,18 @@ impl Editor {
     /// Apply an edit that is part of a continuous gesture (dragging a
     /// slider): edits sharing the same `key` are undone together. Call
     /// [`Editor::end_live`] when the gesture ends.
-    ///
-    /// Setting a keyframe pauses playback: there would be one for each picture.
     pub fn apply_live(&mut self, edit: Edit, key: u64) -> bool {
-        if self.is_playing() && matches!(edit, Edit::SetFxKey { .. } | Edit::SetTransformKey { .. }) {
-            self.pause(Instant::now());
-        }
         let label = label_fr(edit.label());
         let result = self.history.apply_merged(&mut self.project, edit, key);
         self.finish(label, result)
+    }
+
+    /// Pause before a gesture that sets a keyframe at the cursor: while playing,
+    /// there would be one for each picture.
+    pub fn hold_still(&mut self) {
+        if self.is_playing() {
+            self.pause(Instant::now());
+        }
     }
 
     /// End the current continuous gesture.
@@ -632,7 +635,7 @@ impl Editor {
         };
         let length = self.time_selection.map_or(Time::from_secs(5), |(start, end)| end - start);
         // Selecting a time leaves the cursor at its end.
-        let selected = self.time_selection.filter(|(_, end)| self.cursor == *end).map(|(start, _)| start);
+        let selected = self.time_selection.filter(|(_, end)| self.is_cursor_at(*end)).map(|(start, _)| start);
         let start = at.or(selected).unwrap_or(self.cursor);
         let wanted = track_index.and_then(|index| self.project.tracks.get(index));
         let wanted = wanted.filter(|track| track.kind == TrackKind::Video && track.is_free(start, start + length));
@@ -887,10 +890,15 @@ impl Editor {
     /// end of the selection, where a loop begins again.
     fn playback_start(&self, direction: Direction) -> Time {
         match self.time_selection.filter(|_| self.loop_playback) {
-            Some((start, end)) if direction == Direction::Forward && self.cursor == end => start,
-            Some((start, end)) if direction == Direction::Reverse && self.cursor == start => end,
+            Some((start, end)) if direction == Direction::Forward && self.is_cursor_at(end) => start,
+            Some((start, end)) if direction == Direction::Reverse && self.is_cursor_at(start) => end,
             _ => self.cursor,
         }
+    }
+
+    /// Whether the cursor is at `time`, that a selection may have rounded to a frame.
+    fn is_cursor_at(&self, time: Time) -> bool {
+        self.cursor == time || self.quantize(self.cursor) == time
     }
 
     /// `Space`: play, or stop and return to where playback started (the
@@ -1948,6 +1956,14 @@ mod tests {
         editor.tick(now + Duration::from_millis(2500));
         assert!(editor.is_playing() && editor.playhead(now + Duration::from_millis(2500)) < Time::from_secs(4));
         editor.toggle_play_return(now);
+        // At the end of a clip that is between two frames: `O` rounds it.
+        editor.cursor = Time::from_secs(4) + Time::from_millis(7);
+        editor.mark_out(now);
+        assert_ne!(editor.time_selection.unwrap().1, editor.cursor);
+        editor.toggle_play_return(now);
+        assert_eq!(editor.playhead(now), Time::from_secs(2));
+        editor.toggle_play_return(now);
+        editor.time_selection = Some((Time::from_secs(2), Time::from_secs(4)));
         editor.cursor = Time::from_secs(2);
         editor.shuttle(now, Direction::Reverse);
         assert_eq!(editor.playhead(now), Time::from_secs(4));
@@ -1965,17 +1981,5 @@ mod tests {
         editor.import_media("Z:/vegars/lent.mp4".into(), Some(Placement { at: Time::ZERO, track_index: None }));
         editor.new_project(Instant::now());
         assert!(editor.pending_imports.is_empty());
-    }
-
-    #[test]
-    fn a_keyframe_set_while_playing_pauses() {
-        let mut editor = Editor::default();
-        editor.generate_test_clips();
-        let id = editor.project.tracks[0].events[0].id;
-        editor.toggle_play_stay(Instant::now());
-        let gain = Edit::SetEventGain { ids: vec![id], gain: 0.5 };
-        assert!(editor.apply_live(gain, 1) && editor.is_playing());
-        let key = vegars_core::FxKey { time: Time::ZERO, fx: Default::default(), interpolation: Default::default() };
-        assert!(editor.apply_live(Edit::SetFxKey { id, key }, 2) && !editor.is_playing());
     }
 }
