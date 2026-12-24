@@ -39,13 +39,16 @@ pub fn cut_ranges(
             project.tracks.iter().filter(holds).map(|track| track.id).collect()
         }
     };
-    // How long each event fades in over the one before it.
+    // How long each part of a clip fades in over what it follows. What is laid
+    // over a longer event does not follow it.
     let mut fades: HashMap<EventId, Time> = HashMap::new();
     for events in project.tracks.iter().filter(|track| moved.contains(&track.id)).map(|track| &track.events) {
-        for (event, next) in events.iter().zip(events.iter().skip(1)) {
-            if event.end() <= next.end() {
-                fades.insert(next.id, (event.end() - next.start).max(Time::ZERO));
+        let mut reach = Time::ZERO;
+        for event in events {
+            if event.group.is_some() && event.start <= reach && reach <= event.end() {
+                fades.insert(event.id, reach - event.start);
             }
+            reach = reach.max(event.end());
         }
     }
     with_whole_clips(project, &[], |project| {
@@ -281,6 +284,32 @@ mod tests {
                 assert_eq!([video, voice].map(shown), [secs(17.0); 2]);
             }
         }
+    }
+
+    #[test]
+    fn what_is_laid_over_a_clip_takes_nothing_from_it() {
+        let (mut project, video) = project_with_track();
+        let [voice, music] = ["Voix", "Musique"].map(|name| project.add_track(TrackKind::Audio, name));
+        // Two clips that dissolve into each other, two photos over the first one,
+        // and effects a little after the end of the music.
+        for (start, end) in [(0.0, 40.0), (38.0, 50.0)] {
+            let ids = [video, voice].map(|track| add(&mut project, track, start, end - start));
+            group_events(&mut project, &ids).unwrap();
+        }
+        for start in [5.0, 20.0] {
+            add(&mut project, video, start, 3.0);
+        }
+        add(&mut project, music, 0.0, 32.0);
+        let effects = [33.0, 45.0].map(|start| add(&mut project, music, start, 4.0));
+        group_events(&mut project, &effects).unwrap();
+
+        let ranges = [(10.0, 11.0), (30.0, 32.0)].map(|(from, to)| (secs(from), secs(to)));
+        cut_ranges(&mut project, voice, &ranges, RippleScope::AllTracks).unwrap();
+
+        let spans = |track| parts(&project, track).iter().map(|(start, end, _)| (*start, *end)).collect::<Vec<_>>();
+        assert_eq!(spans(voice), [(0.0, 10.0), (10.0, 29.0), (29.0, 37.0), (35.0, 47.0)]);
+        assert_eq!(spans(video), [(0.0, 10.0), (5.0, 8.0), (10.0, 29.0), (19.0, 22.0), (29.0, 37.0), (35.0, 47.0)]);
+        assert_eq!(spans(music), [(0.0, 32.0), (30.0, 34.0), (42.0, 46.0)]);
     }
 
     #[test]
