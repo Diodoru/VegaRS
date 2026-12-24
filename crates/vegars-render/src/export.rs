@@ -278,8 +278,7 @@ fn render_to_file(
     stretched.prepare(&request.project, &sources, true);
     let blur_scale = settings.height as f32 / request.project.settings.height.max(1) as f32;
     let start = request.range.0;
-    // On a whole sample, for the sources to be played as they are.
-    let sound_start = (start.as_secs_f64() * f64::from(EXPORT_AUDIO_RATE)).round() / f64::from(EXPORT_AUDIO_RATE);
+    let sound_start = loudness::whole_sample(start);
     let audio_rate = f64::from(EXPORT_AUDIO_RATE);
     let mut project = request.project.clone();
     let mut gain = 1.0;
