@@ -233,7 +233,8 @@ mod tests {
         let content = EventContent::default_solid_color();
         ops::insert_generated(&mut project, track, "fond", Time::ZERO, Time::from_secs(seconds), content).unwrap();
         let settings = PRESETS[4].settings(&project);
-        ExportRequest { path, settings, range: (Time::ZERO, Time::from_secs(seconds)), project, audio: HashMap::new() }
+        let range = (Time::ZERO, Time::from_secs(seconds));
+        ExportRequest { path, settings, range, project, audio: HashMap::new(), missing: Vec::new() }
     }
 
     #[test]
