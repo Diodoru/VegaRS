@@ -6,7 +6,7 @@ use std::sync::Arc;
 use crate::error::{EditError, EditResult};
 use crate::event::{Channels, Event, MAX_RATE, MIN_RATE};
 use crate::fade::FadeCurve;
-use crate::ids::{EventId, GroupId, TrackId};
+use crate::ids::{EventId, GroupId, MediaId, TrackId};
 use crate::ops::ripple::{self, Gap};
 use crate::project::Project;
 use crate::time::Time;
@@ -340,6 +340,12 @@ pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditR
     // How far each can go, both ways. A photo has nothing to slip.
     let mut limits: HashMap<EventId, (Time, Time)> = HashMap::new();
     let mut clips: HashMap<GroupId, (Time, Time)> = HashMap::new();
+    let mut recordings: HashMap<(GroupId, MediaId), usize> = HashMap::new();
+    for event in ids.iter().filter_map(|id| project.event(*id)) {
+        if let (Some(group), Some(media)) = (event.group, event.media) {
+            *recordings.entry((group, media)).or_default() += 1;
+        }
+    }
     for id in &ids {
         let event = project.event(*id).ok_or(EditError::EventNotFound(*id))?;
         let duration = event.media.and_then(|media| project.media(media)).map(|media| media.duration);
@@ -351,7 +357,10 @@ pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditR
         let after = (latest - event.source_offset).scale(1.0 / event.rate);
         let limit = if event.reversed { (-before, after) } else { (-after, before) };
         limits.insert(*id, limit);
-        if let Some(group) = event.group.filter(|_| !project.ignore_groups) {
+        // Music laid whole under a clip has nowhere to go: it does not hold it.
+        let is_whole = limit == (Time::ZERO, Time::ZERO);
+        let alone = event.group.zip(event.media).is_some_and(|key| recordings.get(&key) == Some(&1));
+        if let Some(group) = event.group.filter(|_| !project.ignore_groups && !(is_whole && alone)) {
             let clip = clips.entry(group).or_insert(limit);
             *clip = (clip.0.max(limit.0), clip.1.min(limit.1));
         }
@@ -360,6 +369,7 @@ pub fn slip_events(project: &mut Project, ids: &[EventId], delta: Time) -> EditR
     for (id, own) in limits {
         let event = project.event_mut(id)?;
         let (least, most) = event.group.and_then(|group| clips.get(&group)).copied().unwrap_or(own);
+        let (least, most) = (least.max(own.0), most.min(own.1));
         let shift = delta.clamp(least, most).scale(event.rate);
         slipped |= shift != Time::ZERO;
         event.source_offset += if event.reversed { shift } else { -shift };
@@ -867,6 +877,16 @@ mod tests {
             assert_eq!(offsets(&project), expected, "by {delta}");
             assert_eq!(slipped.is_ok(), expected != [5.0, 3.0]);
         }
+        // Music laid whole under them does not hold them.
+        let mut scored = project.clone();
+        let song = scored.add_media("musique.wav", secs(9.0), None, None);
+        let (start, length, source_offset) = (secs(8.0), secs(9.0), Time::ZERO);
+        let spec = crate::EventSpec { name: "m".into(), media: Some(song), start, length, source_offset };
+        let music = scored.add_event(audio, spec).unwrap();
+        scored.event_mut(music).unwrap().group = scored.event(ids[0]).unwrap().group;
+        slip_events(&mut scored, &ids[..1], secs(1.0)).unwrap();
+        assert_eq!(offsets(&scored), [4.0, 2.0]);
+        assert_eq!(scored.event(music).unwrap().source_offset, Time::ZERO);
         // Backwards, and on their own.
         let mut reversed = project.clone();
         reversed.event_mut(ids[0]).unwrap().reversed = true;
