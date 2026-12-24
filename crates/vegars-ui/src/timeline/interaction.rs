@@ -114,7 +114,10 @@ impl Drag {
             | Drag::EnvelopePoint { id, .. }
             | Drag::Velocity { id, .. } => HashSet::from([*id]),
             Drag::TrackEnvelope { hit, .. } => {
-                let [before, now] = [before, now].map(|project| project.track(hit.track)?.envelope(hit.kind));
+                let [before, now] = [before, now].map(|project| {
+                    let envelope = project.track(hit.track).and_then(|track| track.envelope(hit.kind));
+                    (project.track_index(hit.track), envelope)
+                });
                 return before == now;
             }
             Drag::Mark { hit, .. } => return hit.mark.span(before) == hit.mark.span(now),
@@ -700,10 +703,11 @@ mod tests {
 
     #[test]
     fn a_drag_is_given_up_when_what_it_holds_changes() {
+        use vegars_core::{Envelope, EnvelopeKind};
         let shift = |id| Edit::MoveEvents { ids: vec![id], delta: secs(10.0), track_delta: 0 };
         type Change<'a> = &'a dyn Fn(&mut Editor, EventId);
         let on_clip = (23.0, 0, 50.0);
-        let cases: [(Spot, Change); 6] = [
+        let cases: [(Spot, Change); 7] = [
             (on_clip, &|editor, _| (0..2).for_each(|_| editor.undo())),
             // About another clip, but it can be redone.
             (on_clip, &|editor, _| editor.undo()),
@@ -712,6 +716,8 @@ mod tests {
             ((20.2, 0, 50.0), &|editor, id| _ = editor.apply(Edit::DeleteEvents { ids: vec![id] })),
             // The second keyframe is now the first one.
             ((25.0, 0, 19.0), &|editor, id| _ = editor.apply(Edit::RemoveEnvelopePoint { id, index: 0 })),
+            // The sound track goes down, with the envelope that is held.
+            ((25.0, 2, 38.0), &|editor, _| editor.add_track(TrackKind::Video)),
             // In the marker bar.
             ((50.5, 0, -32.0), &|editor, _| {
                 editor.apply(Edit::MoveMarker { id: editor.project.markers[0].id, time: secs(70.0) });
@@ -724,6 +730,10 @@ mod tests {
             let point = |at: f64| EnvelopePoint { time: secs(at), value: 1.0, curve: Default::default() };
             editor.project.event_mut(id).unwrap().envelope = vec![point(1.5), point(5.0), point(9.0)];
             vegars_core::ops::add_marker(&mut editor.project, secs(50.0), "").unwrap();
+            let mut volume = Envelope::new(EnvelopeKind::Volume);
+            volume.set_point(point(25.0));
+            let sound = editor.project.tracks[2].id;
+            editor.project.track_mut(sound).unwrap().envelopes = vec![volume];
             editor.apply(shift(id));
             editor.apply(shift(other));
             let mut interaction = Interaction::default();
