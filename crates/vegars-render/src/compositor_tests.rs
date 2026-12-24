@@ -89,6 +89,18 @@ fn media(id: u64) -> Layer {
     }
 }
 
+/// A white title in the middle of the frame.
+fn title(text: &str, size: f32) -> Layer {
+    let content = LayerContent::Text {
+        text: text.into(),
+        size,
+        color: [255, 255, 255, 255],
+        position: [0.5, 0.5],
+        style: Default::default(),
+    };
+    Layer { content, ..solid([0.0; 3], 1.0) }
+}
+
 fn frame(width: u32, height: u32, layout: PixelLayout, planes: Vec<Vec<u8>>) -> Arc<VideoFrame> {
     Arc::new(VideoFrame {
         width,
@@ -349,6 +361,25 @@ fn pictures_keep_their_shape_and_their_transparency() {
 }
 
 #[test]
+fn what_is_transparent_does_not_darken_the_edges() {
+    // White shapes over white: a logo, black where it is transparent as most
+    // tools write it, and a title.
+    let logo =
+        (0..64).flat_map(|n| if (2..6).contains(&(n % 8)) && (2..6).contains(&(n / 8)) { [255; 4] } else { [0; 4] });
+    let mut frames = Frames(HashMap::from([(MediaId(1), frame(8, 8, PixelLayout::Rgba, vec![logo.collect()]))]));
+    for shape in [media(1), title("WAM", 0.4)] {
+        for scale in [0.4, 1.0, 1.7] {
+            let transform = Transform2D { scale: [scale; 2], rotation: 10.0, ..Default::default() };
+            let shape = Layer { transform, ..shape.clone() };
+            let scene = Scene { tracks: vec![track(vec![solid([1.0; 3], 1.0)]), track(vec![shape])] };
+            let Some(picture) = render_with(&scene, &mut frames, (160, 90)) else { return };
+            let darkest = picture.pixels.iter().min().unwrap();
+            assert!(*darkest >= 253, "{darkest} at {scale}");
+        }
+    }
+}
+
+#[test]
 fn pan_crop_places_layers_like_the_reference_geometry() {
     let placed =
         |transform: Transform2D| Scene { tracks: vec![track(vec![Layer { transform, ..solid(ORANGE, 1.0) }])] };
@@ -446,20 +477,7 @@ fn the_last_frame_stands_in_while_the_next_one_is_decoding() {
 
 #[test]
 fn titles_are_drawn_over_the_picture() {
-    let title = Layer {
-        content: LayerContent::Text {
-            text: "VEGARS".into(),
-            size: 0.5,
-            color: [255, 255, 255, 255],
-            position: [0.5, 0.5],
-            style: Default::default(),
-        },
-        gain: 1.0,
-        fx: VideoFx::default(),
-        lut: None,
-        transform: Transform2D::default(),
-    };
-    let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title])] };
+    let scene = Scene { tracks: vec![track(vec![solid(TEAL, 1.0)]), track(vec![title("VEGARS", 0.5)])] };
     let Some(picture) = render_with(&scene, &mut Frames::default(), (160, 90)) else { return };
 
     let white = (0..160)
