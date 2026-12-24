@@ -1,7 +1,8 @@
-//! Placeholder clips for trying the timeline before real media can be
-//! imported.
+//! Clips without media, for the tests of the interface.
 
 use vegars_core::{ops, EditResult, EventSpec, Project, Time, TrackId, TrackKind};
+
+use crate::editor::Editor;
 
 /// `(offset, length)` in seconds of each generated clip, relative to the
 /// first one. Clips 1 and 2 butt together, a gap precedes clip 3, and clips
@@ -34,6 +35,13 @@ pub fn generate_test_clips(project: &mut Project) -> EditResult<()> {
     Ok(())
 }
 
+impl Editor {
+    /// Add a few grouped video/audio placeholder clips after the last event.
+    pub fn generate_test_clips(&mut self) {
+        self.apply_with("Générer des clips de test", generate_test_clips);
+    }
+}
+
 fn first_track(project: &mut Project, kind: TrackKind, name: &str) -> TrackId {
     match project.tracks.iter().find(|track| track.kind == kind) {
         Some(track) => track.id,
@@ -41,7 +49,6 @@ fn first_track(project: &mut Project, kind: TrackKind, name: &str) -> TrackId {
     }
 }
 
-#[cfg(test)]
 mod tests {
     use vegars_core::{History, OverlapKind};
 
