@@ -15,7 +15,9 @@ pub mod video_fx;
 
 use std::ops::RangeInclusive;
 
-use egui::{Slider, SliderClamping};
+use egui::{Response, Slider, SliderClamping, Ui};
+
+use crate::editor::Editor;
 
 /// A number as it is typed, with a decimal point or a comma.
 pub fn parse_number(text: &str) -> Option<f64> {
@@ -38,4 +40,14 @@ pub fn edit_slider(value: &mut f32, range: RangeInclusive<f32>, decimals: i32) -
         f64::from(*value)
     });
     slider.clamping(SliderClamping::Edits).max_decimals(decimals as usize).custom_parser(parse_number)
+}
+
+/// Show a slider that a double-click brings back to its neutral value. A number
+/// typed in it is an undo step, as is each drag (see [`crate::dock::show`]).
+pub fn add_slider(ui: &mut Ui, editor: &mut Editor, slider: Slider<'_>) -> Response {
+    let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
+    if response.gained_focus() {
+        editor.end_live();
+    }
+    response
 }

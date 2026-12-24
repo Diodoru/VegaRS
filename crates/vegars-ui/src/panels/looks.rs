@@ -4,7 +4,7 @@
 use std::hash::{Hash, Hasher};
 use std::time::Instant;
 
-use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Slider, Stroke, Ui};
+use egui::{vec2, CollapsingHeader, Color32, Grid, RichText, Sense, Shape, Stroke, Ui};
 use vegars_core::{
     ChromaKey, Edit, Event, EventContent, EventId, FxKey, Interpolation, LutId, LutUse, Mask, MaskShape, Time, VideoFx,
     Wheels,
@@ -12,8 +12,8 @@ use vegars_core::{
 use vegars_render::Cube;
 
 use crate::editor::Editor;
-use crate::panels::edit_slider;
 use crate::panels::keys::Keys;
+use crate::panels::{add_slider, edit_slider};
 use crate::theme;
 
 /// The effects being edited: those of the first selected event at the cursor.
@@ -81,28 +81,6 @@ impl Grading {
     }
 }
 
-/// What was done to a slider.
-enum Moved {
-    No,
-    To,
-    /// Double-clicked: back to the neutral value.
-    Reset,
-}
-
-fn moved(ui: &mut Ui, editor: &mut Editor, slider: Slider<'_>) -> Moved {
-    let response = ui.add(slider).on_hover_text("Double-clic pour revenir à la valeur neutre");
-    if response.drag_stopped() || response.lost_focus() {
-        editor.end_live();
-    }
-    // Sliders round what they show, which is not a change.
-    let touched = response.dragged() || response.has_focus() || response.lost_focus() || response.clicked();
-    match (response.double_clicked(), response.changed() && touched) {
-        (true, _) => Moved::Reset,
-        (_, true) => Moved::To,
-        _ => Moved::No,
-    }
-}
-
 /// Red, green and blue around the wheel, a third of a turn apart.
 const DIRECTIONS: [[f32; 2]; 3] = [[1.0, 0.0], [-0.5, 0.866_025_4], [-0.5, -0.866_025_4]];
 
@@ -120,20 +98,19 @@ fn from_wheel(level: f32, point: [f32; 2]) -> [f32; 3] {
 
 /// A colour wheel for `rgb`, whose rim is `reach` away from its centre.
 /// Returns the new value when it changes.
-fn wheel(ui: &mut Ui, editor: &mut Editor, rgb: [f32; 3], reach: f32) -> Option<[f32; 3]> {
+fn wheel(ui: &mut Ui, rgb: [f32; 3], reach: f32) -> Option<[f32; 3]> {
     const RADIUS: f32 = 42.0;
     let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(RADIUS * 2.0 + 4.0), Sense::click_and_drag());
     let (level, point) = to_wheel(rgb);
     let mut changed = None;
+    // The mouse can still move in the frame of the release.
+    let dragged = response.dragged() || response.drag_stopped();
     if response.double_clicked() {
         changed = Some(from_wheel(level, [0.0; 2]));
-    } else if let Some(pos) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+    } else if let Some(pos) = response.interact_pointer_pos().filter(|_| dragged) {
         let offset = (pos - rect.center()) / RADIUS;
         let offset = if offset.length() > 1.0 { offset.normalized() } else { offset };
         changed = Some(from_wheel(level, [offset.x * reach, -offset.y * reach]));
-    }
-    if response.drag_stopped() {
-        editor.end_live();
     }
 
     let mut mesh = egui::Mesh::default();
@@ -178,14 +155,17 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                     ui.vertical(|ui| {
                         ui.label(name);
                         let value = [current.lift, current.gamma, current.gain][index];
-                        let mut changed = wheel(ui, editor, value, reach);
-                        let (mut level, point) = to_wheel(value);
+                        let mut changed = wheel(ui, value, reach);
+                        let (shown, point) = to_wheel(value);
+                        let mut level = shown;
                         ui.spacing_mut().slider_width = 60.0;
-                        let control = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index > 0);
-                        match moved(ui, editor, control) {
-                            Moved::To => changed = Some(from_wheel(level, point)),
-                            Moved::Reset => changed = Some(from_wheel(neutral, point)),
-                            Moved::No => {}
+                        let slider = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index > 0);
+                        if add_slider(ui, editor, slider).double_clicked() {
+                            level = neutral;
+                        }
+                        // Going through the wheel changes a balance by a hair.
+                        if level != shown {
+                            changed = Some(from_wheel(level, point));
                         }
                         if let Some(rgb) = changed {
                             let mut fx = grading.current;
@@ -242,13 +222,12 @@ pub fn lut(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
         ui.horizontal(|ui| {
             ui.label("Intensité");
             let mut shown = used.amount * 100.0;
-            let response = ui.add(edit_slider(&mut shown, 0.0..=100.0, 0).suffix(" %"));
+            if ui.add(edit_slider(&mut shown, 0.0..=100.0, 0).suffix(" %")).gained_focus() {
+                editor.end_live();
+            }
             if shown != used.amount * 100.0 {
                 let lut = Some(LutUse { amount: shown / 100.0, ..used });
                 grading.change(editor, VideoFx { lut, ..grading.current }, "lut");
-            }
-            if response.drag_stopped() || response.lost_focus() {
-                editor.end_live();
             }
         });
     });
@@ -317,12 +296,8 @@ pub fn chroma_key(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 let mut changed = key;
                 let mut row = |ui: &mut Ui, name: &str, value: &mut f32, range: (f32, f32), neutral: f32| {
                     ui.label(name);
-                    let mut shown = *value;
-                    let control = edit_slider(&mut shown, range.0..=range.1, 3);
-                    match moved(ui, editor, control) {
-                        Moved::To => *value = shown,
-                        Moved::Reset => *value = neutral,
-                        Moved::No => {}
+                    if add_slider(ui, editor, edit_slider(value, range.0..=range.1, 3)).double_clicked() {
+                        *value = neutral;
                     }
                     ui.end_row();
                 };
@@ -370,12 +345,13 @@ pub fn mask(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
             let mut row = |ui: &mut Ui, name: &str, value: &mut f32, range: (f32, f32), neutral: f32, unit: &str| {
                 ui.label(name);
                 let factor = if unit == "°" { 1.0 } else { 100.0 };
-                let mut shown = *value * factor;
-                let control = edit_slider(&mut shown, range.0 * factor..=range.1 * factor, 1);
-                match moved(ui, editor, control.suffix(unit)) {
-                    Moved::To => *value = shown / factor,
-                    Moved::Reset => *value = neutral,
-                    Moved::No => {}
+                let before = *value * factor;
+                let mut shown = before;
+                let slider = edit_slider(&mut shown, range.0 * factor..=range.1 * factor, 1).suffix(unit);
+                if add_slider(ui, editor, slider).double_clicked() {
+                    *value = neutral;
+                } else if shown != before {
+                    *value = shown / factor;
                 }
                 ui.end_row();
             };

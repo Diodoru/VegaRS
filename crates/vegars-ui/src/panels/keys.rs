@@ -178,7 +178,9 @@ fn curve(ui: &mut Ui, salt: &str, controls: [f32; 4]) -> Option<[f32; 4]> {
             let second = points[1].distance(origin) < points[0].distance(origin);
             ui.data_mut(|data| data.insert_temp(grabbed_id, usize::from(second)));
         }
-        if let Some(pos) = response.interact_pointer_pos().filter(|_| response.dragged()) {
+        // The mouse can still move in the frame of the release.
+        let dragged = response.dragged() || response.drag_stopped();
+        if let Some(pos) = response.interact_pointer_pos().filter(|_| dragged) {
             let index: usize = ui.data(|data| data.get_temp(grabbed_id)).unwrap_or(0);
             let round = |value: f32| (value * 100.0).round() / 100.0;
             let mut moved = controls;
@@ -227,6 +229,30 @@ mod tests {
         assert_eq!(neighbour_key(&keys, Time::from_secs(4), tolerance, false), Some(Time::from_secs(1)));
         assert_eq!(neighbour_key(&keys, Time::from_secs(9), tolerance, true), None);
         assert_eq!(neighbour_key(&keys, Time::ZERO, tolerance, false), None);
+    }
+
+    #[test]
+    fn a_curve_follows_the_mouse_until_it_is_let_go() {
+        use egui::{Event as Input, Modifiers, PointerButton};
+        let ctx = egui::Context::default();
+        let mut controls = [0.25, 0.1, 0.75, 0.9];
+        let mut frame = |events| {
+            let screen_rect = Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(500.0, 300.0)));
+            let output = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                controls = curve(ui, "test", controls).unwrap_or(controls);
+            });
+            output.drop_without_applying_deltas();
+            controls
+        };
+        let button = |pos, pressed| {
+            let (button, modifiers) = (PointerButton::Primary, Modifiers::NONE);
+            vec![Input::PointerMoved(pos), Input::PointerButton { pos, button, pressed, modifiers }]
+        };
+        frame(vec![]);
+        frame(button(pos2(50.0, 120.0), true));
+        let halfway = frame(vec![Input::PointerMoved(pos2(70.0, 90.0))]);
+        let end = frame(button(pos2(90.0, 60.0), false));
+        assert!(end[0] > halfway[0] && end[1] > halfway[1], "{halfway:?}, then {end:?}");
     }
 
     #[test]
