@@ -678,10 +678,10 @@ impl VideoReader {
                 if self.step > 1 && self.frame_rate == Rational::new(FINEST_RATE, 1) {
                     // Its start can fall between two indices. That is where a
                     // project looks for it, or was cut: it takes the first one,
-                    // give or take the rounding of its clock. One slower than a
-                    // thousand per second counts the frames, and rounds nothing.
+                    // give or take the rounding of its clock. Not more than a bit:
+                    // the slowest ones count the frames, and round nothing.
                     let rounding = 0.5 * self.time_base * self.frame_rate();
-                    (at + rounding.min(0.12)).floor() as i64
+                    (at + rounding.min(0.1)).floor() as i64
                 } else {
                     at.round() as i64
                 }
