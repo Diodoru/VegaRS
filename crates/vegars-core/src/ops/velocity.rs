@@ -9,16 +9,16 @@ use crate::time::{Time, TICKS_PER_SECOND};
 use crate::track::TrackKind;
 use crate::velocity::{self, MAX_VELOCITY, MIN_VELOCITY};
 
-/// Points that stand for the curved segment starting at the index `first`, up to
-/// `end`. The source goes exactly as far.
-fn straight_until(points: &[EnvelopePoint], first: usize, end: Time) -> Vec<EnvelopePoint> {
-    let start = points[first].time;
+/// The point of an envelope at `time`, followed by a straight line.
+fn point_at(points: &[EnvelopePoint], time: Time) -> EnvelopePoint {
+    EnvelopePoint { time, value: envelope::value_at(points, time).unwrap_or(1.0), curve: Default::default() }
+}
+
+/// Points that stand for a part of a curved segment, strictly between its ends.
+/// The source goes exactly as far.
+fn straight_between(points: &[EnvelopePoint], start: Time, end: Time) -> Vec<EnvelopePoint> {
     let mut straight = envelope::straightened(points, start, end);
-    let value = envelope::value_at(points, end).unwrap_or(1.0);
-    let line: Vec<EnvelopePoint> = std::iter::once(EnvelopePoint { curve: Default::default(), ..points[first] })
-        .chain(straight.iter().copied())
-        .chain([EnvelopePoint { time: end, value, curve: Default::default() }])
-        .collect();
+    let line = [&[point_at(points, start)], straight.as_slice(), &[point_at(points, end)]].concat();
     // Each point counts for the time to the next one.
     let missing = velocity::travelled(points, start, end) - velocity::travelled(&line, start, end);
     let each = (end - start).as_secs_f64() * straight.len() as f64 / (straight.len() + 1) as f64;
@@ -37,7 +37,16 @@ pub fn freeze_frame(project: &mut Project, ids: &[EventId], at: Time) -> EditRes
         let local = at - event.start;
         let speed = event.velocity_at(at);
         let curved = envelope::curved_around(&event.velocity, local);
-        let straight = curved.map(|first| straight_until(&event.velocity, first, local));
+        let straight = curved.map(|first| {
+            let (points, from) = (&event.velocity, event.velocity[first].time);
+            if from >= Time::ZERO || local == Time::ZERO {
+                return straight_between(points, from, local);
+            }
+            // The picture depends on what comes after the start of the event only,
+            // which has to be right on its own.
+            let start = vec![point_at(points, Time::ZERO)];
+            [straight_between(points, from, Time::ZERO), start, straight_between(points, Time::ZERO, local)].concat()
+        });
         event.velocity.retain(|point| point.time < local);
         if let Some((last, straight)) = event.velocity.last_mut().zip(straight) {
             last.curve = Default::default();
@@ -237,6 +246,30 @@ mod tests {
                     };
                     assert_eq!(frame(&project, time), frame(&before, at), "reversed {reversed}, frozen at {at}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_curve_that_was_split_is_frozen_on_the_right_picture() {
+        for (curve, at) in [(FadeCurve::Smooth, 13.0), (FadeCurve::Sharp, 18.0), (FadeCurve::Fast, 12.0)] {
+            let (mut project, track) = project_with_track();
+            let id = add(&mut project, track, 10.0, 12.0);
+            // From three times faster to a stop, in ten seconds.
+            project.event_mut(id).unwrap().velocity =
+                vec![EnvelopePoint { curve, ..point(0.0, 3.0) }, point(10.0, 0.0)];
+            let before = project.clone();
+            let right = split_event(&mut project, id, secs(12.0)).unwrap();
+            freeze_frame(&mut project, &[right], secs(at)).unwrap();
+            for time in [at, at + 1.0] {
+                let moved = source_at(&project, right, time) - source_at(&before, id, at);
+                assert!(moved.abs() < 1e-5, "{curve:?} frozen at {at}: {moved} s away");
+            }
+            // What the split left out comes back as it was.
+            trim_event_start(&mut project, right, secs(10.0)).unwrap();
+            for time in instants(10.0, at) {
+                let moved = source_at(&project, right, time) - source_at(&before, id, time);
+                assert!(moved.abs() < 0.02, "{curve:?} at {time}: {moved}");
             }
         }
     }
