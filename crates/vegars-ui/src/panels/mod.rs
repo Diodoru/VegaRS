@@ -15,7 +15,7 @@ pub mod video_fx;
 
 use std::ops::RangeInclusive;
 
-use egui::{Response, Slider, SliderClamping, Ui};
+use egui::{InputState, PointerButton, Response, Slider, SliderClamping, Ui};
 
 use crate::editor::Editor;
 
@@ -50,4 +50,11 @@ pub fn add_slider(ui: &mut Ui, editor: &mut Editor, slider: Slider<'_>) -> Respo
         editor.end_live();
     }
     response
+}
+
+/// Whether a slider was double-clicked, on its number or on its rail. The rail
+/// only senses drags: egui does not tell of its double-clicks.
+pub fn is_reset(slider: &Response) -> bool {
+    let double_click = |input: &InputState| input.pointer.button_double_clicked(PointerButton::Primary);
+    slider.enabled() && slider.contains_pointer() && slider.ctx.input(double_click)
 }

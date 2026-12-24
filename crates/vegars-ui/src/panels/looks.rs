@@ -13,7 +13,7 @@ use vegars_render::Cube;
 
 use crate::editor::Editor;
 use crate::panels::keys::Keys;
-use crate::panels::{add_slider, edit_slider};
+use crate::panels::{add_slider, edit_slider, is_reset};
 use crate::theme;
 
 /// The effects being edited: those of the first selected event at the cursor.
@@ -160,7 +160,7 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                         let mut level = shown;
                         ui.spacing_mut().slider_width = 60.0;
                         let slider = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index > 0);
-                        if add_slider(ui, editor, slider).double_clicked() {
+                        if is_reset(&add_slider(ui, editor, slider)) {
                             level = neutral;
                         }
                         // Going through the wheel changes a balance by a hair.
@@ -296,7 +296,7 @@ pub fn chroma_key(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 let mut changed = key;
                 let mut row = |ui: &mut Ui, name: &str, value: &mut f32, range: (f32, f32), neutral: f32| {
                     ui.label(name);
-                    if add_slider(ui, editor, edit_slider(value, range.0..=range.1, 3)).double_clicked() {
+                    if is_reset(&add_slider(ui, editor, edit_slider(value, range.0..=range.1, 3))) {
                         *value = neutral;
                     }
                     ui.end_row();
@@ -348,7 +348,7 @@ pub fn mask(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                 let before = *value * factor;
                 let mut shown = before;
                 let slider = edit_slider(&mut shown, range.0 * factor..=range.1 * factor, 1).suffix(unit);
-                if add_slider(ui, editor, slider).double_clicked() {
+                if is_reset(&add_slider(ui, editor, slider)) {
                     *value = neutral;
                 } else if shown != before {
                     *value = shown / factor;
