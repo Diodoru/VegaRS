@@ -67,7 +67,8 @@ impl Editor {
         sorted.sort_unstable();
         let mut hasher = DefaultHasher::new();
         (NUDGE, sorted).hash(&mut hasher);
-        let delta = Time::from_frames(frames, self.project.settings.frame_rate);
+        // Rounded down: an event that starts a tick after its frame is missing in it.
+        let delta = -Time::from_frames(-frames, self.project.settings.frame_rate);
         self.apply_live(Edit::MoveEvents { ids, delta, track_delta: 0 }, hasher.finish());
     }
 
