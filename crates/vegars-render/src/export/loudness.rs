@@ -28,6 +28,13 @@ pub fn normalised_master(master: MasterBus) -> MasterBus {
     MasterBus { limiter, ..master }
 }
 
+/// A position on the timeline, in seconds, on a whole sample: the sources are
+/// then played as they are.
+pub fn whole_sample(time: Time) -> f64 {
+    let rate = f64::from(EXPORT_AUDIO_RATE);
+    (time.as_secs_f64() * rate).round() / rate
+}
+
 /// Loudness of the part `start..end` of `project` mixed with `gain`. `None`
 /// when it is silent or when `cancelled`.
 fn measure(
@@ -42,7 +49,8 @@ fn measure(
     let mut mixer = Mixer::new(EXPORT_AUDIO_RATE).with_gain(gain);
     let mut meter = LoudnessMeter::default();
     let mut left = ((end - start).as_secs_f64() * rate).round().max(0.0) as usize;
-    let mut position = start.as_secs_f64();
+    // The same samples as the export.
+    let mut position = whole_sample(start);
     let mut block = vec![0.0; BLOCK_FRAMES * 2];
     while left > 0 {
         if cancelled() {

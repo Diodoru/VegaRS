@@ -221,19 +221,17 @@ impl StreamDecoder {
         if decoded.channel_layout().is_empty() {
             decoded.set_channel_layout(ChannelLayout::default(i32::from(decoded.channels())));
         }
-        // Television goes from a film in 5.1 to an advert in stereo.
-        let changed = self.resampler.as_ref().is_some_and(|resampler| {
-            let input = resampler.input();
-            (input.format, input.rate) != (decoded.format(), decoded.rate())
-                || input.channel_layout != decoded.channel_layout()
-        });
-        if changed {
+        let mut converted = self.convert(&mut decoded);
+        if converted.as_ref().is_err_and(|error| *error == ffmpeg::Error::InputChanged) {
+            // Television goes from a film in 5.1 to an advert in stereo. The
+            // resampler tells: it alone can compare custom channel layouts.
             if !self.flush_resampler(sink) {
                 return false;
             }
             self.resampler = None;
+            converted = self.convert(&mut decoded);
         }
-        match self.convert(&mut decoded) {
+        match converted {
             Ok(converted) => self.emit(&converted, sink),
             Err(error) => {
                 self.error = Some(error);
