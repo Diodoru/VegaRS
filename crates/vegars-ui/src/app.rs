@@ -467,6 +467,11 @@ impl VegarsApp {
                     editor.add_region();
                     ui.close();
                 }
+                let hint = "Les marqueurs, au format de la description d'une vidéo.\nPour un rendu du projet entier.";
+                if ui.button("Copier les chapitres YouTube").on_hover_text(hint).clicked() {
+                    editor.copy_chapters();
+                    ui.close();
+                }
                 ui.separator();
                 for (label, content) in [
                     ("Événement de réglage", vegars_core::EventContent::Adjustment),
