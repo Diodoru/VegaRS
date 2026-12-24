@@ -94,10 +94,12 @@ pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precompositi
         track.solo = false;
     }
     let sounds = || alone.tracks.iter().filter(|track| track.kind == TrackKind::Audio && !track.events.is_empty());
+    // Whether something that is left out turns a track down.
     let ducked = |track: &Arc<Track>| {
         let source = track.audio_fx.ducking.source.filter(|_| track.audio_fx.ducking.enabled);
         let source = source.and_then(|source| project.track(source)).filter(|source| !source.mute);
-        source.is_some_and(|source| left_on(source.id, range).any(|event| !event.muted))
+        let heard = |source: &Track, event: &Event| left_on(source.id, (event.start, event.end())).any(|e| !e.muted);
+        source.is_some_and(|source| track.events.iter().any(|event| heard(source, event)))
     };
     if sounds().count() > 1 && sounds().any(ducked) {
         return Err(EditError::DuckedFromOutside);
@@ -305,7 +307,12 @@ mod tests {
         // With the voice, or on its own track, it still goes down.
         assert!(precompose(&project, &[voice, music, other]).is_ok());
         assert!(precompose(&project, &[music]).is_ok());
-        project.event_mut(voice).unwrap().muted = true;
+        let mut silent = project.clone();
+        silent.event_mut(voice).unwrap().muted = true;
+        assert!(precompose(&silent, &[music, other]).is_ok());
+        // Once the music is over, the voice changes nothing.
+        project.event_mut(voice).unwrap().start = secs(10.0);
+        project.event_mut(other).unwrap().length = secs(20.0);
         assert!(precompose(&project, &[music, other]).is_ok());
     }
 
