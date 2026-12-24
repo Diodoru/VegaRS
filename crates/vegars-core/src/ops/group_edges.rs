@@ -30,6 +30,11 @@ impl Edge {
 /// goes on under the next pictures: it has nothing to do with this edge.
 const OFFSET: Time = Time::from_secs(2);
 
+/// Whether two edges can be those of the picture and of the sound of a clip.
+pub(crate) fn near(a: Time, b: Time) -> bool {
+    (a - b).max(b - a) <= OFFSET
+}
+
 /// `id`, then the events of its group whose edge goes with its own: those that
 /// have it at the same place, and on each other track the other streams of the
 /// same recording, even when their edge was put a little sooner or later.
@@ -50,7 +55,7 @@ fn with_companions(project: &Project, id: EventId, edge: Edge) -> EditResult<Vec
         let counterpart = members()
             .filter(|event| track.id != own_track.id && same_recording(event) && shared(event) > Time::ZERO)
             .max_by_key(|event| shared(event))
-            .filter(|event| distance(event) <= OFFSET)
+            .filter(|event| near(edge.of(event), edge.of(dragged)))
             .map(|event| event.id);
         let aligned = |event: &&Event| distance(event) <= tolerance;
         ids.extend(members().filter(|event| aligned(event) || counterpart == Some(event.id)).map(|event| event.id));
