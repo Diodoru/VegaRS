@@ -27,15 +27,24 @@ pub fn cut_ranges(
 ) -> EditResult<()> {
     let source = project.track(track).ok_or(EditError::TrackNotFound(track))?;
     let ranges = merge_spans(ranges.iter().copied().filter(|(start, end)| start < end).collect());
-    let touched = source.events.iter().filter(|event| ranges.iter().any(|(a, b)| event.start < *b && event.end() > *a));
-    let touched = project.whole_groups(&touched.map(|event| event.id).collect::<Vec<_>>());
+    // What each of them cuts, told before anything is: a cut in a crossfade can
+    // take away the start of a sound, whose picture is still to be cut.
+    let cuts: Vec<(Time, Time, Vec<EventId>)> = ranges
+        .into_iter()
+        .map(|(from, to)| {
+            let events = source.events.iter().filter(|event| event.start < to && event.end() > from);
+            (from, to, project.whole_groups(&events.map(|event| event.id).collect::<Vec<_>>()))
+        })
+        .collect();
+    let touched: HashSet<EventId> = cuts.iter().flat_map(|(_, _, ids)| ids).copied().collect();
     if touched.is_empty() {
         return Err(EditError::NothingToDo("no event to cut"));
     }
     let moved: HashSet<TrackId> = match scope {
         RippleScope::AllTracks => project.tracks.iter().map(|track| track.id).collect(),
         RippleScope::AffectedTracks => {
-            let holds = |track: &&Arc<crate::track::Track>| touched.iter().any(|id| track.event(*id).is_some());
+            let holds =
+                |track: &&Arc<crate::track::Track>| track.events.iter().any(|event| touched.contains(&event.id));
             project.tracks.iter().filter(holds).map(|track| track.id).collect()
         }
     };
@@ -53,8 +62,8 @@ pub fn cut_ranges(
     }
     with_whole_clips(project, &[], |project| {
         // From the last one to the first: what is left to cut does not move.
-        for (from, to) in ranges.into_iter().rev() {
-            remove_events_between(project, track, from, to)?;
+        for (from, to, ids) in cuts.into_iter().rev() {
+            remove_events_between(project, ids, from, to)?;
             close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
         }
         Ok(())
@@ -98,21 +107,9 @@ pub fn remove_range(project: &mut Project, from: Time, to: Time, close: bool) ->
     Ok(())
 }
 
-/// Remove what the events of `track`, and those grouped with them, show
-/// between two instants.
-fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: Time) -> EditResult<()> {
-    let overlaps = |project: &Project, id: &EventId| {
-        project.event(*id).is_some_and(|event| event.start < to && event.end() > from)
-    };
-    // Straight from the track: a long recording is cut in thousands of parts.
-    let events = project.track(track).into_iter().flat_map(|track| &track.events);
-    let of_track: Vec<EventId> =
-        events.filter(|event| event.start < to && event.end() > from).map(|event| event.id).collect();
-    if of_track.is_empty() {
-        return Ok(());
-    }
-    let mut ids = project.whole_groups(&of_track);
-    ids.retain(|id| overlaps(project, id));
+/// Remove what the events of `ids` show between two instants.
+fn remove_events_between(project: &mut Project, mut ids: Vec<EventId>, from: Time, to: Time) -> EditResult<()> {
+    ids.retain(|id| project.event(*id).is_some_and(|event| event.start < to && event.end() > from));
     for at in [to, from] {
         let cut = |id: &EventId| project.event(*id).is_some_and(|event| event.start < at && at < event.end());
         let cut: Vec<EventId> = ids.iter().copied().filter(cut).collect();
@@ -284,6 +281,17 @@ mod tests {
                     assert_eq!(parts(&project, track), [(0.0, 8.5, 0.0), (8.5, 19.0, 9.5)], "{start}, {scope:?}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn two_silences_in_one_dissolve_of_the_sounds_cut_the_picture_twice() {
+        // The pictures are cut straight at 10 s, the sounds dissolve from 6 to 14 s.
+        let (mut project, tracks) = recorded([[(0.0, 10.0), (0.0, 14.0)], [(10.0, 20.0), (6.0, 20.0)]]);
+        let ranges = [(9.0, 11.0), (12.0, 13.0)].map(|(from, to)| (secs(from), secs(to)));
+        cut_ranges(&mut project, tracks[1], &ranges, RippleScope::AffectedTracks).unwrap();
+        for track in tracks {
+            assert_eq!(parts(&project, track), [(0.0, 9.0, 0.0), (9.0, 10.0, 11.0), (10.0, 17.0, 13.0)]);
         }
     }
 
