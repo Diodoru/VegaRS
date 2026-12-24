@@ -27,7 +27,7 @@ fn output_frame(capacity: usize) -> frame::Audio {
 /// resampler plays a single channel 3 dB lower than it is on both sides.
 fn mix_options(layout: ChannelLayout) -> Dictionary<'static> {
     let mut options = Dictionary::new();
-    if layout == ChannelLayout::MONO {
+    if layout.channels() == 1 {
         options.set("rmvol", "1.4142135623730951");
     }
     options
@@ -428,6 +428,20 @@ mod tests {
         assert!(decoded.as_chunks::<2>().0.iter().all(|frame| (i32::from(frame[0]) - i32::from(frame[1])).abs() <= 1));
         let level = peak(&decoded);
         assert!((level - 0.5).abs() < 0.01, "peak was {level}");
+    }
+
+    #[test]
+    fn a_single_channel_is_as_loud_as_it_is_whatever_its_name() {
+        // Some programs mark a mono sound as the left one of a pair.
+        let tone = "aevalsrc='0.5*sin(2764*t)':sample_rate=48000:duration=1:channel_layout=FL";
+        let Some(path) = testutil::make_coded_video("left.wav", tone, &[]) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let decoded = decode_all(&path);
+        std::fs::remove_file(&path).unwrap();
+        let [left, right] = [0, 1].map(|side| peak(&decoded.iter().copied().skip(side).step_by(2).collect::<Vec<_>>()));
+        assert!((left - 0.5).abs() < 0.01 && (right - 0.5).abs() < 0.01, "{left} on the left, {right} on the right");
     }
 
     #[test]
