@@ -810,7 +810,8 @@ impl eframe::App for VegarsApp {
         self.editor.sync_proxies();
         self.editor.tick(now);
         self.update_trimmer(now);
-        if !self.recovery.is_open() {
+        // Not behind a question about the project: Delete would edit what it is about.
+        if !self.recovery.is_open() && self.leaving.is_none() {
             if !self.editor.choosing_shortcut && project_dialog::shortcut_pressed(&ctx) {
                 self.properties.show_window(&self.editor);
             }
@@ -940,7 +941,7 @@ pub fn show_failure(error: Option<&str>) {
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
-    use egui::{pos2, vec2, Event, Pos2, Rect, ViewportCommand, ViewportId};
+    use egui::{pos2, vec2, Event, Key, Modifiers, Pos2, Rect, ViewportCommand, ViewportId};
     use vegars_core::persist;
 
     use super::*;
@@ -1043,6 +1044,29 @@ mod tests {
         app.leaving = Some(Leave::Quit);
         app.editor.add_marker(Instant::now());
         assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn shortcuts_change_nothing_behind_the_question_about_unsaved_changes() {
+        let bench = Bench::new("question");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        app.editor.generate_test_clips();
+        app.editor.select_all();
+        app.editor.leave_request = Some(Leave::New);
+        assert!(find(&mut app, &ctx, "Ne pas enregistrer").is_some());
+        let before = app.editor.project.clone();
+        let press = |app: &mut VegarsApp, key: Key| {
+            let modifiers = Modifiers::NONE;
+            let event = Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+            frame(app, &ctx, vec![event], "");
+        };
+        press(&mut app, Key::Delete);
+        press(&mut app, Key::Enter);
+        assert!(app.editor.project == before && !app.editor.is_playing());
+        // They work again once it is answered.
+        app.leaving = None;
+        press(&mut app, Key::Delete);
+        assert!(app.editor.project != before);
     }
 
     #[test]
