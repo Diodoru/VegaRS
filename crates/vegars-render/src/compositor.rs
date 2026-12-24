@@ -671,7 +671,7 @@ impl Compositor {
                 params.row0[3] = picture.mode;
                 Some((params, Some(picture), frame_aspect))
             }
-            LayerContent::Media { media, source, reversed, turns } => {
+            LayerContent::Media { media, source, reversed, turns, pixel_aspect } => {
                 let known = self.last.iter().position(|(id, _)| id == media).map(|index| self.last.remove(index).1);
                 let frame = frames.frame(*media, *source, *reversed).or(known)?;
                 self.last.push((*media, Arc::clone(&frame)));
@@ -680,7 +680,8 @@ impl Compositor {
                 params.yuv = picture.matrix;
                 params.range = picture.range;
                 params.row1[3] = f32::from(*turns);
-                let aspect = if turns % 2 == 1 { 1.0 / picture.aspect } else { picture.aspect };
+                let aspect = picture.aspect * pixel_aspect;
+                let aspect = if turns % 2 == 1 { 1.0 / aspect } else { aspect };
                 Some((params, Some(picture), aspect))
             }
         }

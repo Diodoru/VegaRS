@@ -75,7 +75,13 @@ fn track(layers: Vec<Layer>) -> TrackScene {
 
 fn media(id: u64) -> Layer {
     Layer {
-        content: LayerContent::Media { media: MediaId(id), source: Time::ZERO, reversed: false, turns: 0 },
+        content: LayerContent::Media {
+            media: MediaId(id),
+            source: Time::ZERO,
+            reversed: false,
+            turns: 0,
+            pixel_aspect: 1.0,
+        },
         gain: 1.0,
         fx: VideoFx::default(),
         lut: None,
@@ -560,6 +566,21 @@ fn a_turned_media_is_drawn_upright_and_in_its_shape() {
         let scene = Scene { tracks: vec![track(vec![layer])] };
         let Some(picture) = render_with(&scene, &mut frames, (64, 64)) else { return };
         assert!(close(picture.at(red.0, red.1), [1.0, 0.0, 0.0]), "{quarter_turns} turns");
+        assert!(close(picture.at(bar.0, bar.1), [0.0; 3]), "{quarter_turns} turns: beside the picture");
+    }
+}
+
+#[test]
+fn pixels_that_are_not_square_are_drawn_in_their_shape() {
+    // Square in the file, but its pixels are twice as wide as high.
+    let mut frames = Frames(HashMap::from([(MediaId(1), frame(8, 8, PixelLayout::Rgba, vec![[255; 4].repeat(64)]))]));
+    for (quarter_turns, (inside, bar)) in [(0, ((8, 32), (32, 8))), (1, ((32, 8), (8, 32)))] {
+        let mut layer = media(1);
+        let LayerContent::Media { turns, pixel_aspect, .. } = &mut layer.content else { unreachable!() };
+        (*turns, *pixel_aspect) = (quarter_turns, 2.0);
+        let scene = Scene { tracks: vec![track(vec![layer])] };
+        let Some(picture) = render_with(&scene, &mut frames, (64, 64)) else { return };
+        assert!(close(picture.at(inside.0, inside.1), [1.0; 3]), "{quarter_turns} turns");
         assert!(close(picture.at(bar.0, bar.1), [0.0; 3]), "{quarter_turns} turns: beside the picture");
     }
 }

@@ -202,12 +202,7 @@ mod tests {
     fn info(video: bool, audio: bool) -> MediaInfo {
         MediaInfo {
             duration: Time::from_secs(12),
-            video: video.then_some(VideoStreamInfo {
-                turns: 0,
-                width: 1920,
-                height: 1080,
-                frame_rate: FrameRate::FPS_25,
-            }),
+            video: video.then_some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25)),
             audio: audio
                 .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, index: usize::from(video), title: None })
                 .into_iter()

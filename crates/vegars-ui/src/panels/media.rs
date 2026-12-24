@@ -340,7 +340,7 @@ mod tests {
     fn media_are_described_by_their_streams() {
         let mut project = Project::new("test");
         project.settings.frame_rate = FrameRate::FPS_25;
-        let video = Some(VideoStreamInfo { turns: 0, width: 1920, height: 1080, frame_rate: FrameRate::FPS_25 });
+        let video = Some(VideoStreamInfo::new(1920, 1080, FrameRate::FPS_25));
         let stream = |index| AudioStreamInfo { sample_rate: 48_000, channels: 2, index, title: None };
         let audio = Some(stream(1));
         let clip = project.add_media("clip.mp4", Time::from_secs(12), video, audio.clone());

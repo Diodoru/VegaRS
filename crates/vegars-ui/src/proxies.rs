@@ -112,7 +112,7 @@ mod tests {
         editor.proxies = Some(ProxyLibrary::new(Arc::new(MediaCache::new(&folder, u64::MAX)), ProxySize::P540));
         editor.toggle_proxies();
         assert!(editor.use_proxies && editor.active_proxies().is_some());
-        let video = |width, height| Some(VideoStreamInfo { turns: 0, width, height, frame_rate: FrameRate::FPS_25 });
+        let video = |width, height| Some(VideoStreamInfo::new(width, height, FrameRate::FPS_25));
         editor.project.add_media("Z:/vegars/gone/4k.mp4", Time::from_secs(2), video(3840, 2160), None);
         editor.project.add_media("Z:/vegars/gone/photo.png", Time::ZERO, video(6000, 4000), None);
         editor.project.add_media("Z:/vegars/gone/voix.wav", Time::from_secs(2), None, None);

@@ -18,9 +18,30 @@ pub struct VideoStreamInfo {
     /// have none, for the clips that were straightened by hand to stay so.
     #[serde(default)]
     pub turns: u8,
+    /// How wide then how high each pixel of the file is shown: 4 and 3 for the
+    /// 1440x1080 of some camcorders, which fill 1920x1080. Projects made before
+    /// this was known have square ones, as their clips were framed with.
+    #[serde(default = "square")]
+    pub pixel_shape: [u32; 2],
+}
+
+const fn square() -> [u32; 2] {
+    [1, 1]
 }
 
 impl VideoStreamInfo {
+    /// A video whose pictures are shown as they are in its file.
+    pub const fn new(width: u32, height: u32, frame_rate: FrameRate) -> Self {
+        Self { width, height, frame_rate, turns: 0, pixel_shape: square() }
+    }
+
+    /// The same video, which was seen so far with square pixels, with pixels of
+    /// the given shape.
+    pub fn with_pixel_shape(self, [wide, high]: [u32; 2]) -> Self {
+        let width = (f64::from(self.width) * f64::from(wide) / f64::from(high)).round() as u32;
+        Self { width, pixel_shape: [wide, high], ..self }
+    }
+
     /// The same video turned by `turns` quarter turns instead.
     pub fn turned(self, turns: u8) -> Self {
         let turns = turns % 4;
