@@ -9,7 +9,7 @@ use crate::ids::{EventId, MediaId, TrackId};
 use crate::master::{MasterBus, MasterLimiter};
 use crate::ops::group_events;
 use crate::project::Project;
-use crate::time::Time;
+use crate::time::{FrameRate, Time};
 use crate::track::{Track, TrackKind};
 use crate::transition::BlendMode;
 
@@ -30,8 +30,18 @@ pub struct Precomposition {
     pub range: (Time, Time),
     /// The events as they were, and their tracks.
     replaced: Vec<(TrackId, Event)>,
-    picture: Option<Destination>,
-    sound: Option<Destination>,
+    /// Where the picture goes, and the part of the range it takes: the picture
+    /// and the sounds do not always start and end together.
+    picture: Option<(Destination, (Time, Time))>,
+    sound: Option<(Destination, (Time, Time))>,
+}
+
+/// The part of the timeline that `events` take, in whole frames.
+fn whole_frames<'a>(events: impl Iterator<Item = &'a Event>, rate: FrameRate) -> Option<(Time, Time)> {
+    let (start, end) = events.map(|event| (event.start, event.end())).reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))?;
+    let last = end.to_frames(rate);
+    let last = if Time::from_frames(last, rate) < end { last + 1 } else { last };
+    Some((Time::from_frames(start.to_frames(rate), rate), Time::from_frames(last, rate)))
 }
 
 /// Whether a track lets its events through unchanged.
@@ -63,10 +73,15 @@ pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precompositi
         let (track, event) = project.find_event(*id).ok_or(EditError::EventNotFound(*id))?;
         replaced.push((track.id, event.clone()));
     }
-    let start = replaced.iter().map(|(_, event)| event.start).min();
-    let end = replaced.iter().map(|(_, event)| event.end()).max();
-    let (Some(start), Some(end)) = (start, end) else {
+    let rate = project.settings.frame_rate;
+    let Some(range) = whole_frames(replaced.iter().map(|(_, event)| event), rate) else {
         return Err(EditError::NothingToDo("no event to precompose"));
+    };
+    // What stays on a track during a part of the timeline.
+    let left_on = |track: TrackId, (start, end): (Time, Time)| {
+        let events = project.track(track).into_iter().flat_map(|track| &track.events);
+        let ids = &ids;
+        events.filter(move |event| !ids.contains(&event.id) && event.start < end && start < event.end())
     };
 
     let mut alone = project.clone();
@@ -79,25 +94,24 @@ pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precompositi
     let mut destination = |kind: TrackKind| {
         let used = |track: &&mut Arc<Track>| track.kind == kind && !track.events.is_empty();
         let mut used: Vec<&mut Arc<Track>> = alone.tracks.iter_mut().filter(used).collect();
-        match used.as_mut_slice() {
-            [] => None,
+        let taken = whole_frames(used.iter().flat_map(|track| &track.events), rate)?;
+        let on = match used.as_mut_slice() {
             [only] => {
                 neutralise(Arc::make_mut(only));
-                Some(Destination::On(only.id))
+                Destination::On(only.id)
             }
             several => {
-                let neutral = several.iter().find(|track| is_neutral(track)).map(|track| track.id);
-                Some(neutral.map_or(Destination::Above(several[0].id), Destination::On))
+                // What stays on the track would hide the file, or fade it.
+                let is_free = |track: &Track| left_on(track.id, taken).next().is_none();
+                let neutral = several.iter().find(|track| is_neutral(track) && is_free(track));
+                neutral.map_or(Destination::Above(several[0].id), |track| Destination::On(track.id))
             }
-        }
+        };
+        Some((on, taken))
     };
     let (picture, sound) = (destination(TrackKind::Video), destination(TrackKind::Audio));
 
-    let rate = project.settings.frame_rate;
-    let first = Time::from_frames(start.to_frames(rate), rate);
-    let last = Time::from_frames(end.to_frames(rate), rate);
-    let last = if last < end { Time::from_frames(end.to_frames(rate) + 1, rate) } else { last };
-    Ok(Precomposition { project: alone, range: (first, last), replaced, picture, sound })
+    Ok(Precomposition { project: alone, range, replaced, picture, sound })
 }
 
 impl Precomposition {
@@ -123,23 +137,22 @@ impl Precomposition {
         }
         let mut created = Vec::new();
         for (destination, kind) in [(self.picture, TrackKind::Video), (self.sound, TrackKind::Audio)] {
+            let Some((destination, (start, end))) = destination else { continue };
             let track = match destination {
-                None => continue,
-                Some(Destination::On(track)) => track,
-                Some(Destination::Above(track)) => {
+                Destination::On(track) => track,
+                Destination::Above(track) => {
                     let index = project.track_index(track).ok_or(EditError::TrackNotFound(track))?;
                     let id = TrackId(project.alloc_id());
                     project.tracks.insert(index, Arc::new(Track::new(id, kind, name)));
                     id
                 }
             };
-            let (start, end) = self.range;
             let spec = EventSpec {
                 name: name.to_owned(),
                 media: Some(media),
                 start,
                 length: end - start,
-                source_offset: Time::ZERO,
+                source_offset: start - self.range.0,
             };
             let id = project.add_event(track, spec)?;
             let event = project.event_mut(id)?;
@@ -171,7 +184,6 @@ impl Precomposition {
 mod tests {
     use super::*;
     use crate::project::testutil::*;
-    use crate::time::FrameRate;
 
     /// Two video tracks and an audio one; a grouped clip from 2 to 6 s, a
     /// title above it from 5 to 8 s, and a clip that is not to be touched.
@@ -206,9 +218,8 @@ mod tests {
         assert_eq!(created.len(), 2);
         let track_of = |id| project.find_event(id).unwrap().0.id;
         assert_eq!([track_of(created[0]), track_of(created[1])], [titles, sounds]);
-        for id in &created {
-            assert_eq!(span(&project, *id), (2.0, 8.04));
-        }
+        // The sound ends with the last of the sounds.
+        assert_eq!([span(&project, created[0]), span(&project, created[1])], [(2.0, 8.04), (2.0, 6.0)]);
         assert_eq!(project.event(created[1]).unwrap().audio_stream, Some(1));
         assert_eq!(project.expand_groups(&created[..1]).len(), 2);
         assert_eq!(project.track(sounds).unwrap().level, 0.5);
@@ -222,12 +233,12 @@ mod tests {
         project.track_mut(titles).unwrap().blend = BlendMode::Multiply;
         let plan = precompose(&project, &[title]).unwrap();
         assert_eq!(plan.project.track(titles).unwrap().blend, BlendMode::Normal);
-        assert_eq!((plan.picture, plan.sound), (Some(Destination::On(titles)), None));
+        assert_eq!((plan.picture.unwrap().0, plan.sound), (Destination::On(titles), None));
 
         // Among several, they are in the file, which goes on the neutral one.
         let plan = precompose(&project, &[title, clip]).unwrap();
         assert_eq!(plan.project.track(titles).unwrap().blend, BlendMode::Multiply);
-        assert_eq!(plan.picture, Some(Destination::On(clips)));
+        assert_eq!(plan.picture.unwrap().0, Destination::On(clips));
 
         // Without a neutral one, a track is made for it.
         project.track_mut(clips).unwrap().level = 0.3;
@@ -236,6 +247,37 @@ mod tests {
         let created = plan.replace(&mut project, "Intro", media, None).unwrap();
         assert_eq!((project.tracks[0].name.as_str(), project.tracks[0].events[0].id), ("Intro", created[0]));
         assert_eq!((project.tracks.len(), project.tracks[0].level), (4, 1.0));
+    }
+
+    #[test]
+    fn each_part_of_the_file_is_as_long_as_what_it_replaces() {
+        let (mut project, video) = project_with_track();
+        project.settings.frame_rate = FrameRate::FPS_25;
+        let audio = project.add_track(TrackKind::Audio, "Audio 1");
+        // The sound starts a second before its picture and ends one after it.
+        let clip = [add(&mut project, video, 10.0, 10.0), add(&mut project, audio, 9.0, 12.0)];
+        group_events(&mut project, &clip).unwrap();
+        let next = [add(&mut project, video, 20.0, 10.0), add(&mut project, audio, 21.0, 9.0)];
+        let plan = precompose(&project, &clip[..1]).unwrap();
+        let media = project.add_media("precomp.mp4", secs(12.0), None, []);
+        let created = plan.replace(&mut project, "Intro", media, None).unwrap();
+        assert_eq!([0, 1].map(|index| span(&project, created[index])), [(10.0, 20.0), (9.0, 21.0)]);
+        let shown = [0, 1].map(|index| project.event(created[index]).unwrap().source_time_at(secs(15.0)));
+        assert_eq!(shown, [secs(6.0); 2]);
+        assert!(project.tracks.iter().all(|track| track.overlaps().is_empty()), "{next:?}");
+    }
+
+    #[test]
+    fn a_file_never_goes_where_something_else_is_shown() {
+        let (project, [titles, clips, _], [title, clip, ..]) = fixture();
+        for (start, on) in [(7.0, None), (9.0, Some(titles))] {
+            let mut project = project.clone();
+            project.track_mut(clips).unwrap().level = 0.5;
+            // Another title, over the end of the file or after it.
+            add(&mut project, titles, start, 3.0);
+            let plan = precompose(&project, &[title, clip]).unwrap();
+            assert_eq!(plan.picture.unwrap().0, on.map_or(Destination::Above(titles), Destination::On));
+        }
     }
 
     #[test]
