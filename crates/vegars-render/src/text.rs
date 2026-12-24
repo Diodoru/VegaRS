@@ -9,7 +9,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-use ab_glyph::{point, Font, FontArc, PxScale, ScaleFont};
+use ab_glyph::{point, Font, FontArc, GlyphId, PxScale, ScaleFont};
 use vegars_core::{TextAlign, TextStyle};
 use vegars_media::RgbaImage;
 
@@ -136,12 +136,25 @@ fn distances(coverage: &[f32], width: usize, region: Region) -> Vec<f32> {
     field.iter().map(|squared| squared.sqrt()).collect()
 }
 
+/// The glyphs of a line of text. Characters that are never seen have none, and
+/// the spaces that the font lacks are plain ones: its box for what is missing
+/// is kept for the others.
+fn glyphs<'a, F: Font>(font: &'a impl ScaleFont<F>, line: &'a str) -> impl Iterator<Item = GlyphId> + 'a {
+    line.chars().filter_map(|character| match character {
+        '\r' | '\u{AD}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' => None,
+        '\u{2060}'..='\u{206F}' | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' => None,
+        _ => match font.glyph_id(character) {
+            GlyphId(0) if character.is_whitespace() => Some(font.glyph_id(' ')),
+            glyph => Some(glyph),
+        },
+    })
+}
+
 /// Width of a line of text.
 fn line_width<F: Font>(font: &impl ScaleFont<F>, line: &str) -> f32 {
     let mut width = 0.0;
     let mut previous = None;
-    for character in line.chars() {
-        let glyph = font.glyph_id(character);
+    for glyph in glyphs(font, line) {
         width += previous.map_or(0.0, |previous| font.kern(previous, glyph)) + font.h_advance(glyph);
         previous = Some(glyph);
     }
@@ -199,8 +212,7 @@ pub fn rasterize(spec: &TextSpec) -> RgbaImage {
         };
         let baseline = anchor.1 - block_height / 2.0 + line_height * index as f32 + scaled.ascent();
         let mut previous = None;
-        for character in line.chars() {
-            let id = scaled.glyph_id(character);
+        for id in glyphs(&scaled, line) {
             x += previous.map_or(0.0, |previous| scaled.kern(previous, id));
             let glyph = id.with_scale_and_position(pixel_size, point(x, baseline));
             x += scaled.h_advance(id);
@@ -398,6 +410,20 @@ mod tests {
         assert!(ink_bounds(&rasterize(&spec("", [0.5, 0.5]))).is_none());
         // Text pushed outside the frame is clipped, not a crash.
         assert!(ink_bounds(&rasterize(&spec("Hors champ", [3.0, 3.0]))).is_none());
+    }
+
+    #[test]
+    fn spaces_and_invisible_characters_are_not_drawn_as_boxes() {
+        let drawn = |text: &str| rasterize(&spec(text, [0.5, 0.5]));
+        // The narrow space of French punctuation, and a thin one.
+        for space in ['\u{202F}', '\u{2009}', '\t'] {
+            assert!(drawn(&format!("va{space}?")) == drawn("va ?"), "{space:?}");
+        }
+        for unseen in ['\u{200B}', '\u{200E}', '\u{2060}', '\u{FE0F}', '\u{FEFF}', '\u{AD}', '\r'] {
+            assert!(drawn(&format!("va{unseen}?")) == drawn("va?"), "{unseen:?}");
+        }
+        // What is really missing still shows.
+        assert!(drawn("va\u{4E00}?") != drawn("va?"));
     }
 
     #[test]
