@@ -198,22 +198,22 @@ impl VegarsApp {
         }
     }
 
-    /// Whether a render is running or about to.
-    fn is_rendering(&self) -> bool {
-        self.render.queue.is_busy() || self.editor.precompositions.are_waiting()
+    /// Whether a render or a copy of the project is running, or about to.
+    fn is_working(&self) -> bool {
+        self.render.queue.is_busy() || self.editor.precompositions.are_waiting() || self.collector.is_busy()
     }
 
-    /// Whether quitting now would lose changes, or a render.
+    /// Whether quitting now would lose changes, a render or a copy.
     fn has_something_to_lose(&self) -> bool {
-        self.editor.is_dirty() || self.is_rendering()
+        self.editor.is_dirty() || self.is_working()
     }
 
-    /// Leave the project when asked to. With unsaved changes, or renders that
+    /// Leave the project when asked to. With unsaved changes, or work that
     /// quitting would stop, ask what to do first.
     fn guard_leave(&mut self, ctx: &egui::Context, now: Instant) {
         let dirty = self.editor.is_dirty();
-        let rendering = self.is_rendering();
-        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || rendering) {
+        let working = self.is_working();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.allow_close && (dirty || working) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.leaving = Some(Leave::Quit);
         }
@@ -223,10 +223,10 @@ impl VegarsApp {
             None => {}
         }
         let Some(leaving) = self.leaving.clone() else { return };
-        let stops_renders = rendering && leaving == Leave::Quit;
+        let stops_work = working && leaving == Leave::Quit;
         if !dirty {
-            // Only the renders are in the way, unless they ended meanwhile.
-            let quit = if stops_renders { ask_to_stop_renders(ctx) } else { Some(true) };
+            // Only the work is in the way, unless it ended meanwhile.
+            let quit = if stops_work { ask_to_stop_work(ctx) } else { Some(true) };
             if let Some(quit) = quit {
                 self.leaving = None;
                 if quit {
@@ -249,8 +249,9 @@ impl VegarsApp {
                     Leave::Quit => "Voulez-vous les enregistrer avant de quitter ?",
                     Leave::New | Leave::Open(_) => "Voulez-vous les enregistrer avant de changer de projet ?",
                 });
-                if stops_renders {
-                    ui.colored_label(theme::METER_MID, "Un rendu est en cours : quitter l'annulera.");
+                if stops_work {
+                    let text = "Un rendu ou une copie du projet est en cours : quitter l'annulera.";
+                    ui.colored_label(theme::METER_MID, text);
                 }
                 ui.add_space(8.0);
                 ui.horizontal(|ui| {
@@ -743,19 +744,20 @@ impl VegarsApp {
     }
 }
 
-/// Ask whether to quit although it stops the renders. `None` until the answer.
-fn ask_to_stop_renders(ctx: &egui::Context) -> Option<bool> {
+/// Ask whether to quit although it stops the renders, or the copy of the
+/// project. `None` until the answer.
+fn ask_to_stop_work(ctx: &egui::Context) -> Option<bool> {
     let mut answer = None;
-    egui::Window::new("Rendu en cours")
+    egui::Window::new("Travail en cours")
         .collapsible(false)
         .resizable(false)
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ctx, |ui| {
-            ui.label("Quitter maintenant annule le rendu en cours et ceux de la file.");
-            ui.label("Sans réponse, VegaRS se fermera quand ils seront terminés.");
+            ui.label("Un rendu ou une copie du projet est en cours : quitter maintenant l'annulera.");
+            ui.label("Sans réponse, VegaRS se fermera quand tout sera terminé.");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
-                if ui.button("Continuer le rendu").clicked() {
+                if ui.button("Continuer").clicked() {
                     answer = Some(false);
                 }
                 if ui.button("Quitter quand même").clicked() {
@@ -1044,6 +1046,19 @@ mod tests {
         app.leaving = Some(Leave::Quit);
         app.editor.add_marker(Instant::now());
         assert!(!run_minimised(&mut app).contains(&ViewportCommand::Close));
+    }
+
+    #[test]
+    fn closing_asks_before_giving_up_a_copy_of_the_project() {
+        let bench = Bench::new("copy");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        app.collector = Collector::copying();
+        assert!(app.has_something_to_lose());
+        app.leaving = Some(Leave::Quit);
+        assert!(find(&mut app, &ctx, "Quitter quand même").is_some() && !app.allow_close);
+        // Once it is over, even if nobody was there to see it, nothing is in the way.
+        app.collector.end();
+        assert!(run_minimised(&mut app).contains(&ViewportCommand::Close));
     }
 
     #[test]
