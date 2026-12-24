@@ -92,11 +92,15 @@ fn folder(settings: &SnapshotSettings, project: Option<&Path>) -> Option<PathBuf
     settings.folder.clone().or_else(next_to_project).or_else(among_pictures)
 }
 
+/// `name` without what Windows refuses in the name of a file.
+pub fn clean_name(name: &str) -> String {
+    let refused = |letter: char| letter.is_control() || "<>:\"/\\|?*".contains(letter);
+    name.chars().map(|letter| if refused(letter) { '-' } else { letter }).collect()
+}
+
 /// The name of a picture, without its extension: the project and the time.
 fn file_stem(project: &Project, time: Time) -> String {
-    // Neither can hold what Windows refuses in a name.
-    let name: String =
-        project.name.chars().map(|letter| if "<>:\"/\\|?*".contains(letter) { '-' } else { letter }).collect();
+    let name = clean_name(&project.name);
     format!("{name}_{}", time.to_timecode(project.settings.frame_rate).replace([':', ';'], "-"))
 }
 
