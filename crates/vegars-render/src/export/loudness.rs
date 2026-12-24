@@ -15,8 +15,8 @@ const CEILING_DB: f32 = -1.0;
 /// Close enough to the target, in loudness units.
 const TOLERANCE: f32 = 0.1;
 /// Mixes made at most. The first is off by the whole gain; the next ones only
-/// by what the limiter took away.
-const PASSES: usize = 4;
+/// by what the limiter took away. Two to four are enough for most programmes.
+const PASSES: usize = 8;
 /// Highest gain, in decibels: background noise is not a programme.
 const MAX_GAIN_DB: f32 = 30.0;
 /// Frames mixed between two checks for a cancellation.
@@ -76,7 +76,9 @@ pub fn normalising_gain(
     target: f32,
     cancelled: &dyn Fn() -> bool,
 ) -> f32 {
-    let mut gain_db = 0.0;
+    let mut gain_db: f32 = 0.0;
+    // What the pass before gave, and with which gain.
+    let mut before: Option<(f32, f32)> = None;
     for _ in 0..PASSES {
         let measured = measure(project, sources, stretched, range, from_db(gain_db), cancelled);
         let Some(measured) = measured else { break };
@@ -84,7 +86,15 @@ pub fn normalising_gain(
         if missing.abs() <= TOLERANCE {
             break;
         }
-        gain_db = (gain_db + missing).min(MAX_GAIN_DB);
+        // Once the limiter works, one more decibel of gain makes less than one
+        // of loudness. How much less shows between two passes.
+        let slope = before.map_or(1.0, |(gain, loudness)| (measured - loudness) / (gain_db - gain));
+        before = Some((gain_db, measured));
+        let gain = (gain_db + missing / slope.clamp(0.1, 1.0)).min(MAX_GAIN_DB);
+        if gain == gain_db {
+            break;
+        }
+        gain_db = gain;
     }
     from_db(gain_db)
 }
@@ -136,6 +146,20 @@ mod tests {
             let reached = measure(&project, &sources, &stretched, range, gain, &|| false).unwrap();
             assert!((reached - target).abs() < 0.3, "{amplitude}: {reached} LUFS with {} dB", to_db(gain));
         }
+    }
+
+    #[test]
+    fn the_target_is_reached_although_the_limiter_works_hard() {
+        // A quiet voice, and claps far above it.
+        let (project, mut sources) = programme(0.02);
+        let voice = sources.values().next().unwrap().read(0, 480_000);
+        let clap = |(index, sample): (usize, &i16)| if index % 240_000 < 4800 { sample * 40 } else { *sample };
+        let claps: Vec<i16> = voice.iter().enumerate().map(clap).collect();
+        sources.values_mut().for_each(|source| *source = PcmStore::from_samples(&claps).snapshot());
+        let (range, stretched) = ((Time::ZERO, Time::from_secs(10)), StretchCache::default());
+        let gain = normalising_gain(&project, &sources, &stretched, range, -14.0, &|| false);
+        let reached = measure(&project, &sources, &stretched, range, gain, &|| false).unwrap();
+        assert!((reached + 14.0).abs() < 0.3, "{reached} LUFS with {} dB", to_db(gain));
     }
 
     #[test]
