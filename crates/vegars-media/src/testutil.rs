@@ -181,6 +181,12 @@ pub fn make_long_group_video(name: &str) -> Option<PathBuf> {
     run_ffmpeg(name, &[&["-f", "lavfi", "-i", source], coding.as_slice()].concat())
 }
 
+/// Four seconds of video with a key frame every second.
+pub fn make_keyed_video(name: &str) -> Option<PathBuf> {
+    let source = "testsrc=size=320x180:rate=25:duration=4";
+    run_ffmpeg(name, &["-f", "lavfi", "-i", source, "-pix_fmt", "yuv420p", "-c:v", "libx264", "-g", "25"])
+}
+
 /// One second of H.264 video in 4:4:4, which GPUs do not decode.
 pub fn make_full_chroma_video(name: &str) -> Option<PathBuf> {
     let source = "testsrc=size=320x180:rate=25:duration=1";

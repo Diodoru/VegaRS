@@ -22,8 +22,9 @@ use std::thread;
 
 use vegars_core::Time;
 
+use crate::ahead::AheadReader;
 use crate::error::MediaError;
-use crate::video::{VideoFrame, VideoReader};
+use crate::video::{index_at, VideoFrame, VideoReader};
 
 /// Frames kept ready past the playhead in the direction of playback.
 const AHEAD: i64 = 12;
@@ -300,8 +301,7 @@ impl FrameCache {
         let workers = workers.entry(path.to_owned()).or_insert_with(|| vec![self.spawn(path)]);
         workers.first_mut()?.used = picture;
         let info = (*lock(&workers.first()?.info))?.ok()?;
-        let target =
-            if info.still { 0 } else { (source.as_secs_f64().max(0.0) * info.frame_rate + 1e-6).floor() as i64 };
+        let target = index_at(source, info.frame_rate, info.still);
         {
             let lanes: Vec<Lane> = workers.iter().map(|worker| worker.lane).collect();
             let index = choose_lane(&lanes, picture, target).unwrap_or_else(|| {
@@ -470,14 +470,14 @@ fn decode_loop(
 struct OpenReader {
     path: Arc<Path>,
     lane: Lane,
-    reader: VideoReader,
+    reader: AheadReader,
 }
 
 /// Frames read on demand and waited for: what an export needs.
 ///
 /// The frames decoded on the way to the one asked for are kept for a while,
 /// so that playing a video backwards does not decode it from the previous key
-/// frame again for each frame.
+/// frame again for each frame. Those that follow are decoded in the meantime.
 pub struct FramePool {
     store: Store,
     /// Open files, least recently used first.
@@ -555,7 +555,7 @@ impl FramePool {
         if self.failed.contains(path) {
             return None;
         }
-        let reader = match VideoReader::open_accelerated(path) {
+        let reader = match AheadReader::open(path) {
             Ok(reader) => reader,
             Err(error) => {
                 self.failed.insert(path.to_owned());
@@ -678,12 +678,14 @@ mod tests {
 
         // Backwards: read once, then everything is in memory.
         let mut pool = FramePool::default();
+        assert_eq!(pool.frame(&path, at(59)).unwrap().index, 59);
+        let known = pool.store.frames.values().map(BTreeMap::len).sum::<usize>();
         for target in (20..60).rev() {
             pool.next_picture();
             assert_eq!(pool.frame(&path, at(target)).unwrap().index, target);
         }
         assert_eq!(pool.readers.len(), 1);
-        assert_eq!(pool.readers[0].reader.position(), Some(59), "it never had to go back");
+        assert_eq!(pool.store.frames.values().map(BTreeMap::len).sum::<usize>(), known, "it never had to go back");
         drop(pool);
         std::fs::remove_file(&path).ok();
     }
