@@ -1151,11 +1151,12 @@ fn label_fr(label: &str) -> &str {
 }
 
 /// French description of an edit error for the status bar.
-fn describe(error: &EditError) -> String {
+pub(crate) fn describe(error: &EditError) -> String {
     match error {
         EditError::MediaKindMismatch => "ce fichier n'a ni l'image ni le son du média à remplacer".to_owned(),
         EditError::MediaInUse(_) => "un événement utilise encore ce média".to_owned(),
         EditError::InvalidSettings(_) => "ces propriétés ne sont pas utilisables".to_owned(),
+        EditError::DuckedFromOutside => "sélectionnez aussi la voix dont dépend le ducking d'une piste".to_owned(),
         EditError::NothingToDo(_) => "rien à faire ici".to_owned(),
         EditError::SplitOutsideEvent(_) => "le curseur n'est pas dans l'événement".to_owned(),
         EditError::InvalidLength => "longueur invalide".to_owned(),

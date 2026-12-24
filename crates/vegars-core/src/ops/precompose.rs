@@ -65,7 +65,9 @@ fn neutralise(track: &mut Track) {
 /// The settings of the tracks must apply once. When the pictures (or the
 /// sounds) are all on one track, its settings are left out of the file, which
 /// goes on that track. Otherwise those of every track are in the file, and it
-/// goes on a track that changes nothing: one of them, or a new one.
+/// goes on a track that changes nothing: one of them, or a new one. It is an error
+/// if sounds that are not among the events turn down one of these tracks: they
+/// would not in the file.
 pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precomposition> {
     let ids = project.expand_groups(ids);
     let mut replaced = Vec::with_capacity(ids.len());
@@ -90,6 +92,15 @@ pub fn precompose(project: &Project, ids: &[EventId]) -> EditResult<Precompositi
         let track = Arc::make_mut(track);
         track.events.retain(|event| ids.contains(&event.id));
         track.solo = false;
+    }
+    let sounds = || alone.tracks.iter().filter(|track| track.kind == TrackKind::Audio && !track.events.is_empty());
+    let ducked = |track: &Arc<Track>| {
+        let source = track.audio_fx.ducking.source.filter(|_| track.audio_fx.ducking.enabled);
+        let source = source.and_then(|source| project.track(source)).filter(|source| !source.mute);
+        source.is_some_and(|source| left_on(source.id, range).any(|event| !event.muted))
+    };
+    if sounds().count() > 1 && sounds().any(ducked) {
+        return Err(EditError::DuckedFromOutside);
     }
     let mut destination = |kind: TrackKind| {
         let used = |track: &&mut Arc<Track>| track.kind == kind && !track.events.is_empty();
@@ -278,6 +289,21 @@ mod tests {
             let plan = precompose(&project, &[title, clip]).unwrap();
             assert_eq!(plan.picture.unwrap().0, on.map_or(Destination::Above(titles), Destination::On));
         }
+    }
+
+    #[test]
+    fn sounds_turned_down_by_one_that_is_left_out_are_not_precomposed() {
+        let (mut project, _) = project_with_track();
+        let tracks = ["Voix", "Musique", "Ambiance"].map(|name| project.add_track(TrackKind::Audio, name));
+        let [voice, music, other] = tracks.map(|track| add(&mut project, track, 0.0, 10.0));
+        let ducking = &mut project.track_mut(tracks[1]).unwrap().audio_fx.ducking;
+        (ducking.enabled, ducking.source) = (true, Some(tracks[0]));
+        assert_eq!(precompose(&project, &[music, other]), Err(EditError::DuckedFromOutside));
+        // With the voice, or on its own track, it still goes down.
+        assert!(precompose(&project, &[voice, music, other]).is_ok());
+        assert!(precompose(&project, &[music]).is_ok());
+        project.event_mut(voice).unwrap().muted = true;
+        assert!(precompose(&project, &[music, other]).is_ok());
     }
 
     #[test]
