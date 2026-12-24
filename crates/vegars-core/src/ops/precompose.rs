@@ -142,8 +142,21 @@ impl Precomposition {
                 source_offset: Time::ZERO,
             };
             let id = project.add_event(track, spec)?;
+            let event = project.event_mut(id)?;
             if kind == TrackKind::Audio {
-                project.event_mut(id)?.audio_stream = stream;
+                event.audio_stream = stream;
+            }
+            // How it goes from and to its neighbours is not in the file.
+            let on_track = || self.replaced.iter().filter(|(on, _)| *on == track).map(|(_, event)| event);
+            // The range was rounded to whole frames.
+            let frame = Time::from_frames(1, project.settings.frame_rate);
+            let near = |a: Time, b: Time| (a - b).ticks().abs() < frame.ticks();
+            let event = project.event_mut(id)?;
+            if let Some(first) = on_track().find(|event| near(event.start, start)) {
+                (event.transition, event.fade_in.curve) = (first.transition, first.fade_in.curve);
+            }
+            if let Some(last) = on_track().find(|event| near(event.end(), end)) {
+                event.fade_out.curve = last.fade_out.curve;
             }
             created.push(id);
         }

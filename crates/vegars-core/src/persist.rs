@@ -8,7 +8,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::files::{follow, way_to};
-use crate::project::Project;
+use crate::project::{Project, ProjectSettings};
+use crate::time::Time;
 
 /// File extension of VegaRS projects, without the dot.
 pub const PROJECT_EXTENSION: &str = "vrs";
@@ -31,6 +32,8 @@ pub enum PersistError {
     Json(#[from] serde_json::Error),
     #[error("not a VegaRS project file (format \"{0}\")")]
     UnknownFormat(String),
+    #[error("the project file is damaged: {0}")]
+    Damaged(&'static str),
     #[error("the project was saved by a newer version of VegaRS (file version {0})")]
     UnsupportedVersion(u32),
 }
@@ -92,7 +95,21 @@ fn read_json(json: &str) -> Result<File, PersistError> {
     if header.version > VERSION {
         return Err(PersistError::UnsupportedVersion(header.version));
     }
-    Ok(serde_json::from_str(json)?)
+    let file: File = serde_json::from_str(json)?;
+    check(&file.project)?;
+    Ok(file)
+}
+
+/// Refuse what no edit can lead to, and nothing could be done with.
+fn check(project: &Project) -> Result<(), PersistError> {
+    let ProjectSettings { width, height, frame_rate, .. } = project.settings;
+    if width == 0 || height == 0 || frame_rate.num == 0 || frame_rate.den == 0 {
+        return Err(PersistError::Damaged("the size or the frame rate of the project"));
+    }
+    if project.all_events().any(|event| event.length <= Time::ZERO || !event.rate.is_finite() || event.rate <= 0.0) {
+        return Err(PersistError::Damaged("the length or the speed of an event"));
+    }
+    Ok(())
 }
 
 /// Save a project.
@@ -236,6 +253,25 @@ mod tests {
         let to = from + json[from..].find('}').unwrap() + 1;
         let silent = format!("{}\"audio\": null{}", &json[..from], &json[to..]);
         assert!(from_json(&silent).unwrap().media[0].audio.is_empty());
+    }
+
+    #[test]
+    fn values_that_make_no_sense_are_refused() {
+        let json = serde_json::to_value(
+            serde_json::from_str::<serde_json::Value>(&to_json(&rich_project()).unwrap()).unwrap(),
+        );
+        let json = json.unwrap();
+        assert!(from_json(&json.to_string()).is_ok());
+        for (place, value) in [
+            ("/project/settings/frame_rate/num", 0.into()),
+            ("/project/settings/width", 0.into()),
+            ("/project/tracks/0/events/0/length", (-5).into()),
+            ("/project/tracks/0/events/0/rate", serde_json::json!(0.0)),
+        ] {
+            let mut damaged = json.clone();
+            *damaged.pointer_mut(place).unwrap() = value;
+            assert!(matches!(from_json(&damaged.to_string()), Err(PersistError::Damaged(_))), "{place}");
+        }
     }
 
     #[test]
