@@ -246,4 +246,30 @@ mod tests {
         editor.undo();
         assert_eq!(gains(&editor), vec![1.0, 1.0]);
     }
+
+    #[test]
+    fn a_clip_taken_to_another_project_keeps_its_own_file() {
+        let mut editor = Editor::default();
+        let add = |editor: &mut Editor, path: &str| {
+            let media = editor.project.add_media(path, Time::from_secs(10), None, None);
+            let track = editor.project.tracks[0].id;
+            let spec = vegars_core::EventSpec {
+                name: "clip".into(),
+                media: Some(media),
+                start: Time::ZERO,
+                length: Time::from_secs(5),
+                source_offset: Time::ZERO,
+            };
+            editor.project.add_event(track, spec).unwrap()
+        };
+        let id = add(&mut editor, "D:/a/MVI_0001.mp4");
+        editor.select_only(id);
+        editor.copy_selection();
+        editor.new_project(std::time::Instant::now());
+        // The same number, name and length, as two takes of a camera can have.
+        add(&mut editor, "D:/b/MVI_0001.mp4");
+        editor.paste_at_cursor(std::time::Instant::now());
+        let used = editor.project.event(editor.selection()[0]).unwrap().media.unwrap();
+        assert_eq!(editor.project.media(used).unwrap().path, std::path::Path::new("D:/a/MVI_0001.mp4"));
+    }
 }

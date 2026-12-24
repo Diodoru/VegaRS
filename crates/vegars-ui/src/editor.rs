@@ -207,6 +207,7 @@ impl Editor {
         self.history = fresh.history;
         self.selection.clear();
         self.splits.clear();
+        self.clipboard.iter_mut().for_each(Clipboard::leave_project);
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.project_path = None;
@@ -260,6 +261,7 @@ impl Editor {
         self.history = History::default();
         self.selection.clear();
         self.splits.clear();
+        self.clipboard.iter_mut().for_each(Clipboard::leave_project);
         self.cursor = Time::ZERO;
         self.time_selection = None;
         self.pending_imports.clear();

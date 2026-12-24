@@ -214,7 +214,9 @@ impl Interaction {
                         editor.select_only(hit.event);
                     }
                 }
-                let ids = editor.selection().to_vec();
+                // The one that is held first: it tells which tracks are for it.
+                let others = editor.selection().iter().copied().filter(|id| *id != hit.event);
+                let ids: Vec<EventId> = std::iter::once(hit.event).chain(others).collect();
                 let grab_time = layout.x_to_time(&editor.view, pos.x);
                 if modifiers.alt {
                     Drag::Slip { ids, grab_time }
@@ -553,6 +555,22 @@ mod tests {
     fn span(project: &Project, id: EventId) -> (f64, f64) {
         let event = project.event(id).unwrap();
         (event.start.as_secs_f64(), event.end().as_secs_f64())
+    }
+
+    #[test]
+    fn a_clip_is_dragged_to_another_track_without_its_sound() {
+        let (mut editor, layout) = fixture();
+        editor.snapping = false;
+        let ids = [1, 2].map(|track| add(&mut editor, track, 10.0, 10.0));
+        // The sound was selected first: the picture is what is held.
+        editor.set_selection(vec![ids[1], ids[0]]);
+        editor.group_selection();
+        let mut interaction = Interaction::default();
+        begin(&mut interaction, &mut editor, &layout, (15.0, 1, 40.0), NONE);
+        update(&mut interaction, &mut editor, &layout, (17.0, 0, 40.0), NONE);
+        interaction.finish(&mut editor);
+        assert_eq!(ids.map(|id| editor.project.track_index_of_event(id).unwrap()), [0, 2]);
+        assert_eq!(ids.map(|id| span(&editor.project, id)), [(12.0, 22.0); 2]);
     }
 
     #[test]
