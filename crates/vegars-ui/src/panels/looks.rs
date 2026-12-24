@@ -159,7 +159,8 @@ pub fn wheels(ui: &mut Ui, editor: &mut Editor, grading: &Grading) {
                         let (shown, point) = to_wheel(value);
                         let mut level = shown;
                         ui.spacing_mut().slider_width = 60.0;
-                        let slider = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index > 0);
+                        // Not the gain, which goes down to zero: half the rail would be black.
+                        let slider = edit_slider(&mut level, range.0..=range.1, 2).logarithmic(index == 1);
                         if is_reset(&add_slider(ui, editor, slider)) {
                             level = neutral;
                         }
