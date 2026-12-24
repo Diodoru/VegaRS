@@ -274,6 +274,8 @@ fn use_lut(editor: &mut Editor, grading: &Grading, path: std::path::PathBuf) -> 
         editor.status = format!("LUT impossible à lire : {error}");
         return false;
     }
+    // The project may have it already: its file was missing, or was written again.
+    editor.relinks.retry_failed = true;
     let ids = grading.ids.clone();
     let amount = grading.current.lut.map_or(1.0, |lut| lut.amount);
     editor.apply_with("Choisir une LUT", move |project| {
@@ -448,6 +450,7 @@ mod tests {
         assert!(!use_lut(&mut editor, &grading, path.clone()) && editor.status.contains("LUT"));
         std::fs::write(&path, format!("LUT_3D_SIZE 2\n{}", "0 0 0\n".repeat(8))).unwrap();
         assert!(use_lut(&mut editor, &grading, path.clone()));
+        assert!(editor.relinks.retry_failed, "the preview reads it, even if it knew this path");
         let used = editor.project.event(id).unwrap().fx.lut.unwrap();
         assert_eq!((editor.project.lut(used.id).unwrap().path.clone(), used.amount), (path.clone(), 1.0));
         editor.undo();

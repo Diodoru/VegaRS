@@ -22,6 +22,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use vegars_core::keying::chroma;
 use vegars_core::{
@@ -32,7 +33,7 @@ use vegars_media::{ColorMatrix, PixelLayout, RgbaImage, VideoFrame};
 
 use crate::lut::Cube;
 use crate::scene::{Layer, LayerContent, Scene, TransitionScene};
-use crate::text::{rasterize, TextSpec};
+use crate::text::{rasterize, retry_failed_fonts, TextSpec};
 
 /// Format of the intermediate targets.
 const WORK_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
@@ -173,6 +174,14 @@ struct YuvTargets {
 struct LutTexture {
     view: wgpu::TextureView,
     size: usize,
+    /// The file it was read from, as it was then.
+    stamp: Option<(u64, SystemTime)>,
+}
+
+/// What changes when a file is written again: its size and its date.
+fn stamp(path: &Path) -> Option<(u64, SystemTime)> {
+    let metadata = std::fs::metadata(path).ok()?;
+    Some((metadata.len(), metadata.modified().ok()?))
 }
 
 /// Textures of something uploaded: up to three planes, and its aspect ratio.
@@ -335,6 +344,8 @@ impl Compositor {
             mapped_at_creation: false,
         });
         let blank_lut = lut_texture(&device, &queue, 1, &[0; 8]);
+        // A render looks for its fonts again, as it does for its other files.
+        retry_failed_fonts();
         let mut compositor = Self {
             blank_lut,
             luts: HashMap::new(),
@@ -529,10 +540,11 @@ impl Compositor {
         if let Some(known) = self.luts.get(path) {
             return known.clone();
         }
+        let stamp = stamp(path);
         let read = match Cube::read(path) {
             Ok(cube) => {
                 let view = lut_texture(&self.device, &self.queue, cube.size as u32, &cube.texels());
-                Some(Arc::new(LutTexture { view, size: cube.size }))
+                Some(Arc::new(LutTexture { view, size: cube.size, stamp }))
             }
             Err(error) => {
                 tracing::warn!(path = %path.display(), error, "LUT not read");
@@ -543,9 +555,14 @@ impl Compositor {
         read
     }
 
-    /// Try the LUTs that could not be read again.
+    /// Try the LUTs and the fonts that could not be read again, and read the
+    /// LUTs that were written since.
     pub fn retry_failed(&mut self) {
-        self.luts.retain(|_, lut| lut.is_some());
+        let is_current = |path: &Path, lut: &LutTexture| stamp(path).is_none_or(|now| lut.stamp == Some(now));
+        self.luts.retain(|path, lut| lut.as_ref().is_some_and(|lut| is_current(path, lut)));
+        retry_failed_fonts();
+        // Another font may stand in for theirs.
+        self.texts.retain(|(spec, _)| spec.style.font.is_none());
     }
 
     /// Run one pass: draw with `pipeline` into `target`, reading up to three textures.
