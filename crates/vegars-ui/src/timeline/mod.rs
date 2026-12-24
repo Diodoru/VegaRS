@@ -642,6 +642,52 @@ mod tests {
     }
 
     #[test]
+    fn a_track_level_is_undone_whatever_was_done_meanwhile() {
+        let mut window = Window::new();
+        window.frame(vec![]);
+        let before = window.editor.project.clone();
+        // The header of the first track goes from y = 40 to y = 116.
+        let slider = |x: f32| pos2(x, 90.0);
+        let undo_all = |window: &mut Window| {
+            let mut undone = 0;
+            while window.editor.undo_label().is_some() {
+                window.editor.undo();
+                undone += 1;
+            }
+            assert!(window.editor.project == before, "level {}", window.editor.project.tracks[0].level);
+            undone
+        };
+
+        // A drag is one step, up to where the button is released.
+        window.button(slider(180.0), PointerButton::Primary, true);
+        window.frame(vec![Event::PointerMoved(slider(140.0))]);
+        let half_way = window.editor.project.tracks[0].level;
+        window.button(slider(100.0), PointerButton::Primary, false);
+        assert!(window.editor.project.tracks[0].level < half_way);
+        assert_eq!(undo_all(&mut window), 1);
+
+        // A marker is added while the slider is held.
+        window.button(slider(180.0), PointerButton::Primary, true);
+        window.frame(vec![Event::PointerMoved(slider(140.0))]);
+        window.editor.add_marker(Instant::now());
+        window.button(slider(100.0), PointerButton::Primary, false);
+        assert_eq!(undo_all(&mut window), 3);
+
+        // From the name being typed straight to the slider, without Enter.
+        window.time += 2.0;
+        for _ in 0..2 {
+            window.click(pos2(40.0, 52.0), PointerButton::Primary);
+        }
+        window.frame(vec![]);
+        window.frame(vec![Event::Text("Titres".to_owned())]);
+        window.time += 2.0;
+        window.click(slider(100.0), PointerButton::Primary);
+        window.frame(vec![]);
+        assert!(window.editor.project.tracks[0].name.ends_with("Titres"));
+        assert_eq!(undo_all(&mut window), 2);
+    }
+
+    #[test]
     fn a_right_click_on_a_region_is_about_the_region() {
         let mut window = Window::new();
         let region = ops::add_region(&mut window.editor.project, Time::from_secs(10), Time::from_secs(20), "").unwrap();
