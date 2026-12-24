@@ -160,10 +160,17 @@ pub(crate) fn with_whole_clips<T>(
     if project.ignore_groups {
         return done;
     }
-    let starts: HashMap<EventId, Time> =
-        before.iter().flat_map(|track| &track.events).map(|event| (event.id, event.start)).collect();
-    // `None` for the parts that were made meanwhile: they are where they should.
-    let moved_by = |event: &Event| starts.get(&event.id).map(|start| event.start - *start);
+    let known: HashMap<EventId, &Event> =
+        before.iter().flat_map(|track| &track.events).map(|event| (event.id, event)).collect();
+    // `None` for the parts that were made meanwhile, and for what lost its
+    // beginning in a crossfade: they are where they should, and their new start
+    // does not tell how far they moved.
+    let moved_by = |event: &Event| {
+        let was = known.get(&event.id)?;
+        let skipped = event.source_time_at(event.start) - was.source_time_at(was.start);
+        // Up to a microsecond is only rounding.
+        (skipped.ticks().abs() < 1000).then(|| event.start - was.start)
+    };
     let mut first = Time::MAX;
     let mut moving: HashSet<GroupId> = HashSet::new();
     for event in project.tracks.iter().flat_map(|track| &track.events) {
