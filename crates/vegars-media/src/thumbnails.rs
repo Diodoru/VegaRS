@@ -9,6 +9,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
+use std::time::Duration;
 
 use vegars_core::Time;
 
@@ -20,6 +21,9 @@ pub const THUMBNAIL_WIDTH: u32 = 192;
 const CAPACITY: usize = 800;
 /// Files kept open by the worker, to extract several frames of the same media quickly.
 const OPEN_READERS: usize = 3;
+/// How long they stay open once there is nothing more to extract: a render
+/// cannot take the place of a file that is open.
+const IDLE: Duration = Duration::from_millis(500);
 
 /// A thumbnail is identified by its file and its position, to the millisecond.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -172,7 +176,19 @@ fn run(shared: &Shared) {
                     state.working = Some(key.clone());
                     break key;
                 }
-                state = shared.wake_worker.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                if readers.is_empty() {
+                    state = shared.wake_worker.wait(state).unwrap_or_else(|poisoned| poisoned.into_inner());
+                    continue;
+                }
+                let woken = shared.wake_worker.wait_timeout(state, IDLE);
+                let (waited, pause) = woken.unwrap_or_else(|poisoned| poisoned.into_inner());
+                state = waited;
+                if pause.timed_out() && state.queue.is_empty() {
+                    // Closing a file takes time: not while the interface may ask for more.
+                    drop(state);
+                    readers.clear();
+                    state = shared.lock();
+                }
             }
         };
 
@@ -219,7 +235,7 @@ fn extract(readers: &mut Vec<(PathBuf, VideoReader)>, key: &ThumbnailKey) -> Opt
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::time::{Duration, Instant};
+    use std::time::Instant;
 
     use super::*;
     use crate::testutil;
@@ -272,6 +288,24 @@ mod tests {
         // Served from memory from now on.
         assert!(Arc::ptr_eq(&early, &cache.get(ThumbnailKey::new(&path, Time::from_millis(200), None)).unwrap()));
         assert_eq!(cache.pending(), 0);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_video_is_closed_a_moment_after_its_thumbnail() {
+        let Some(path) = testutil::make_test_video("thumbs-closed.mp4", 1.0) else { return };
+        let cache = ThumbnailCache::new();
+        wait(&cache, &path, Time::ZERO).unwrap();
+        // How an export finds out whether it can replace a file.
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while std::fs::rename(&path, &path).is_err() {
+            assert!(Instant::now() < deadline, "the video is still open");
+            thread::sleep(Duration::from_millis(20));
+        }
+        // It is opened again when needed.
+        assert!(wait(&cache, &path, Time::from_millis(500)).is_some());
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
