@@ -15,7 +15,8 @@ pub mod cleanup;
 pub mod clipboard;
 pub mod collect;
 pub mod config;
-pub mod demo;
+#[cfg(test)]
+mod demo;
 pub mod dock;
 pub mod editor;
 pub mod icons;

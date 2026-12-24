@@ -507,11 +507,6 @@ impl VegarsApp {
                         ui.close();
                     }
                 }
-                ui.separator();
-                if ui.button("Clips de test").clicked() {
-                    editor.generate_test_clips();
-                    ui.close();
-                }
             });
 
             ui.menu_button("Options", |ui| {
@@ -689,10 +684,6 @@ impl VegarsApp {
             let hint = editor.keymap.hint(hint, Action::ToggleIgnoreGroups);
             if ui.selectable_label(editor.project.ignore_groups, "Ignorer les groupes").on_hover_text(hint).clicked() {
                 editor.toggle_ignore_groups();
-            }
-            ui.separator();
-            if ui.button("Générer des clips de test").clicked() {
-                editor.generate_test_clips();
             }
             ui.separator();
             let reminders = [
