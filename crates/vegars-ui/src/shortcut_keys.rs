@@ -231,6 +231,9 @@ impl Keymap {
         // First make room: a shortcut can go from a command to another.
         let chosen: Vec<(usize, &Vec<String>)> =
             COMMANDS.iter().enumerate().filter_map(|(index, command)| Some((index, saved.get(command.id)?))).collect();
+        // Nothing left of what was saved: the default is better than no shortcut.
+        let is_lost = |texts: &[String]| !texts.is_empty() && texts.iter().all(|text| Shortcut::parse(text).is_none());
+        let chosen: Vec<_> = chosen.into_iter().filter(|(_, texts)| !is_lost(texts)).collect();
         chosen.iter().for_each(|(index, _)| keymap.shortcuts[*index].clear());
         for (index, texts) in chosen {
             for shortcut in texts.iter().filter_map(|text| Shortcut::parse(text)) {
@@ -420,6 +423,6 @@ mod tests {
             assert_eq!(Shortcut::parse(text), None, "{text}");
         }
         let saved = Saved::from([("split".into(), vec!["Ctrl+ControlLeft".into()])]);
-        assert!(Keymap::from_saved(&saved).bindings().iter().all(|(shortcut, _)| !is_modifier(shortcut.key)));
+        assert_eq!(Keymap::from_saved(&saved).text(Action::Split), "S");
     }
 }
