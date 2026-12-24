@@ -171,6 +171,10 @@ impl Envelope {
             right.splice(0..0, straightened(&points, to, points[first + 1].time));
         }
         self.points = left;
+        // Where the value does not change, a point that was right at the cut
+        // may be all that says so.
+        let at_cut = points.iter().rfind(|point| point.time == from).copied();
+        self.points.extend(at_cut.filter(|_| level));
         let mut start = from;
         if !level && from > Time::ZERO {
             self.points.push(EnvelopePoint { time: from, value: before, curve: FadeCurve::Linear });
@@ -275,5 +279,28 @@ mod tests {
         env.set_point(point(1, 0.8));
         assert_eq!(env.points().len(), 1);
         assert_eq!(env.value_at(Time::from_secs(1)), Some(0.8));
+    }
+
+    #[test]
+    fn a_value_set_once_is_not_lost_with_the_time_removed() {
+        let at = |points: &[(i64, f32, FadeCurve)], from: i64, to: i64, time: f64| {
+            let mut envelope = Envelope::new(EnvelopeKind::Volume);
+            for (secs, value, curve) in points {
+                envelope.set_point(EnvelopePoint { time: Time::from_secs(*secs), value: *value, curve: *curve });
+            }
+            envelope.remove_range(Time::from_secs(from), Time::from_secs(to));
+            envelope.value_at(Time::from_secs_f64(time))
+        };
+        let linear = FadeCurve::Linear;
+        // The level of a whole track, whose first clip goes.
+        assert_eq!(at(&[(0, 0.5, linear)], 0, 5, 1.0), Some(0.5));
+        // The end of a ramp, right before what goes.
+        let ramp = [(8, 0.0, linear), (10, 1.0, linear)];
+        assert_eq!([9.0, 10.0, 15.0].map(|time| at(&ramp, 10, 20, time)), [0.5, 1.0, 1.0].map(Some));
+        // A step, and one that lands where another was.
+        let step = [(0, 1.0, FadeCurve::Hold), (5, 0.0, FadeCurve::Hold)];
+        assert_eq!([4.0, 6.0].map(|time| at(&step, 5, 10, time)), [1.0, 0.0].map(Some));
+        let same = [(5, 0.3, linear), (10, 0.3, linear), (12, 1.0, linear)];
+        assert_eq!([2.0, 5.0, 6.0, 7.0].map(|time| at(&same, 5, 10, time)), [0.3, 0.3, 0.65, 1.0].map(Some));
     }
 }

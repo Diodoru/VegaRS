@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::error::{EditError, EditResult};
 use crate::ids::{EventId, TrackId};
-use crate::ops::ripple::{merge_spans, remove_time_from_marks};
+use crate::ops::ripple::{merge_spans, remove_time_from_marks, with_whole_clips};
 use crate::ops::split::split_at;
 use crate::project::{Project, RippleScope};
 use crate::time::Time;
@@ -38,12 +38,14 @@ pub fn cut_ranges(
             project.tracks.iter().filter(holds).map(|track| track.id).collect()
         }
     };
-    // From the last one to the first: what is left to cut does not move.
-    for (from, to) in ranges.into_iter().rev() {
-        remove_events_between(project, track, from, to)?;
-        close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
-    }
-    Ok(())
+    with_whole_clips(project, &[], |project| {
+        // From the last one to the first: what is left to cut does not move.
+        for (from, to) in ranges.into_iter().rev() {
+            remove_events_between(project, track, from, to)?;
+            close_gap(project, &moved, from, to, scope == RippleScope::AllTracks);
+        }
+        Ok(())
+    })
 }
 
 /// Remove what every track shows between two instants. With `close`, all that
@@ -79,9 +81,13 @@ fn remove_events_between(project: &mut Project, track: TrackId, from: Time, to: 
     let overlaps = |project: &Project, id: &EventId| {
         project.event(*id).is_some_and(|event| event.start < to && event.end() > from)
     };
+    // Straight from the track: a long recording is cut in thousands of parts.
+    let events = project.track(track).into_iter().flat_map(|track| &track.events);
     let of_track: Vec<EventId> =
-        project.track(track).into_iter().flat_map(|track| &track.events).map(|event| event.id).collect();
-    let of_track: Vec<EventId> = of_track.into_iter().filter(|id| overlaps(project, id)).collect();
+        events.filter(|event| event.start < to && event.end() > from).map(|event| event.id).collect();
+    if of_track.is_empty() {
+        return Ok(());
+    }
     let mut ids = project.whole_groups(&of_track);
     ids.retain(|id| overlaps(project, id));
     for at in [to, from] {
