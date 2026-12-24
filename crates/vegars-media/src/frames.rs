@@ -35,6 +35,9 @@ const REVERSE_BATCH: i64 = 48;
 const SHARE: usize = 2;
 /// How far from the requested frame a substitute may be, in frames.
 const NEAREST: i64 = 6;
+/// Pictures per second to expect at least. The recording of a screen can hardly
+/// move, then be busy: what its average leads to would not fit in memory.
+const SLOWEST: f64 = 24.0;
 /// Default memory budget of the cache.
 pub const DEFAULT_BUDGET: usize = 512 * 1024 * 1024;
 
@@ -181,7 +184,8 @@ impl Store {
 pub struct StreamInfo {
     /// Units of the frame indices, per second.
     pub frame_rate: f64,
-    /// Indices from one frame to the next, usually.
+    /// Indices from one frame to the next, usually; at most those of a video at
+    /// [`SLOWEST`] frames per second.
     pub step: i64,
     pub still: bool,
     /// Name of the GPU back-end decoding the stream, if any.
@@ -419,7 +423,7 @@ fn decode_loop(
     };
     let mut stream = StreamInfo {
         frame_rate: reader.frame_rate(),
-        step: reader.step(),
+        step: reader.step().min((reader.frame_rate() / SLOWEST).ceil() as i64),
         still: reader.is_still(),
         hardware: reader.hardware(),
     };
@@ -903,6 +907,33 @@ mod tests {
         assert_eq!(last.index, 74);
         drop(cache);
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_recording_that_gets_busy_keeps_the_frame_on_screen() {
+        // Pictures of a screen at 5 frames per second for 20 seconds, then at 60.
+        let source = "testsrc2=size=160x90:rate=60,trim=end_frame=220,settb=1/90000,\
+                      setpts='90000*if(lt(N,100),N/5,20+(N-100)/60)'";
+        let coding =
+            ["-fps_mode", "passthrough", "-enc_time_base", "1:90000", "-pix_fmt", "yuv420p", "-c:v", "libx264"];
+        let Some(path) = testutil::make_coded_video("busy.mp4", source, &coding) else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        // As many of them fit as there would be in 4K.
+        let cache = FrameCache::with_budget(41 * 160 * 90 * 3 / 2);
+        let (wake, woken) = crossbeam_channel::unbounded();
+        cache.set_waker(move || wake.send(()).unwrap_or_default());
+        let is_shown = || {
+            let frame = cache.frame(&path, secs(20.5), false);
+            frame.is_some_and(|frame| frame.covers(index_at(secs(20.5), cache.info(&path).unwrap().frame_rate, false)))
+        };
+        wait_until(is_shown);
+        // Until everything ahead is decoded.
+        while woken.recv_timeout(Duration::from_millis(200)).is_ok() {}
+        assert!(is_shown());
+        drop(cache);
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
