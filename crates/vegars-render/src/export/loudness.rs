@@ -87,10 +87,12 @@ pub fn normalising_gain(
             break;
         }
         // Once the limiter works, one more decibel of gain makes less than one
-        // of loudness. How much less shows between two passes.
+        // of loudness. How much less shows between two passes. On the way down,
+        // the limiter lets go: counting on it would lead far too low.
         let slope = before.map_or(1.0, |(gain, loudness)| (measured - loudness) / (gain_db - gain));
+        let slope = if missing > 0.0 { slope.clamp(0.1, 1.0) } else { 1.0 };
         before = Some((gain_db, measured));
-        let gain = (gain_db + missing / slope.clamp(0.1, 1.0)).min(MAX_GAIN_DB);
+        let gain = (gain_db + missing / slope).min(MAX_GAIN_DB);
         if gain == gain_db {
             break;
         }
@@ -160,6 +162,22 @@ mod tests {
         let gain = normalising_gain(&project, &sources, &stretched, range, -14.0, &|| false);
         let reached = measure(&project, &sources, &stretched, range, gain, &|| false).unwrap();
         assert!((reached + 14.0).abs() < 0.3, "{reached} LUFS with {} dB", to_db(gain));
+    }
+
+    #[test]
+    fn a_mix_far_above_the_target_is_brought_down_to_it() {
+        // A tone turned up on its clip and on its track: the limiter still
+        // works at the second pass, which is hardly quieter than the first.
+        let (mut project, mut sources) = programme(0.5);
+        let tone: Vec<i16> = (0..480_000).flat_map(|n| [((f64::from(n) * 0.13).sin() * 32_000.0) as i16; 2]).collect();
+        sources.values_mut().for_each(|source| *source = PcmStore::from_samples(&tone).snapshot());
+        let (track, event) = (project.tracks[0].id, project.tracks[0].events[0].id);
+        project.track_mut(track).unwrap().level = 2.0;
+        project.event_mut(event).unwrap().gain = 2.0;
+        let (range, stretched) = ((Time::ZERO, Time::from_secs(10)), StretchCache::default());
+        let gain = normalising_gain(&project, &sources, &stretched, range, -14.0, &|| false);
+        let reached = measure(&project, &sources, &stretched, range, gain, &|| false);
+        assert!(reached.is_some_and(|reached| (reached + 14.0).abs() < 0.3), "{reached:?} with {} dB", to_db(gain));
     }
 
     #[test]
