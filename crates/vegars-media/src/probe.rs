@@ -199,11 +199,13 @@ pub fn probe(path: &Path) -> Result<MediaInfo, MediaError> {
             let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters()).ok()?;
             let audio = decoder.decoder().audio().ok()?;
             let metadata = stream.metadata();
+            // Old recorders write names in the encoding of their system.
+            let name = |key: &str| metadata.get(key).map(|name| String::from_utf8_lossy(name.as_bytes()).into_owned());
             (audio.rate() > 0).then(|| AudioStreamInfo {
                 sample_rate: audio.rate(),
                 channels: audio.channels(),
                 index: stream.index(),
-                title: stream_title(metadata.get("title"), metadata.get("handler_name")),
+                title: stream_title(name("title").as_deref(), name("handler_name").as_deref()),
             })
         })
         .collect();
@@ -312,6 +314,26 @@ mod tests {
             ];
             assert_eq!(streams, expected, "{name}");
         }
+    }
+
+    #[test]
+    fn names_that_are_not_unicode_can_still_be_saved() {
+        // As QuickTime wrote them on a French Mac: "é" is the byte 8E.
+        let Some(path) = testutil::make_multitrack_video("old.mov") else {
+            eprintln!("ffmpeg executable not found: skipped");
+            return;
+        };
+        let mut bytes = std::fs::read(&path).unwrap();
+        for at in 0..bytes.len() - 3 {
+            if bytes[at..].starts_with(b"Jeu") {
+                bytes[at + 1] = 0x8E;
+            }
+        }
+        std::fs::write(&path, bytes).unwrap();
+        let info = probe(&path);
+        std::fs::remove_file(&path).unwrap();
+        let title = info.unwrap().audio[0].title.clone().unwrap();
+        assert_eq!(title, "J\u{FFFD}u");
     }
 
     #[test]
