@@ -317,6 +317,12 @@ pub fn output_devices() -> Vec<OutputDevice> {
     known.collect()
 }
 
+/// Whether `wanted` is among the devices the sound can be played on now.
+pub fn is_plugged_in(wanted: &OutputDevice) -> bool {
+    let devices = cpal::default_host().output_devices().into_iter().flatten();
+    devices.filter_map(|device| device.id().ok()).any(|id| id.to_string() == wanted.id)
+}
+
 /// The audio engine: a [`Core`] playing through an output device.
 pub struct AudioEngine {
     core: Core,

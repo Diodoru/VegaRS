@@ -3,12 +3,12 @@
 //!
 //! [`OutputClock`] is the clock of the editor. It plays through an
 //! [`AudioClock`] and opens another one where playback was when the device is
-//! lost. Without any device, playback goes on in silence.
+//! lost. Without any device, playback goes on in silence until there is one.
 
 use std::time::{Duration, Instant};
 
 use vegars_core::{Project, Time};
-use vegars_media::{MediaError, MediaLibrary, OutputDevice};
+use vegars_media::{engine, MediaError, MediaLibrary, OutputDevice};
 
 use crate::audio::AudioClock;
 use crate::transport::{Clock, PlaybackClock};
@@ -19,13 +19,30 @@ const RETRY: Duration = Duration::from_secs(1);
 
 type Opener = Box<dyn Fn(Option<&OutputDevice>) -> Result<Box<dyn Clock>, MediaError>>;
 
+/// The same when there is no device at all: one that is there and refuses to
+/// open takes its time.
+const SILENT_RETRY: Duration = Duration::from_secs(3);
+
+/// Whether a device is plugged in.
+type Finder = Box<dyn Fn(&OutputDevice) -> bool>;
+
+/// Where the sound goes.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// Where it should.
+    Wanted,
+    /// To the default device: the one the user chose is not there.
+    Elsewhere,
+    Nowhere,
+}
+
 pub struct OutputClock {
     open: Opener,
+    is_plugged_in: Finder,
     clock: Box<dyn Clock>,
     /// The device the user chose; `None` for the default one of the system.
     chosen: Option<OutputDevice>,
-    /// The sound does not go where it should: to be tried again.
-    misplaced: bool,
+    place: Place,
     opened: Instant,
     notice: Option<String>,
 }
@@ -34,12 +51,12 @@ impl OutputClock {
     pub fn new(now: Instant, chosen: Option<OutputDevice>) -> Self {
         let open =
             |device: Option<&OutputDevice>| AudioClock::open(device).map(|clock| Box::new(clock) as Box<dyn Clock>);
-        Self::with_opener(now, chosen, Box::new(open))
+        Self::with_opener(now, chosen, Box::new(open), Box::new(engine::is_plugged_in))
     }
 
-    fn with_opener(now: Instant, chosen: Option<OutputDevice>, open: Opener) -> Self {
+    fn with_opener(now: Instant, chosen: Option<OutputDevice>, open: Opener, is_plugged_in: Finder) -> Self {
         let clock = Box::new(PlaybackClock::default());
-        let mut output = Self { open, clock, chosen, misplaced: false, opened: now, notice: None };
+        let mut output = Self { open, is_plugged_in, clock, chosen, place: Place::Wanted, opened: now, notice: None };
         output.reopen(now);
         output
     }
@@ -50,20 +67,31 @@ impl OutputClock {
         // Closed first: a device may refuse to be opened twice.
         self.clock = Box::new(PlaybackClock::default());
         self.opened = now;
+        let before = self.place;
         let mut opened = (self.open)(self.chosen.as_ref());
-        self.misplaced = opened.is_err();
+        self.place = Place::Wanted;
         if let (Err(error), Some(chosen)) = (&opened, &self.chosen) {
             tracing::warn!(%error, device = chosen.name, "chosen audio output not opened");
             opened = (self.open)(None);
+            self.place = Place::Elsewhere;
             if opened.is_ok() {
                 self.notice = Some(format!("{} est introuvable : son sur la sortie par défaut", chosen.name));
             }
         }
         match opened {
-            Ok(clock) => self.clock = clock,
+            Ok(clock) => {
+                self.clock = clock;
+                if before == Place::Nowhere && self.place == Place::Wanted {
+                    self.notice = Some("Le son est de retour".to_owned());
+                }
+            }
             Err(error) => {
-                tracing::warn!(%error, "no sound");
-                self.notice = Some(format!("Lecture sans son : {error}"));
+                self.place = Place::Nowhere;
+                // Told once, however many times it is tried again.
+                if before != Place::Nowhere {
+                    tracing::warn!(%error, "no sound");
+                    self.notice = Some(format!("Lecture sans son : {error}"));
+                }
             }
         }
         if let Some(position) = position {
@@ -90,8 +118,14 @@ impl Clock for OutputClock {
     }
 
     fn start(&mut self, now: Instant, from: Time, rate: f64) {
-        // The device may have been plugged in since.
-        if self.misplaced && !self.clock.is_playing() {
+        // The device may have been plugged in since. The one in use is not left
+        // for nothing: opening another one takes a while, and is heard.
+        let better = match self.place {
+            Place::Wanted => false,
+            Place::Elsewhere => self.chosen.as_ref().is_some_and(&self.is_plugged_in),
+            Place::Nowhere => true,
+        };
+        if better && !self.clock.is_playing() {
             self.reopen(now);
         }
         self.clock.start(now, from, rate);
@@ -106,8 +140,11 @@ impl Clock for OutputClock {
     }
 
     fn sync(&mut self, now: Instant, project: &Project, library: &MediaLibrary) {
-        if self.clock.is_lost() && now.saturating_duration_since(self.opened) >= RETRY {
+        let since = now.saturating_duration_since(self.opened);
+        if self.clock.is_lost() && since >= RETRY {
             self.notice = Some("La sortie audio a changé".to_owned());
+            self.reopen(now);
+        } else if self.place == Place::Nowhere && since >= SILENT_RETRY {
             self.reopen(now);
         }
         self.clock.sync(now, project, library);
@@ -194,7 +231,10 @@ mod tests {
                 let clock = PlaybackClock::default();
                 Ok(Box::new(Device { clock, desk: Rc::clone(&desk), number }) as Box<dyn Clock>)
             };
-            OutputClock::with_opener(now, chosen, Box::new(open))
+            let desk = Rc::clone(self);
+            let is_plugged_in =
+                move |device: &OutputDevice| desk.plugged.borrow().iter().any(|name| *name == device.id);
+            OutputClock::with_opener(now, chosen, Box::new(open), Box::new(is_plugged_in))
         }
 
         /// Plug these only; what was playing is lost.
@@ -249,6 +289,39 @@ mod tests {
             sync(&mut clock, start + Duration::from_millis(frame * 16));
         }
         assert_eq!(desk.opened.borrow().len(), 3);
+    }
+
+    #[test]
+    fn the_default_device_is_not_opened_again_for_nothing() {
+        let start = Instant::now();
+        let desk = Desk::with(&["enceintes"]);
+        let mut clock = desk.clock(start, Some(device("casque")));
+        for second in 1..5 {
+            clock.start(start + Duration::from_secs(second), Time::ZERO, 1.0);
+            clock.stop(start + Duration::from_secs(second));
+        }
+        assert_eq!(*desk.opened.borrow(), ["enceintes"]);
+    }
+
+    #[test]
+    fn sound_comes_back_while_playing_in_silence() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        let desk = Desk::with(&[]);
+        let mut clock = desk.clock(start, None);
+        assert!(clock.take_notice().unwrap().contains("sans son"));
+        clock.start(at(1), Time::ZERO, 1.0);
+        clock.take_notice();
+        // Tried again, without saying so each time.
+        sync(&mut clock, at(4));
+        assert_eq!(clock.take_notice(), None);
+        *desk.plugged.borrow_mut() = vec!["casque"];
+        sync(&mut clock, at(7));
+        assert_eq!(*desk.opened.borrow(), ["casque"]);
+        assert_eq!(clock.position(at(8)), Some(Time::from_secs(7)));
+        assert!(clock.take_notice().unwrap().contains("de retour"));
+        sync(&mut clock, at(12));
+        assert_eq!(desk.opened.borrow().len(), 1);
     }
 
     #[test]
