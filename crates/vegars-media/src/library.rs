@@ -6,6 +6,7 @@
 //! UI thread never waits on the disk or on a decoder.
 
 use std::collections::{HashMap, HashSet};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 use std::thread;
@@ -270,7 +271,14 @@ impl Shared {
         }
         let shared = Arc::clone(self);
         thread::spawn(move || {
-            import_file(&shared, &path);
+            // Whatever happens, the file must not stay "being read": no render could start.
+            if catch_unwind(AssertUnwindSafe(|| import_file(&shared, &path))).is_err() {
+                if lock(&shared.assets).contains_key(&path) {
+                    lock(&shared.incomplete).insert(path.clone());
+                }
+                let error = MediaError::Stopped(path.clone()).to_string();
+                shared.send(LibraryEvent::Failed { path: path.clone(), error });
+            }
             lock(&shared.in_flight).remove(&path);
             shared.wake();
         });
@@ -407,6 +415,32 @@ mod tests {
         assert!((max - 0.5).abs() < 0.01 && (min + 0.5).abs() < 0.01);
         assert!(wakes.load(Ordering::Relaxed) >= 2);
         assert!(library.get(&path).is_some());
+    }
+
+    #[test]
+    fn an_import_that_panics_ends_and_can_be_tried_again() {
+        let path = testutil::temp_path("panic.wav");
+        testutil::write_wav(&path, PCM_RATE, 2, &testutil::sine(PCM_RATE, 2, 0.1, 440.0));
+        let library = MediaLibrary::new();
+        let calls = AtomicUsize::new(0);
+        // Called first from the import, once the file is recognised.
+        library.set_waker(move || assert!(calls.fetch_add(1, Ordering::Relaxed) > 0, "on purpose"));
+        let read = |library: &MediaLibrary| {
+            library.import(&path);
+            assert!(matches!(library.wait(TIMEOUT), Some(LibraryEvent::Probed(_))));
+            let end = library.wait(TIMEOUT);
+            let deadline = std::time::Instant::now() + TIMEOUT;
+            while library.is_busy() {
+                assert!(std::time::Instant::now() < deadline, "the import never ended");
+                thread::sleep(Duration::from_millis(2));
+            }
+            end
+        };
+        assert!(matches!(read(&library), Some(LibraryEvent::Failed { .. })));
+        assert!(library.is_incomplete(&path));
+        assert!(matches!(read(&library), Some(LibraryEvent::AudioReady(_))));
+        assert!(!library.is_incomplete(&path) && library.get(&path).unwrap().is_ready());
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]
