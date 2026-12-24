@@ -166,7 +166,7 @@ pub fn placeholder_rgb(seed: u64) -> [f32; 3] {
 }
 
 /// Video tracks that are shown once mute and solo are applied, top first.
-fn visible_tracks(project: &Project) -> impl DoubleEndedIterator<Item = &Track> {
+pub(crate) fn visible_tracks(project: &Project) -> impl DoubleEndedIterator<Item = &Track> {
     let any_solo = project.tracks.iter().any(|track| track.kind == TrackKind::Video && track.solo);
     project
         .tracks

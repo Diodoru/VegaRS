@@ -126,8 +126,7 @@ pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<(), PersistErro
     // known the last time is.
     let mut before: Option<Vec<Way>> = None;
     let mut known_before = |file: &Path, way: &str| {
-        let read = || read_json(&fs::read_to_string(path).ok()?).ok().map(|file| file.ways);
-        let ways = before.get_or_insert_with(|| read().unwrap_or_default());
+        let ways = before.get_or_insert_with(|| read_file(path).map(|file| file.ways).unwrap_or_default());
         // The project may have moved without it since.
         let known = ways.iter().find(|known| known.file == file).or(ways.iter().find(|known| known.way == way))?;
         Some((known.way.clone(), known.size))
@@ -167,12 +166,18 @@ pub fn write_durably(path: &Path, contents: &str) -> io::Result<()> {
     written
 }
 
+/// Read what is in a project file. The names of the sounds of a media may have been
+/// written as they are in it, in an old encoding: nothing else is lost with them.
+fn read_file(path: &Path) -> Result<File, PersistError> {
+    read_json(&String::from_utf8_lossy(&fs::read(path)?))
+}
+
 /// Read a project. Files that are no longer where they were are looked for from
 /// the project file; those below its folder are taken there first, for a copy of
 /// the whole folder to use its own. Only a file of the same size will do.
 pub fn load(path: impl AsRef<Path>) -> Result<Project, PersistError> {
     let path = path.as_ref();
-    let File { mut project, ways } = read_json(&fs::read_to_string(path)?)?;
+    let File { mut project, ways } = read_file(path)?;
     let folder = std::path::absolute(path)?.parent().map(Path::to_owned).unwrap_or_default();
     project.move_files(|file| {
         let Way { way, size, .. } = ways.iter().find(|way| way.file == file)?;
@@ -313,6 +318,24 @@ mod tests {
         fs::remove_file(&path).unwrap();
 
         assert_eq!(loaded.unwrap(), project);
+    }
+
+    #[test]
+    fn a_name_in_an_old_encoding_does_not_lock_the_project() {
+        let path = std::env::temp_dir().join(format!("vegars-persist-encoding-{}.vrs", std::process::id()));
+        save(&rich_project(), &path).unwrap();
+        let mut bytes = fs::read(&path).unwrap();
+        let name = bytes.windows(3).position(|bytes| bytes == b"Jeu").unwrap();
+        // An "é" of the first Macs.
+        bytes[name + 1] = 0x8E;
+        fs::write(&path, bytes).unwrap();
+
+        let loaded = load(&path);
+        fs::remove_file(&path).unwrap();
+
+        let loaded = loaded.unwrap();
+        assert_eq!(loaded.media[0].audio[0].title.as_deref(), Some("J\u{FFFD}u"));
+        assert_eq!(loaded.tracks, rich_project().tracks);
     }
 
     #[test]
