@@ -58,7 +58,8 @@ impl Editor {
             return;
         };
         let key = NUDGE ^ first.0 ^ (self.selection().len() as u64) << 24;
-        let delta = Time::from_frames(frames, self.project.settings.frame_rate);
+        // Rounded down: an event that starts a tick after its frame is missing in it.
+        let delta = -Time::from_frames(-frames, self.project.settings.frame_rate);
         self.apply_live(Edit::MoveEvents { ids: self.selection().to_vec(), delta, track_delta: 0 }, key);
     }
 
@@ -157,6 +158,24 @@ mod tests {
         assert_eq!(start(&editor), before + Time::from_frames(11, editor.project.settings.frame_rate));
         editor.undo();
         assert_eq!(start(&editor), before);
+    }
+
+    #[test]
+    fn a_nudged_event_is_shown_from_its_first_frame_at_any_rate() {
+        // Rates whose frames are not a whole number of ticks.
+        for rate in [vegars_core::FrameRate::new(283, 10), vegars_core::FrameRate::new(165, 1)] {
+            let mut editor = editor();
+            editor.project.settings.frame_rate = rate;
+            let last = editor.project.tracks[0].events[3].id;
+            editor.project.event_mut(last).unwrap().start = Time::from_frames(1000, rate);
+            editor.select_only(last);
+            for (frames, now_at) in [(1, 1001), (-1, 1000), (10, 1010), (-3, 1007)] {
+                editor.nudge(frames);
+                let event = editor.project.event(last).unwrap();
+                let first = Time::from_frames(now_at, rate);
+                assert!(event.contains(first) && first - event.start < Time::from_ticks(10), "{rate:?} at {now_at}");
+            }
+        }
     }
 
     #[test]
