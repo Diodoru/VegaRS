@@ -133,7 +133,8 @@ impl VegarsApp {
         if instance.is_some() {
             // The backup of the last project is offered when that one is opened
             // again: another may be wanted now.
-            let last = config.last_project.as_deref().filter(|_| !to_open.iter().any(|file| is_project(file)));
+            let given = to_open.iter().any(|file| is_project(file) && file.is_file());
+            let last = config.last_project.as_deref().filter(|_| !given);
             recovery.ask(recovery::left_behind(last, config_dir.as_deref()));
         }
         // Restore the panels as they were left, if that layout is still valid.
