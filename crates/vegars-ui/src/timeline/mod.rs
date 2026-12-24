@@ -19,9 +19,11 @@ pub mod track_envelope;
 pub mod velocity;
 pub mod view;
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use egui::{pos2, PointerButton, Rect, Sense, Ui};
+use vegars_core::EventId;
 
 use self::curves::{EnvelopeRef, PointRef};
 use self::headers::HeaderState;
@@ -302,8 +304,9 @@ impl TimelinePanel {
         let project = self.interaction.project(editor);
 
         events::paint_lanes(painter, layout, view, project);
+        let selected: HashSet<EventId> = editor.selection().iter().copied().collect();
         let display = events::EventsDisplay {
-            is_selected: &|id| editor.is_selected(id),
+            is_selected: &|id| selected.contains(&id),
             hover,
             envelopes: editor.show_envelopes,
             peaks_for: &|event| editor.peaks_for(event),
@@ -557,7 +560,7 @@ mod tests {
     }
 
     /// A clip on the track at `index`, in seconds.
-    fn add_clip(window: &mut Window, index: usize, start: i64, length: i64) -> vegars_core::EventId {
+    fn add_clip(window: &mut Window, index: usize, start: i64, length: i64) -> EventId {
         let track = window.editor.project.tracks[index].id;
         let spec = vegars_core::EventSpec {
             name: "clip".into(),

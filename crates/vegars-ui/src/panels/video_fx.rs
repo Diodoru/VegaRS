@@ -311,12 +311,7 @@ fn audio_properties(ui: &mut Ui, editor: &mut Editor) {
 
 /// The selected events that live on video tracks, in selection order.
 pub fn selected_video_events(editor: &Editor) -> Vec<EventId> {
-    editor
-        .selection()
-        .iter()
-        .copied()
-        .filter(|id| editor.project.find_event(*id).is_some_and(|(track, _)| track.kind == TrackKind::Video))
-        .collect()
+    editor.selected_of_kind(TrackKind::Video)
 }
 
 pub fn show(ui: &mut Ui, editor: &mut Editor, now: Instant) {
