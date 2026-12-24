@@ -52,9 +52,20 @@ pub fn tolerance(editor: &Editor) -> Time {
     Time::from_frames(1, editor.project.settings.frame_rate).scale(0.5)
 }
 
+/// Where a keyframe goes: at the cursor or, while playing, on a frame. This is
+/// where playback stops, and between two frames its value would not be seen.
+pub fn playhead(editor: &Editor, now: Instant) -> Time {
+    let playhead = editor.playhead(now);
+    if editor.is_playing() {
+        editor.quantize(playhead)
+    } else {
+        playhead
+    }
+}
+
 impl Keys {
     pub fn at_cursor(editor: &Editor, event: &Event, keys: &[(Time, Interpolation)], now: Instant) -> Self {
-        let local = editor.playhead(now).clamp(event.start, event.end()) - event.start;
+        let local = playhead(editor, now).clamp(event.start, event.end()) - event.start;
         let here = key_at(keys, local, tolerance(editor));
         let (time, interpolation) = here.map_or((local, Interpolation::Linear), |index| keys[index]);
         Self { local, here, time, interpolation }
