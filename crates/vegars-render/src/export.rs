@@ -752,6 +752,18 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_range_or_an_unwritable_path_fails() {
+        let Some((device, queue)) = device() else { return };
+        let mut empty = request("empty.mp4");
+        empty.range = (secs(1.0), secs(1.0));
+        assert!(matches!(export(device.clone(), queue.clone(), &empty, &Progress::default()), Outcome::Failed(_)));
+
+        let mut nowhere = request("nowhere.mp4");
+        nowhere.path = PathBuf::from("Z:/vegars/no/such/folder/out.mp4");
+        assert!(matches!(export(device, queue, &nowhere, &Progress::default()), Outcome::Failed(_)));
+    }
+
+    #[test]
     fn a_lut_that_goes_before_the_render_makes_it_fail_if_it_is_needed() {
         let Some((device, queue)) = device() else { return };
         let mut request = request("lut.mp4");
@@ -773,18 +785,6 @@ mod tests {
         request.missing = vec!["Z:/luts/chaud.cube".into()];
         assert_eq!(render(&request), Outcome::Finished);
         std::fs::remove_file(&request.path).unwrap();
-    }
-
-    #[test]
-    fn an_empty_range_or_an_unwritable_path_fails() {
-        let Some((device, queue)) = device() else { return };
-        let mut empty = request("empty.mp4");
-        empty.range = (secs(1.0), secs(1.0));
-        assert!(matches!(export(device.clone(), queue.clone(), &empty, &Progress::default()), Outcome::Failed(_)));
-
-        let mut nowhere = request("nowhere.mp4");
-        nowhere.path = PathBuf::from("Z:/vegars/no/such/folder/out.mp4");
-        assert!(matches!(export(device, queue, &nowhere, &Progress::default()), Outcome::Failed(_)));
     }
 
     #[test]
