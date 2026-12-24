@@ -33,9 +33,14 @@ fn mix_options(layout: ChannelLayout) -> Dictionary<'static> {
     options
 }
 
-/// Largest start offset between streams that is compensated. Anything
-/// beyond is taken for broken timestamps and ignored.
+/// Largest start offset between streams that is compensated when the picture is
+/// not known to last longer. Anything beyond is taken for broken timestamps and
+/// ignored.
 const MAX_STREAM_OFFSET: f64 = 600.0;
+
+/// How far the timestamps of a file that does not tell its length can be
+/// believed, in seconds: the longest recording one can expect.
+const LONGEST_FILE: f64 = 24.0 * 3600.0;
 
 /// Start of a stream in seconds, when the container tells.
 fn stream_start(stream: &ffmpeg::format::stream::Stream) -> Option<f64> {
@@ -45,13 +50,19 @@ fn stream_start(stream: &ffmpeg::format::stream::Stream) -> Option<f64> {
         .then(|| stream.start_time() as f64 * f64::from(base.numerator()) / f64::from(base.denominator()))
 }
 
+/// Length of a stream in seconds, when the container tells.
+fn stream_length(stream: &ffmpeg::format::stream::Stream) -> Option<f64> {
+    (stream.duration() > 0).then(|| stream.duration() as f64 * f64::from(stream.time_base()))
+}
+
 /// How many frames the audio starts after the picture (negative: before).
 /// Captured files often start their sound a little late or early; without
-/// compensation it would play that much out of sync with the frames.
-pub fn audio_lead(audio_start: Option<f64>, video_start: Option<f64>) -> i64 {
+/// compensation it would play that much out of sync with the frames. `picture`
+/// is how long the video lasts, in seconds, when the container tells.
+pub fn audio_lead(audio_start: Option<f64>, video_start: Option<f64>, picture: Option<f64>) -> i64 {
     let (Some(audio), Some(video)) = (audio_start, video_start) else { return 0 };
     let offset = audio - video;
-    if offset.abs() > MAX_STREAM_OFFSET {
+    if offset.abs() > picture.unwrap_or(0.0).max(MAX_STREAM_OFFSET) {
         return 0;
     }
     (offset * f64::from(PCM_RATE)).round() as i64
@@ -110,14 +121,14 @@ struct StreamDecoder {
 impl StreamDecoder {
     fn open(
         stream: &ffmpeg::format::stream::Stream,
-        video_start: Option<f64>,
+        (video_start, picture): (Option<f64>, Option<f64>),
         longest: f64,
     ) -> Result<Self, ffmpeg::Error> {
         let mut decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())?.decoder();
         // Some codecs drop their first samples: their timestamps follow.
         decoder.set_packet_time_base(stream.time_base());
         let start = stream_start(stream);
-        let lead = audio_lead(start, video_start);
+        let lead = audio_lead(start, video_start, picture);
         Ok(Self {
             index: stream.index(),
             decoder: decoder.audio()?,
@@ -328,21 +339,21 @@ pub fn decode_audio_streams(
     probe::init();
     let on_error = MediaError::ffmpeg(path);
     let mut input = ffmpeg::format::input(path).map_err(&on_error)?;
-    let video_start = input
+    let video = input
         .streams()
         .filter(|stream| stream.parameters().medium() == Type::Video)
         .find(|stream| !stream.disposition().contains(Disposition::ATTACHED_PIC))
-        .and_then(|stream| stream_start(&stream));
+        .map_or((None, None), |stream| (stream_start(&stream), stream_length(&stream)));
 
     // Broken timestamps are far beyond the end of the file.
     let duration = input.duration() as f64 / f64::from(ffmpeg::ffi::AV_TIME_BASE);
-    let longest = if duration > 0.0 { duration + 1.0 } else { MAX_STREAM_OFFSET };
+    let longest = if duration > 0.0 { duration + 1.0 } else { LONGEST_FILE };
 
     let mut failure = None;
     let mut decoders = Vec::new();
     for (position, index) in streams.iter().enumerate() {
         let stream = input.stream(*index).ok_or_else(|| MediaError::NoAudio(path.to_owned()))?;
-        match StreamDecoder::open(&stream, video_start, longest) {
+        match StreamDecoder::open(&stream, video, longest) {
             Ok(decoder) => decoders.push((position, decoder)),
             Err(error) => failure = failure.or(Some(error)),
         }
@@ -452,14 +463,44 @@ mod tests {
 
     #[test]
     fn the_lead_is_the_difference_of_the_stream_starts() {
-        assert_eq!(audio_lead(Some(0.5), Some(0.0)), 24_000);
-        assert_eq!(audio_lead(Some(0.0), Some(0.25)), -12_000);
-        assert_eq!(audio_lead(Some(1.0), Some(1.0)), 0);
+        assert_eq!(audio_lead(Some(0.5), Some(0.0), None), 24_000);
+        assert_eq!(audio_lead(Some(0.0), Some(0.25), Some(2.0)), -12_000);
+        assert_eq!(audio_lead(Some(1.0), Some(1.0), None), 0);
         // Audio only, or unknown starts: nothing to align on.
-        assert_eq!(audio_lead(Some(0.5), None), 0);
-        assert_eq!(audio_lead(None, Some(0.5)), 0);
+        assert_eq!(audio_lead(Some(0.5), None, None), 0);
+        assert_eq!(audio_lead(None, Some(0.5), None), 0);
         // Absurd timestamps are not trusted.
-        assert_eq!(audio_lead(Some(90_000.0), Some(0.0)), 0);
+        assert_eq!(audio_lead(Some(90_000.0), Some(0.0), Some(60.0)), 0);
+    }
+
+    #[test]
+    fn sound_far_into_a_file_is_in_its_place() {
+        // More than ten minutes after the picture; then after a hole, in a file
+        // that does not tell its length, such as one left by a crash.
+        let picture = "color=black:size=64x64:rate=1:duration=700";
+        let late = ["-itsoffset", "650", "-f", "lavfi", "-i", "sine=sample_rate=48000:duration=2", "-c:a", "aac"];
+        let sound = "sine=sample_rate=48000:samples_per_frame=480:duration=652,aselect='not(between(t,1,649.99))'";
+        let files = [
+            testutil::make_coded_video("late.mp4", picture, &[&late[..], &["-c:v", "libx264"]].concat()),
+            testutil::make_coded_video("hole.mkv", sound, &["-c:a", "aac", "-copyts", "-live", "1"]),
+        ];
+        for path in files {
+            let Some(path) = path else {
+                eprintln!("ffmpeg executable not found: skipped");
+                return;
+            };
+            let (mut frames, mut heard) = (0, None);
+            decode_audio(&path, |samples| {
+                let loud = samples.iter().position(|sample| sample.unsigned_abs() > 1000).map(|at| frames + at / 2);
+                heard = heard.or(loud.filter(|frame| *frame > PCM_RATE as usize * 2));
+                frames += samples.len() / 2;
+                true
+            })
+            .unwrap();
+            std::fs::remove_file(&path).unwrap();
+            let heard = heard.unwrap_or(0) as f64 / f64::from(PCM_RATE);
+            assert!((heard - 650.0).abs() < 0.05, "{}: heard at {heard} s", path.display());
+        }
     }
 
     /// Loudest sample between two instants, as a fraction of full scale.
