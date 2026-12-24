@@ -19,6 +19,9 @@ use crate::video::{RgbaImage, VideoReader};
 pub const THUMBNAIL_WIDTH: u32 = 192;
 /// Thumbnails kept in memory before the least recently used are dropped.
 const CAPACITY: usize = 800;
+/// Requests kept waiting. What is on screen is asked for again at each frame:
+/// the oldest ones were scrolled past.
+const LONGEST_QUEUE: usize = 200;
 /// Files kept open by the worker, to extract several frames of the same media quickly.
 const OPEN_READERS: usize = 3;
 /// How long they stay open once there is nothing more to extract: a render
@@ -126,6 +129,9 @@ impl ThumbnailCache {
             // Asked again: move it to the front of the line.
             state.queue.retain(|queued| *queued != key);
             state.queue.push(key);
+            if state.queue.len() > LONGEST_QUEUE {
+                state.queue.remove(0);
+            }
             self.shared.wake_worker.notify_one();
         }
         None
@@ -329,6 +335,18 @@ mod tests {
         assert!(!cache.has_failed(&sound, Time::ZERO));
         assert!(wait(&cache, &sound, Time::ZERO).is_none());
         std::fs::remove_file(&sound).ok();
+    }
+
+    #[test]
+    fn what_was_scrolled_past_is_not_extracted() {
+        // Without its worker: nothing is extracted meanwhile.
+        let cache = ThumbnailCache { shared: Arc::default(), worker: None };
+        let key = |second| ThumbnailKey::new(Path::new("clip.mp4"), Time::from_secs(second), None);
+        for second in 0..1000 {
+            assert!(cache.get(key(second)).is_none());
+        }
+        assert_eq!(cache.pending(), LONGEST_QUEUE);
+        assert_eq!(cache.shared.lock().queue.last(), Some(&key(999)), "what is on screen comes first");
     }
 
     #[test]
