@@ -277,6 +277,12 @@ impl VegarsApp {
         }
     }
 
+    /// Another project is open: have the windows forget the one before.
+    fn project_replaced(&mut self) {
+        self.render.project_replaced(&self.editor);
+        self.properties = ProjectDialog::default();
+    }
+
     /// Leave the project: its changes are saved, or the user gave them up.
     fn leave(&mut self, to: Leave, ctx: &egui::Context, now: Instant) {
         match to {
@@ -287,7 +293,7 @@ impl VegarsApp {
             Leave::New => {
                 self.autosave.discard();
                 self.editor.new_project(now);
-                self.render.project_replaced(&self.editor);
+                self.project_replaced();
             }
             Leave::Open(path) => {
                 let backup = recovery::protected_project(&path, config::config_dir().as_deref());
@@ -298,7 +304,7 @@ impl VegarsApp {
                 // A project that cannot be opened leaves the current one in place.
                 if opened {
                     self.autosave.discard();
-                    self.render.project_replaced(&self.editor);
+                    self.project_replaced();
                     self.recovery.ask(recovery::newer_backup(&path));
                 }
             }
@@ -314,7 +320,7 @@ impl VegarsApp {
             Choice::Restore => {
                 if self.editor.restore_backup(&backup.file, backup.project, now) {
                     self.autosave.adopt(backup.file);
-                    self.render.project_replaced(&self.editor);
+                    self.project_replaced();
                 }
             }
             Choice::Ignore => {}
@@ -922,6 +928,9 @@ pub fn show_failure(error: Option<&str>) {
 mod tests {
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
+    use egui::{pos2, vec2, Event, Pos2, Rect};
+    use vegars_core::persist;
+
     use super::*;
     use crate::render_dialog::{EncodingChoice, RateChoice};
 
@@ -947,6 +956,24 @@ mod tests {
         }
     }
 
+    /// Draw a frame of the application, and tell where `text` is, if it is there.
+    fn frame(app: &mut VegarsApp, ctx: &egui::Context, events: Vec<Event>, text: &str) -> Option<Pos2> {
+        ctx.enable_accesskit();
+        let screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 940.0)));
+        let input = egui::RawInput { screen_rect, events, ..Default::default() };
+        let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest()));
+        let shown = output.platform_output.accesskit_update.take().map_or(Vec::new(), |update| update.nodes);
+        output.drop_without_applying_deltas();
+        let says = |node: &egui::accesskit::Node| node.label().or(node.value()) == Some(text);
+        let bounds = shown.iter().find(|(_, node)| says(node))?.1.bounds()?;
+        Some(pos2((bounds.x0 + bounds.x1) as f32 / 2.0, (bounds.y0 + bounds.y1) as f32 / 2.0))
+    }
+
+    /// Where `text` is, once a window that has just opened has found its place.
+    fn find(app: &mut VegarsApp, ctx: &egui::Context, text: &str) -> Option<Pos2> {
+        (0..3).map(|_| frame(app, ctx, vec![], text)).last().flatten()
+    }
+
     impl Drop for Bench {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
@@ -964,5 +991,20 @@ mod tests {
         drop(app);
         let app = bench.start();
         assert_eq!((app.render.preset_name(), &app.render.encoding), ("720p", &chosen));
+    }
+
+    #[test]
+    fn the_properties_window_closes_with_its_project() {
+        let bench = Bench::new("properties");
+        let (mut app, ctx) = (bench.start(), egui::Context::default());
+        let film = bench.dir.join("film.vrs");
+        persist::save(&vegars_core::Project::new("film"), &film).unwrap();
+        for next in [Leave::New, Leave::Open(film)] {
+            app.properties.show_window(&app.editor);
+            assert!(find(&mut app, &ctx, "Taille de l'image").is_some());
+            // Otherwise its OK gives the settings it shows to the project just opened.
+            app.leave(next, &ctx, Instant::now());
+            assert!(find(&mut app, &ctx, "Taille de l'image").is_none());
+        }
     }
 }
