@@ -1,8 +1,8 @@
 name: Release
 
-# A tag such as v1.2.0 builds the archive for Windows and prepares a draft
-# release, to be read again and published by hand. Started by hand, from the
-# Actions tab, it only builds the archive: a rehearsal.
+# A tag such as v1.2.0 builds the installer and the archive for Windows, and
+# prepares a draft release, to be read again and published by hand. Started by
+# hand, from the Actions tab, it only builds them: a rehearsal.
 on:
   push:
     tags: ["v*"]
@@ -18,7 +18,7 @@ env:
 
 jobs:
   windows:
-    name: Windows archive
+    name: Windows installer and archive
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -40,15 +40,19 @@ jobs:
           rustup default $env:RUST_VERSION
 
       # Nothing is cached: what is released is built from scratch.
-      - name: Build the archive
+      - name: Build the installer and the archive
         env:
           TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
         run: ./scripts/package.ps1 -Tag $env:TAG
 
+      - name: Install, update and remove for real
+        run: ./scripts/test-installer.ps1
+
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-archive
+          name: windows
           path: |
+            dist/*.exe
             dist/*.zip
             dist/*.sha256
           if-no-files-found: error
@@ -59,6 +63,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
         run: |
-          $files = Get-ChildItem dist -File | Where-Object Extension -in '.zip', '.sha256'
+          $files = Get-ChildItem dist -File | Where-Object Extension -in '.exe', '.zip', '.sha256'
           gh release create $env:TAG $files.FullName --repo $env:GITHUB_REPOSITORY --draft --verify-tag --generate-notes --title "VegaRS $env:TAG"
           if ($LASTEXITCODE -ne 0) { throw "the release could not be created" }
