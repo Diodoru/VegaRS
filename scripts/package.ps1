@@ -3,9 +3,11 @@
   Build VegaRS and pack it with what it needs to run on any Windows 10 or 11.
 
 .DESCRIPTION
-  Writes dist/VegaRS-v<version>-win64.zip, and its SHA-256 next to it. The
-  archive holds the application, the FFmpeg libraries it uses, and the licences
-  of everything in it. FFMPEG_DIR must be the folder of an FFmpeg shared build.
+  Writes the installer, dist/VegaRS-v<version>-installeur.exe, and the same
+  files as an archive, dist/VegaRS-v<version>-win64.zip, each with its SHA-256
+  next to it. They hold the application, the FFmpeg libraries it uses, and the
+  licences of everything in them. FFMPEG_DIR must be the folder of an FFmpeg
+  shared build.
   The symbols go to another archive, dist/VegaRS-v<version>-win64-symbols.zip:
   with vegars.pdb next to vegars.exe, crash reports name functions and lines.
 
@@ -19,6 +21,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path $PSScriptRoot -Parent
 Set-Location $root
+. (Join-Path $PSScriptRoot 'inno-setup.ps1')
 
 function Invoke-Tool {
     # Run a program, and stop if it fails.
@@ -117,10 +120,15 @@ if ($check.ExitCode -ne 0 -or $said -ne "VegaRS $version") {
 
 if (Test-Path $archive) { Remove-Item $archive }
 Compress-Archive (Join-Path $folder '*') $archive
-$hash = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLower()
-# A Unix line ending: sha256sum refuses the other one.
-"$hash  $name.zip`n" | Out-File "$archive.sha256" -Encoding ascii -NoNewline
-Write-Host ("{0}: {1:N0} MB, SHA-256 {2}" -f "$name.zip", ((Get-Item $archive).Length / 1MB), $hash)
+$installer = Join-Path $root "dist/VegaRS-v$version-installeur.exe"
+if (Test-Path $installer) { Remove-Item $installer }
+Invoke-Tool (Get-InnoSetup) /Qp "/DVersion=$version" "/DSource=$folder" "/O$(Join-Path $root dist)" installer/VegaRS.iss | Out-Null
+foreach ($file in Get-Item $installer, $archive) {
+    $hash = (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
+    # A Unix line ending: sha256sum refuses the other one.
+    "$hash  $($file.Name)`n" | Out-File "$file.sha256" -Encoding ascii -NoNewline
+    Write-Host ("{0}: {1:N0} MB, SHA-256 {2}" -f $file.Name, ($file.Length / 1MB), $hash)
+}
 
 $symbols = "$folder-symbols.zip"
 if (Test-Path $symbols) { Remove-Item $symbols }

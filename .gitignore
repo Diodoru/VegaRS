@@ -4,6 +4,8 @@
 **/*.rs.bk
 *.pdb
 dist/
+# Inno Setup, fetched by scripts/inno-setup.ps1.
+/.deps/
 # Cargo.lock est versionné (workspace produisant un binaire).
 
 # --- Fichiers temporaires / éditeurs ---
